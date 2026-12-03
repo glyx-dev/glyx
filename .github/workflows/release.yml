@@ -4,6 +4,9 @@ on:
   push:
     tags:
       - 'v*'
+  # A trial run without a tag: builds and signs everything (the artifacts stay on the run's page) and publishes nothing. Use it to see the
+  # Intel macOS, snapshot, ICU and capability jobs pass before cutting a release candidate. Signing uses the same `release` environment secrets.
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -17,10 +20,25 @@ jobs:
   versions:
     name: Versions match the tag
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
-      - run: bun scripts/release/check.mjs "${{ github.ref_name }}"
+      - name: Check versions
+        id: v
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            # A tag: every package and crate must be on exactly that version.
+            bun scripts/release/check.mjs "${{ github.ref_name }}"
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            # A trial run: the versions must agree with each other; the assets are named for the version in the tree.
+            bun scripts/release/check.mjs
+            VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/glyx-cli/Cargo.toml | head -1)
+            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          fi
 
   # ── Lean glyx-runner binary ────────────────────────────────────────────────
   # One runner artifact pair (lean prod + dev) per (platform, engine) —
@@ -205,7 +223,7 @@ jobs:
       - name: Create the base snapshot
         shell: bash
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${{ needs.versions.outputs.version }}"
           ASSET="glyx-snapshot-${VERSION}-${{ matrix.target }}.snapshot"
           BIN=target/release/glyx-snapshot
           [ -f "$BIN.exe" ] && BIN="$BIN.exe"
@@ -246,7 +264,7 @@ jobs:
         env:
           CAP_SIGNING_KEY: ${{ secrets.CAP_SIGNING_KEY }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${{ needs.versions.outputs.version }}"
           ASSET="glyx-icudtl-${VERSION}.dat"
           cp crates/glyx-runtime/icudtl.dat "$ASSET"
           test -s "$ASSET" || { echo "empty ICU data"; exit 1; }
@@ -383,6 +401,8 @@ jobs:
   # ── Publish GitHub Release ─────────────────────────────────────────────────
   publish:
     name: Publish release
+    # Never on a trial run (workflow_dispatch): nothing is released without a tag.
+    if: github.event_name == 'push'
     needs: [versions, runner, cli, snapshot, icu, cap-windows, cap-macos, cap-linux]
     runs-on: ubuntu-latest
     permissions:

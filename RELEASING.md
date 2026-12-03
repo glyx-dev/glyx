@@ -59,6 +59,13 @@ Check that `git log -1` shows the merge of the release PR before tagging.
 Both workflows start by checking that every version equals the tag, so a
 mismatched tag stops before anything is built or published.
 
+### A trial run without a tag
+
+Before cutting a release candidate, run the **Release** workflow by hand (Actions, Release, Run workflow). It builds and signs everything
+(runners, CLI, base snapshots, ICU data, capability modules, including the AVX2 build of `ai`) on every platform, including Intel macOS, and
+**publishes nothing**: the `publish` job only runs for a tag. The artifacts stay on the run's page for 90 days. The versions only have to agree
+with each other, and assets are named for the version in the tree. It uses the `release` environment's signing secret, as a tag run does.
+
 ## Checks
 
 - `bun run release:check` (also in CI on every push) fails if any package,

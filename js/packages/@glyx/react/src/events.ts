@@ -299,6 +299,14 @@ export function registerScrollView(nodeId: any, handlers: ScrollHandlers) {
 }
 
 /**
+ * Every scrolling node that is registered right now, with what it offers (which axes, and `onScroll`). A drag uses it to scroll the
+ * container under the pointer when the pointer nears its edge; the list is a copy, so scrolling while walking it is safe.
+ */
+export function scrollViewEntries(): Array<[number, ScrollHandlers]> {
+  return [...scrollRegistry.entries()] as Array<[number, ScrollHandlers]>;
+}
+
+/**
  * Unregister a ScrollView node (called when the component unmounts).
  * @param {number} nodeId
  */

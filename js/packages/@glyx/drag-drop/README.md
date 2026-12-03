@@ -175,6 +175,16 @@ function ResizeHandle({ width, setWidth }) {
 
 - Drag targets are hit-tested against the visible part of each zone. A zone
   scrolled out of a clipped container does not accept a drop on its hidden part.
-- `Draggable` and `SortableList` are pointer-driven. A keyboard reorder API is
-  not part of the package yet; provide move-up/move-down controls alongside a
-  sortable list when keyboard users must be able to reorder.
+- A drag near the edge of a scrolling container scrolls it (`autoScroll`, on by default; a
+  column scrolls up and down, a board sideways, and the innermost container on each axis wins).
+  Pass `autoScroll={{ edge: 64, maxSpeed: 600 }}` to tune it or `autoScroll={false}` to turn it off.
+  It runs a timer only while the pointer is in an edge band.
+- `SortableList` (and so `Board`, inside a column) can be reordered with the keyboard: Tab to an
+  item, Space or Enter picks it up, the arrow keys move it (Left and Right in a horizontal list;
+  Home and End jump), Space or Enter drops it, Escape puts it back. The insertion line shows where
+  it will land, `onReorder` is called once, on the drop, and each item's accessible name says what
+  is happening ("Alpha, picked up, position 1 of 3", "Alpha, position 2 of 3"). Hear it with `onKeyboardDrag` (`lift`, `move`, `drop`, `cancel`; on a board `onCardKeyboardDrag`, which also says the column). Give items a name
+  with `getLabel` (`getCardLabel` on a board); turn it off with `keyboard={false}`. Moving a card
+  to another column is by pointer only. The screen-reader announcements follow the pattern the
+  charts use (a live region whose label changes) but have not been tried with Narrator, NVDA or
+  VoiceOver yet.

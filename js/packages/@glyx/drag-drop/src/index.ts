@@ -13,8 +13,18 @@
 // layout space.
 
 import React from 'react';
-import { View, Text, useDraggable, flattenStyle, addKeyListener, removeKeyListener, ScrollView } from '@glyx-dev/react';
+import { View, Text, Pressable, useDraggable, flattenStyle, addKeyListener, removeKeyListener, ScrollView, scrollViewEntries } from '@glyx-dev/react';
 import type { GlyxLength, StyleProp } from '@glyx-dev/react';
+import { AutoScroller } from './autoScroll.js';
+import type { AutoScrollOptions } from './autoScroll.js';
+import { keyboardDragStep, keyboardDragMessages } from './keyboardDrag.js';
+import type { KeyboardDragState } from './keyboardDrag.js';
+
+export { keyboardDragStep, keyboardDragMessages } from './keyboardDrag.js';
+export type { KeyboardDragState, KeyboardDragAction } from './keyboardDrag.js';
+
+export { AutoScroller, edgeSpeed, scrollTargetsAt } from './autoScroll.js';
+export type { AutoScrollOptions } from './autoScroll.js';
 
 const { useState, useRef, useCallback, useEffect, useImperativeHandle } = React;
 
@@ -160,6 +170,18 @@ export interface DraggableProps {
   disabled?: boolean;
   /** Lift the item with a transform while dragging (default true). Turn off when a parent draws its own drag preview. */
   lift?: boolean;
+  /**
+   * Scroll the container under the pointer when the pointer nears its edge during a drag (default true). A column scrolls up and down,
+   * a board sideways; the innermost scrolling container on each axis wins. Pass options to change the band, the speed or how far past
+   * the edge still counts, or `false` to turn it off.
+   */
+  autoScroll?: boolean | AutoScrollOptions;
+  /**
+   * Make the item reachable with Tab and let it handle keys, with an accessible name and a hint. The item is then a focusable list item
+   * (a focus ring shows while it has the keyboard) that a screen reader announces again whenever `label` changes. SortableList uses
+   * this for keyboard reordering.
+   */
+  keyboard?: { onKeyDown: (e: any) => void; label?: string; hint?: string };
   /** Called once the pointer has moved far enough to count as a drag. */
   onDragStart?: (info: DropInfo) => void;
   onDragMove?: (info: DropInfo) => void;
@@ -177,7 +199,7 @@ export interface DraggableProps {
 const DRAG_THRESHOLD = 4;
 
 export function Draggable({
-  children, data, type, style, width, height, disabled = false, lift = true,
+  children, data, type, style, width, height, disabled = false, lift = true, autoScroll = true, keyboard,
   onDragStart, onDragMove, onDragEnd, onDragStateChange, onMount: externalOnMount,
 }: DraggableProps): React.ReactElement {
   const [offset, setOffset] = useState<{ dx: number; dy: number } | null>(null);
@@ -185,6 +207,8 @@ export function Draggable({
   const startRef = useRef<DragPoint | null>(null);
   const activeRef = useRef(false);
   const cancelledRef = useRef(false);
+  // Escape ends the drag at once and tells the app so; the button is usually still down, and its release must not tell it a second time.
+  const endReportedRef = useRef(false);
   const lastPointRef = useRef<DragPoint>({ x: 0, y: 0 });
   const hoveredRef = useRef<{ nodeId: number; zone: ZoneEntry } | null>(null);
   const dataRef = useRef(data);
@@ -195,6 +219,9 @@ export function Draggable({
   disabledRef.current = disabled;
   const callbacksRef = useRef({ onDragStart, onDragMove, onDragEnd, onDragStateChange });
   callbacksRef.current = { onDragStart, onDragMove, onDragEnd, onDragStateChange };
+  const autoScrollRef = useRef(autoScroll);
+  autoScrollRef.current = autoScroll;
+  const scrollerRef = useRef<AutoScroller | null>(null);
 
   const leaveHovered = () => {
     const hovered = hoveredRef.current;
@@ -209,20 +236,44 @@ export function Draggable({
     lastPointRef.current = { x, y };
     const found = zoneAt(x, y, typeRef.current);
     const hovered = hoveredRef.current;
-    if (found?.nodeId === hovered?.nodeId) return found;
+    const info = { x, y, type: typeRef.current, data: dataRef.current };
+    if (found && found.nodeId === hovered?.nodeId) {
+      // Still inside the same zone: every move is a dragover (a SortableList moves its insertion line on it).
+      found.zone.current.onDragOver?.(dataRef.current, info);
+      return found;
+    }
+    if (!found && !hovered) return found;
     leaveHovered();
     if (found) {
       hoveredRef.current = found;
       setZoneActive(found.zone, true);
-      found.zone.current.onDragEnter?.(dataRef.current, { x, y, type: typeRef.current, data: dataRef.current });
+      found.zone.current.onDragEnter?.(dataRef.current, info);
+      found.zone.current.onDragOver?.(dataRef.current, info);
     }
     return found;
   };
 
+  // Scrolls a container while the pointer is held near its edge; it runs a timer only then (see autoScroll.ts). After each step the
+  // content under the pointer has changed, so the hovered zone is looked up again.
+  const getScroller = () => {
+    if (!scrollerRef.current) {
+      const opts = autoScrollRef.current;
+      scrollerRef.current = new AutoScroller({
+        nodes: () => scrollViewEntries().map(([id, handlers]) => ({ id, handlers, rect: layoutOf(id) })),
+        onScrolled: () => { const p = lastPointRef.current; findHover(p.x, p.y); },
+        options: typeof opts === 'object' ? opts : undefined,
+      });
+    }
+    return scrollerRef.current;
+  };
+  const stopScrolling = () => { scrollerRef.current?.stop(); scrollerRef.current = null; };
+
   const reset = () => {
+    stopScrolling();
     activeRef.current = false;
     startRef.current = null;
     cancelledRef.current = false;
+    endReportedRef.current = false;
     setOffset(null);
     leaveHovered();
   };
@@ -230,6 +281,7 @@ export function Draggable({
   const finish = (x: number, y: number) => {
     const wasActive = activeRef.current;
     const cancelled = cancelledRef.current;
+    const alreadyReported = endReportedRef.current;
     let dropped = false;
     if (wasActive && !cancelled) {
       const found = zoneAt(x, y, typeRef.current);
@@ -239,7 +291,7 @@ export function Draggable({
       }
     }
     reset();
-    if (wasActive) {
+    if (wasActive && !alreadyReported) {
       callbacksRef.current.onDragStateChange?.(false);
       callbacksRef.current.onDragEnd?.({ x, y, type: typeRef.current, data: dataRef.current, dropped });
     }
@@ -268,6 +320,7 @@ export function Draggable({
         setOffset({ dx, dy });
       }
       findHover(x, y);
+      if (autoScrollRef.current !== false) getScroller().update(x, y);
       callbacksRef.current.onDragMove?.({ x, y, type: typeRef.current, data: dataRef.current });
     },
     onDragEnd: ({ x, y }: DragPoint) => finish(x, y),
@@ -287,14 +340,23 @@ export function Draggable({
       if (ev?.key !== 'Escape' && ev?.key !== 'Esc') return false;
       if (!activeRef.current) return false;
       cancelledRef.current = true;
+      stopScrolling();
       setOffset(null);
       leaveHovered();
+      // The drag is over now, not when the button comes up: a parent that draws something for the drag (the Board's floating card) removes
+      // it in `onDragEnd`, so it must hear it here.
+      endReportedRef.current = true;
+      const p = lastPointRef.current;
       callbacksRef.current.onDragStateChange?.(false);
+      callbacksRef.current.onDragEnd?.({ x: p.x, y: p.y, type: typeRef.current, data: dataRef.current, dropped: false });
       return true;
     };
     addKeyListener(onKey);
     return () => removeKeyListener(onKey);
   }, [offset]);
+
+  // A Draggable that goes away mid-drag must not leave a timer scrolling.
+  useEffect(() => () => { stopScrolling(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const base = flattenStyle(style) ?? {};
   const dragStyle = offset && lift
@@ -305,6 +367,31 @@ export function Draggable({
         zIndex: 9999,
       }
     : style;
+
+  if (keyboard) {
+    // A Pressable gives the item a place in the Tab order, key events and the focus ring; `feedback: false` keeps it from dimming the card
+    // on hover or press, and the drag itself still goes through the native drag hook above.
+    return React.createElement(
+      Pressable,
+      {
+        _glyxOnMount: onMount,
+        feedback: false,
+        disabled,
+        width,
+        height,
+        style: dragStyle,
+        role: 'listitem',
+        // A list item is not focusable by role alone (only buttons, inputs and the like are): without this Tab skips the item and the
+        // keyboard path cannot be reached.
+        focusable: true,
+        ariaLabel: keyboard.label,
+        accessibilityHint: keyboard.hint,
+        accessibilityLiveRegion: 'polite',
+        onKeyDown: keyboard.onKeyDown,
+      },
+      children,
+    );
+  }
 
   return React.createElement(
     View,
@@ -393,6 +480,24 @@ export function moveItem<T>(items: readonly T[], from: number, to: number): T[] 
   return next;
 }
 
+/**
+ * What `SortableList.onKeyboardDrag` hears as an item is moved with the keyboard. `from` is where the item started, `to` where it would
+ * land now (the final index, as `onReorder` takes it).
+ *
+ *  - `lift`: picked up (Space or Enter). `to === from`.
+ *  - `move`: the landing place changed (arrow keys, Home, End). Nothing has changed in the app's data yet.
+ *  - `drop`: put down. `moved` is false when it was dropped where it started; `onReorder` has been called when it is true.
+ *  - `cancel`: put back (Escape or Tab). Nothing changed.
+ */
+export interface KeyboardDragEvent<T = unknown> {
+  type: 'lift' | 'move' | 'drop' | 'cancel';
+  item: T;
+  from: number;
+  to: number;
+  /** `drop` only: whether the item ended up somewhere else (so `onReorder` was called). */
+  moved?: boolean;
+}
+
 export interface SortableRenderState {
   dragging: boolean;
 }
@@ -427,6 +532,20 @@ export interface SortableListProps<T> {
   showIndicator?: boolean;
   /** Lift the item itself while dragging (default true). Board turns this off and draws one preview above the columns. */
   lift?: boolean;
+  /** Scroll the container under the pointer when a drag nears its edge (default true); see `Draggable`. */
+  autoScroll?: boolean | AutoScrollOptions;
+  /**
+   * Reorder with the keyboard (default true): Tab to an item, Space to pick it up, the arrow keys to move it, Space to drop it, Escape to
+   * put it back. The insertion line shows where it will land and the screen reader is told each step. `onReorder` is called once, on the drop.
+   */
+  keyboard?: boolean;
+  /** The accessible name of an item, for the screen reader and the keyboard messages. Default "Item 3". */
+  getLabel?: (item: T, index: number) => string;
+  /**
+   * Called as an item is picked up, moved, dropped or put back with the keyboard (see `KeyboardDragEvent`). The pointer has its own
+   * `onDragStart`, `onDragMove` and `onDragEnd`; `onReorder` is called for a drop from either.
+   */
+  onKeyboardDrag?: (event: KeyboardDragEvent<T>) => void;
   /** An item started dragging from this list, with the pointer position. */
   onDragStart?: (item: T, index: number, info: DropInfo) => void;
   /** The pointer moved while an item from this list is dragged. */
@@ -441,7 +560,8 @@ export function SortableList<T>({
   items, getKey, renderItem, onReorder, onTransfer, onDrop,
   listId: listIdProp, type = 'sortable-item', accepts,
   direction = 'vertical', gap = 8, style, activeStyle, itemStyle,
-  empty = null, minHeight, disabled = false, showIndicator = true, lift = true,
+  empty = null, minHeight, disabled = false, showIndicator = true, lift = true, autoScroll = true,
+  keyboard = true, getLabel, onKeyboardDrag,
   onDragStart, onDragMove, onDragEnd,
 }: SortableListProps<T>): React.ReactElement {
   const listId = useRef(listIdProp ?? `sortable-${++sortableSeq}`).current;
@@ -459,6 +579,15 @@ export function SortableList<T>({
   gapRef.current = gap;
   const showIndicatorRef = useRef(showIndicator);
   showIndicatorRef.current = showIndicator;
+  // Keyboard reordering: the item picked up (by key) and where it will land, and the last thing said about an item once it was put down.
+  const [kb, setKb] = useState<(KeyboardDragState & { key: string; moved: boolean }) | null>(null);
+  const [kbNote, setKbNote] = useState<{ key: string; text: string } | null>(null);
+  const kbRef = useRef(kb);
+  kbRef.current = kb;
+  const onReorderRef = useRef(onReorder);
+  onReorderRef.current = onReorder;
+  const onKeyboardDragRef = useRef(onKeyboardDrag);
+  onKeyboardDragRef.current = onKeyboardDrag;
 
   const keyFor = useCallback((item: T, index: number) => String(getKeyRef.current(item, index)), []);
 
@@ -467,6 +596,8 @@ export function SortableList<T>({
   useEffect(() => {
     const live = new Set(items.map((item, i) => keyFor(item, i)));
     for (const key of [...itemNodes.current.keys()]) if (!live.has(key)) itemNodes.current.delete(key);
+    // An item picked up by keyboard that is no longer in the list (removed while held) is simply let go.
+    if (kbRef.current && !live.has(kbRef.current.key)) { setKb(null); setDraggingKey(null); setIndicator(null); lastAt.current = null; }
   }, [items, keyFor]);
 
   const rects = useCallback(() => {
@@ -495,8 +626,21 @@ export function SortableList<T>({
     };
     if (!list || n === 0) { lastAt.current = null; setIndicator(null); return; }
     const at = insertionIndexLazy(n, rectAt, x, y, directionRef.current);
+    placeIndicator(at);
+  }, [rects]);
+
+  // The insertion line at boundary `at` (0 = before the first item, n = after the last): by pointer, or by the keyboard's target.
+  function placeIndicator(at: number) {
+    const listIdNode = listNodeId.current;
+    const list = listIdNode != null ? layoutOf(listIdNode) : null;
+    const n = itemsRef.current.length;
+    if (!list || n === 0) { lastAt.current = null; setIndicator(null); return; }
     if (lastAt.current && lastAt.current.at === at && lastAt.current.n === n) return;
     lastAt.current = { at, n };
+    const rectAt = (i: number) => {
+      const id = itemNodes.current.get(keyFor(itemsRef.current[i], i));
+      return id == null ? null : layoutOf(id);
+    };
     // Only the neighbours of the boundary are needed to place the line.
     const before = at > 0 ? rectAt(at - 1) : null;
     const after = at < n ? rectAt(at) : null;
@@ -510,7 +654,7 @@ export function SortableList<T>({
       const top = (after ? edge.boxY - gapRef.current / 2 : edge.boxY + edge.boxHeight + gapRef.current / 2) - list.boxY;
       setIndicator({ top, left: 0, width: list.boxWidth, height: 2 });
     }
-  }, [rects]);
+  }
 
   const handleDrop = useCallback((data: unknown, info: DropInfo) => {
     setIndicator(null);
@@ -528,14 +672,68 @@ export function SortableList<T>({
 
   const onItemDrag = useCallback((key: string, active: boolean) => {
     setDraggingKey(active ? key : null);
+    if (active) { setKb(null); setKbNote(null); }   // a pointer drag starting ends a keyboard one
     if (!active) { setIndicator(null); lastAt.current = null; }
   }, []);
+
+  // One key on an item. The state machine decides (keyboardDrag.ts); this applies it: the line, the dimmed item, the message, the drop.
+  const handleItemKey = (e: any, item: T, index: number, key: string) => {
+    const cur = kbRef.current && kbRef.current.key === key ? kbRef.current : null;
+    const n = itemsRef.current.length;
+    const result = keyboardDragStep(cur ? { from: cur.from, to: cur.to } : null, String(e?.key), index, n, directionRef.current);
+    if (result.handled) e?.preventDefault?.();
+    const a = result.action;
+    const label = getLabel?.(item, index) ?? `Item ${index + 1}`;
+    switch (a.type) {
+      case 'lift':
+        setKb({ key, from: a.state.from, to: a.state.to, moved: false });
+        setKbNote(null);
+        setDraggingKey(key);
+        onKeyboardDragRef.current?.({ type: 'lift', item, from: a.state.from, to: a.state.to });
+        break;
+      case 'move':
+        setKb({ key, from: a.state.from, to: a.state.to, moved: true });
+        // The boundary the item will land at: after the item it moves past going down, before it going up.
+        placeIndicator(a.state.to > a.state.from ? a.state.to + 1 : a.state.to);
+        onKeyboardDragRef.current?.({ type: 'move', item, from: a.state.from, to: a.state.to });
+        break;
+      case 'drop':
+        setKb(null);
+        setDraggingKey(null);
+        setIndicator(null);
+        lastAt.current = null;
+        if (a.to !== a.from) onReorderRef.current?.(a.from, a.to, item);
+        setKbNote({ key, text: keyboardDragMessages.dropped({ label, position: a.to + 1, count: n }) });
+        onKeyboardDragRef.current?.({ type: 'drop', item, from: a.from, to: a.to, moved: a.to !== a.from });
+        break;
+      case 'cancel':
+        if (kbRef.current) {
+          const from = kbRef.current.from;
+          setKb(null);
+          setDraggingKey(null);
+          setIndicator(null);
+          lastAt.current = null;
+          setKbNote({ key, text: keyboardDragMessages.cancelled({ label, position: from + 1, count: n }) });
+          onKeyboardDragRef.current?.({ type: 'cancel', item, from, to: from });
+        }
+        break;
+      default:
+        break;
+    }
+  };
 
   const children = items.length === 0 && empty
     ? empty
     : items.map((item, index) => {
         const key = keyFor(item, index);
         const data: SortableDragData<T> = { __glyxSortable: true, listId, index, item };
+        const label = getLabel?.(item, index) ?? `Item ${index + 1}`;
+        const here = kb && kb.key === key ? kb : null;
+        const spoken = here
+          ? (here.moved ? keyboardDragMessages.moved : keyboardDragMessages.lifted)({ label, position: here.to + 1, count: items.length })
+          : kbNote && kbNote.key === key
+            ? kbNote.text
+            : keyboardDragMessages.idle({ label, position: index + 1, count: items.length });
         return React.createElement(
           Draggable,
           {
@@ -544,6 +742,10 @@ export function SortableList<T>({
             data,
             disabled,
             lift,
+            autoScroll,
+            keyboard: keyboard && !disabled
+              ? { onKeyDown: (e: any) => handleItemKey(e, item, index, key), label: spoken, hint: keyboardDragMessages.idleHint }
+              : undefined,
             style: [{ marginBottom: direction === 'vertical' ? gap : 0, marginRight: direction === 'horizontal' ? gap : 0 }, itemStyle],
             onMount: (id: number) => itemNodes.current.set(key, id),
             onDragStart: (info: DropInfo) => onDragStart?.(item, index, info),
@@ -638,6 +840,14 @@ export interface BoardProps<T> {
   showIndicator?: boolean;
   /** Horizontal scrolling for many columns (default true); needs a bounded width. */
   scrollable?: boolean;
+  /** Scroll the board sideways, and a long column up and down, when a drag nears an edge (default true); see `Draggable`. */
+  autoScroll?: boolean | AutoScrollOptions;
+  /** Reorder cards inside a column with the keyboard (default true); see `SortableList`. Moving a card to another column is by pointer. */
+  keyboard?: boolean;
+  /** The accessible name of a card, for the screen reader. Default "Item 3". */
+  getCardLabel?: (item: T, column: BoardColumn<T>) => string;
+  /** A card picked up, moved, dropped or put back with the keyboard, with the column it is in (see `KeyboardDragEvent`). */
+  onCardKeyboardDrag?: (event: KeyboardDragEvent<T> & { column: string }) => void;
   height?: GlyxLength;
 }
 
@@ -646,7 +856,7 @@ export function Board<T>({
   columnWidth = 280, gap = 12, cardGap = 8,
   style, columnStyle, cardStyle,
   renderColumnFooter, renderEmpty, renderDragPreview, disabled = false, showIndicator = true,
-  scrollable = true, height,
+  scrollable = true, autoScroll = true, keyboard = true, getCardLabel, onCardKeyboardDrag, height,
 }: BoardProps<T>): React.ReactElement {
   const boardNodeId = useRef<number | null>(null);
   const overlayRef = useRef<DragOverlayHandle | null>(null);
@@ -667,6 +877,10 @@ export function Board<T>({
         getKey,
         disabled,
         lift: false,
+        autoScroll,
+        keyboard,
+        getLabel: getCardLabel ? (item: T) => getCardLabel(item, column) : undefined,
+        onKeyboardDrag: onCardKeyboardDrag ? (e: KeyboardDragEvent<T>) => onCardKeyboardDrag({ ...e, column: column.id }) : undefined,
         gap: cardGap,
         showIndicator,
         minHeight: 120,

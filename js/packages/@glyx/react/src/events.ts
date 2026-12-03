@@ -125,6 +125,17 @@ let shiftHeld = false;
 let altHeld   = false;
 let superHeld = false;
 
+/**
+ * The key that makes a shortcut: Ctrl, and on macOS also Cmd (winit's Super). Text fields and the rich-text editor read the shortcut
+ * modifier as `ctrl`, so on a Mac Cmd+Z, Cmd+Shift+Z, Cmd+A, Cmd+C, Cmd+X, Cmd+V (and the editor's Cmd+B, Cmd+I) are the same commands as
+ * the Ctrl ones elsewhere. Windows' own key is not one (Win+Z means nothing to a text field). Asked on each key press, so it follows
+ * the platform binding, which a plain test process does not have.
+ */
+function shortcutModifierHeld(): boolean {
+  if (ctrlHeld) return true;
+  return superHeld && typeof __glyx_platform === 'function' && String(__glyx_platform()) === 'macos';
+}
+
 // Mouse buttons held, as the web's `PointerEvent.buttons`: 1 left, 2 right, 4 middle.
 let buttonsHeld = 0;
 // The Pressable that has captured the pointer: from a press on it until the button is released, it gets the
@@ -889,7 +900,7 @@ export function dispatchEvents() {
           break;
         }
 
-        flushKey(() => handlers.onKeyPress?.({ key: ev.key, text: ev.text, ctrl: ctrlHeld, shift: shiftHeld }));
+        flushKey(() => handlers.onKeyPress?.({ key: ev.key, text: ev.text, ctrl: shortcutModifierHeld(), shift: shiftHeld }));
         break;
       }
 

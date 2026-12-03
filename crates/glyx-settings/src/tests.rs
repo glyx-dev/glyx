@@ -261,3 +261,42 @@ mod json_edge {
         assert_eq!((back["ok"].clone(), back["value"].clone()), (true.into(), "auto".into()));
     }
 }
+
+#[test]
+fn render_mode_is_one_of_the_known_words_and_the_environment_wins_over_the_config() {
+    let s = registry(&[]);
+    assert_eq!(s.string("render.mode"), "auto");
+    s.apply_config("renderMode", Value::Str("skia".into())).unwrap();
+    assert_eq!(s.string("render.mode"), "skia");
+    // A word it does not know is refused and the config's value stays.
+    assert!(s.apply_config("renderMode", Value::Str("vulkan".into())).is_err());
+    assert_eq!(s.string("render.mode"), "skia");
+    // The variable beats the config, in any case.
+    let e = registry(&[("GLYX_RENDER_MODE", "Direct2D")]);
+    e.apply_config("renderMode", Value::Str("gpu".into())).unwrap();
+    assert_eq!(e.string("render.mode"), "direct2d");
+    // And a variable that is not a mode is ignored: the next source decides.
+    let bad = registry(&[("GLYX_RENDER_MODE", "turbo")]);
+    bad.apply_config("renderMode", Value::Str("cpu".into())).unwrap();
+    assert_eq!(bad.string("render.mode"), "cpu");
+}
+
+#[test]
+fn canvas_buffer_has_a_range_and_a_config_key_in_the_canvas_block() {
+    let s = registry(&[]);
+    assert_eq!(s.int("canvas.bufferKB"), 256);
+    s.apply_config("canvas.bufferKB", Value::Int(1024)).unwrap();
+    assert_eq!(s.int("canvas.bufferKB"), 1024);
+    assert!(s.apply_config("canvas.bufferKB", Value::Int(8)).is_err(), "below 16");
+    assert!(s.apply_config("canvas.bufferKB", Value::Int(5000)).is_err(), "above 4096");
+    assert_eq!(s.int("canvas.bufferKB"), 1024);
+    assert_eq!(registry(&[("GLYX_CANVAS_BUFFER_KB", "512")]).int("canvas.bufferKB"), 512);
+}
+
+#[test]
+fn the_generated_docs_name_a_canvas_key_by_its_own_block() {
+    let docs = docs_markdown(defs::DEFS);
+    assert!(docs.contains("`canvas.bufferKB`"));
+    assert!(!docs.contains("`window.canvas.bufferKB`"));
+    assert!(docs.contains("`window.renderMode`"));
+}

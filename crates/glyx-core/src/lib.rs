@@ -1132,16 +1132,29 @@ pub fn run(mut config: AppConfig) -> bool {
 
     // Save background color and render mode before `window` (ShellConfig) is moved into run().
     let window_bg = window.background_color;
-    // Capture configured mode; Auto is resolved after GPU adapter is known.
-    let render_mode_config = window.render_mode;
     // The settings registry: the `window` config values that replace a setting go in (a bad one is logged and the next source decides),
     // and every reader below takes the value in force (environment, then config, then the default).
     let settings = glyx_settings::global();
+    // `renderMode` is a word in the config and an enum by now (an unknown word already became `gpu`); it goes in as a word, and the
+    // value in force (the GLYX_RENDER_MODE variable wins over the config) is what picks the backend. Auto is resolved after the GPU
+    // adapter is known.
+    let configured_mode = match window.render_mode {
+        RenderMode::Auto => "auto",
+        RenderMode::Cpu => "cpu",
+        RenderMode::Gpu => "gpu",
+        RenderMode::TinySkia => "skia",
+        RenderMode::Direct2D => "direct2d",
+    };
+    if let Err(e) = settings.apply_config("renderMode", glyx_settings::Value::Str(configured_mode.into())) {
+        log::warn!("[glyx] config renderMode: {e}");
+    }
+    let render_mode_config = parse_render_mode(&settings.string("render.mode"));
     for (key, value) in [
         ("labelCacheEntries", window.label_cache_entries),
         ("canvasCacheMb", window.canvas_cache_mb),
         ("maxFps", window.max_fps),
         ("maxJsHeapMb", window.max_js_heap_mb),
+        ("canvas.bufferKB", window.canvas_buffer_kb),
     ] {
         if let Some(n) = value {
             if let Err(e) = settings.apply_config(key, glyx_settings::Value::Int(n as i64)) {
@@ -1151,7 +1164,7 @@ pub fn run(mut config: AppConfig) -> bool {
     }
     // Canvas2D transport config — applied to each runtime after construction.
     let canvas_protocol  = window.canvas_protocol.clone();
-    let canvas_buffer_kb = window.canvas_buffer_kb.unwrap_or(256) as usize;
+    let canvas_buffer_kb = settings.int("canvas.bufferKB") as usize;
     // Compute V8 heap cap: explicit config wins; otherwise auto-calculate from
     // bundle size. V8-only — QuickJS has no isolate-heap-limit equivalent
     // wired up yet (its `new_with_ipc` takes no heap-cap argument), a known gap.

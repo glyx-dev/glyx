@@ -491,7 +491,8 @@ pub fn docs_markdown(defs: &[Def]) -> String {
             scope,
             safety,
             d.env.map_or(String::new(), |e| format!("`{e}`")),
-            d.config_key.map_or(String::new(), |k| format!("`window.{k}`")),
+            // A key like `canvas.bufferKB` names its own block; a bare one lives under `window`.
+            d.config_key.map_or(String::new(), |k| if k.contains('.') { format!("`{k}`") } else { format!("`window.{k}`") }),
             d.doc,
         ));
     }

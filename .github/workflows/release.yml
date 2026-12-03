@@ -211,6 +211,15 @@ jobs:
             target: x86_64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v4
+      # Signing needs OpenSSL 3 (`pkeyutl -sign -rawin`). The Intel macOS image's `openssl` is LibreSSL, which has no -rawin, so put
+      # Homebrew's OpenSSL 3 first on the PATH (the Apple silicon image already has one; this is harmless there).
+      - name: Use OpenSSL 3 for signing
+        if: runner.os == 'macOS'
+        run: |
+          P="$(brew --prefix openssl@3 2>/dev/null || true)"
+          [ -x "$P/bin/openssl" ] || { brew install openssl@3; P="$(brew --prefix openssl@3)"; }
+          echo "$P/bin" >> "$GITHUB_PATH"
+          "$P/bin/openssl" version
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -352,6 +361,15 @@ jobs:
         arch: [arm64, x64]
     steps:
       - uses: actions/checkout@v4
+      # Signing needs OpenSSL 3 (`pkeyutl -sign -rawin`). The Intel macOS image's `openssl` is LibreSSL, which has no -rawin, so put
+      # Homebrew's OpenSSL 3 first on the PATH (the Apple silicon image already has one; this is harmless there).
+      - name: Use OpenSSL 3 for signing
+        if: runner.os == 'macOS'
+        run: |
+          P="$(brew --prefix openssl@3 2>/dev/null || true)"
+          [ -x "$P/bin/openssl" ] || { brew install openssl@3; P="$(brew --prefix openssl@3)"; }
+          echo "$P/bin" >> "$GITHUB_PATH"
+          "$P/bin/openssl" version
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:

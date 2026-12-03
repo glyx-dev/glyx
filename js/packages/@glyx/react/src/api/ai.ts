@@ -35,6 +35,38 @@ export const ai = {
   },
 
   /**
+   * Embed many texts: the same vectors as `ai.embed` for each, in order, with one native call (one thread hop and one hold of the model)
+   * for every `batchSize` texts instead of one for each. Use it to index a list of documents or notes.
+   *
+   * A long list is sent in calls of `batchSize` (default 32, at most 256) so no call holds the model, or builds an answer, for long.
+   * If one text fails the whole call rejects and names which text it was; the ones before it are not returned.
+   *
+   * @param {string[]} texts
+   * @param {{ batchSize?: number }} [opts]
+   * @returns {Promise<number[][]>}  one 384-element vector per text
+   */
+  async embedBatch(texts: any, { batchSize = 32 }: any = {}) {
+    if (!Array.isArray(texts)) throw new TypeError('ai.embedBatch: an array of strings is required');
+    if (typeof (globalThis as any).__glyx_backend_call2 !== 'function') await _noBinding('ai.embedBatch');
+    const size = Math.max(1, Math.min(256, Math.floor(Number(batchSize)) || 32));
+    const out: number[][] = [];
+    for (let i = 0; i < texts.length; i += size) {
+      const part = texts.slice(i, i + size).map((t: any) => String(t));
+      let vectors: number[][];
+      try {
+        vectors = await _streamCall('glyx_ai.embed_batch', { texts: part });
+      } catch (e: any) {
+        // The runtime names the text within its call; say where that call started in the whole list.
+        const m = /text (\d+):/.exec(String(e?.message ?? e));
+        if (m) throw new Error(String(e.message ?? e).replace(/text \d+:/, `text ${i + Number(m[1])}:`));
+        throw e;
+      }
+      for (const v of vectors) out.push(v);
+    }
+    return out;
+  },
+
+  /**
    * Generate text from a prompt using Phi-2 (quantized Q4_K_M, CPU).
    *
    * Resolves with the full generated string when done.

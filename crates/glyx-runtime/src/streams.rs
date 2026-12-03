@@ -1247,6 +1247,14 @@ pub(crate) fn register(b: &mut BackendRegistryBuilder) {
         async move { query_command(&s, &args, crate::current_window(), |p| crate::bindings::resolve_db_path_checked(p)) }
     });
 
+    // Many texts embedded in one call: one thread hop and one hold of the model for the batch instead of one per text. Not a stream, but
+    // it lives here because it is the same kind of command (built into every app's registry, so both engines have it).
+    b.add_gated("glyx_ai.embed_batch", &["ai"], move |args| async move {
+        tokio::task::spawn_blocking(move || crate::ai_stream::embed_batch_command(&args))
+            .await
+            .map_err(|e| format!("ai.embedBatch: {e}"))?
+    });
+
     #[cfg(feature = "fetch")]
     {
         let s = Arc::clone(&streams);

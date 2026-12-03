@@ -94,3 +94,52 @@ describe('ai.generateStream', () => {
     await expect(collect(ai.generateStream('x'))).rejects.toThrow('binding not available');
   });
 });
+
+describe('ai.embedBatch', () => {
+  const vec = (n: number) => [n, n + 0.5];
+
+  test('sends the texts in calls of batchSize and returns the vectors in order', async () => {
+    const seen: string[][] = [];
+    g.__glyx_backend_call2 = (command: string, arg: any) => {
+      calls.push({ command, arg });
+      seen.push(arg.texts);
+      return Promise.resolve(JSON.stringify(arg.texts.map((t: string) => vec(Number(t)))));
+    };
+    const out = await ai.embedBatch(['1', '2', '3', '4', '5'], { batchSize: 2 });
+    expect(seen).toEqual([['1', '2'], ['3', '4'], ['5']]);
+    expect(out).toEqual([vec(1), vec(2), vec(3), vec(4), vec(5)]);
+    expect(calls.every((c) => c.command === 'glyx_ai.embed_batch')).toBe(true);
+  });
+
+  test('an empty list makes no call', async () => {
+    expect(await ai.embedBatch([])).toEqual([]);
+    expect(calls.length).toBe(0);
+  });
+
+  test('turns every item into text, and clamps a silly batch size', async () => {
+    const seen: string[][] = [];
+    g.__glyx_backend_call2 = (_c: string, arg: any) => { seen.push(arg.texts); return Promise.resolve(JSON.stringify(arg.texts.map(() => vec(0)))); };
+    await ai.embedBatch([1, null, 'x'] as any, { batchSize: 0 });
+    expect(seen[0]).toEqual(['1', 'null', 'x']);
+    seen.length = 0;
+    await ai.embedBatch(Array.from({ length: 300 }, (_, i) => String(i)), { batchSize: 99999 });
+    expect(seen.map((s) => s.length)).toEqual([256, 44]);
+  });
+
+  test('a failure names the text within the whole list, not within its call', async () => {
+    g.__glyx_backend_call2 = (_c: string, arg: any) =>
+      arg.texts[0] === 'c' ? Promise.reject(new Error('ai.embed: text 1: tokenize: boom')) : Promise.resolve(JSON.stringify(arg.texts.map(() => vec(0))));
+    await expect(ai.embedBatch(['a', 'b', 'c', 'd'], { batchSize: 2 })).rejects.toThrow('text 3: tokenize: boom');
+  });
+
+  test('wants an array, and the new runner', async () => {
+    await expect(ai.embedBatch('one' as any)).rejects.toThrow(TypeError);
+    delete g.__glyx_backend_call2;
+    await expect(ai.embedBatch(['a'])).rejects.toThrow();
+  });
+
+  test('works when the runner answers with a parsed value (QuickJS)', async () => {
+    g.__glyx_backend_call2 = (_c: string, arg: any) => Promise.resolve(arg.texts.map(() => vec(7)));
+    expect(await ai.embedBatch(['a'])).toEqual([vec(7)]);
+  });
+});

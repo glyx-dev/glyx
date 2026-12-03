@@ -80,3 +80,91 @@ pub(crate) fn generate_into(args: &GenerateArgs, on_text: &mut dyn FnMut(&str) -
     }
     Ok(())
 }
+
+// ── Embedding many texts in one call ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/// The most texts one `glyx_ai.embed_batch` call takes. The JavaScript side splits a longer list into calls of a few dozen; this bounds what
+/// a caller that does not can ask for (a call holds the embedding model, and its answer is built in memory).
+pub(crate) const MAX_EMBED_BATCH: usize = 256;
+
+/// The arguments of `glyx_ai.embed_batch`.
+#[derive(serde::Deserialize)]
+pub(crate) struct EmbedBatchArgs {
+    pub texts: Vec<String>,
+}
+
+/// Parse and check the arguments, then embed on this thread (it blocks for the whole batch). Answers a JSON array with one vector per text,
+/// in order. An empty list answers `[]` without touching the model. Any one text failing fails the call, naming which.
+pub(crate) fn embed_batch_command(args: &str) -> Result<String, String> {
+    let parsed: EmbedBatchArgs = serde_json::from_str(args).map_err(|e| format!("ai.embedBatch: invalid arguments: {e}"))?;
+    if parsed.texts.len() > MAX_EMBED_BATCH {
+        return Err(format!("ai.embedBatch: {} texts in one call (the most is {MAX_EMBED_BATCH}; ai.embedBatch in JavaScript splits a longer list)", parsed.texts.len()));
+    }
+    if parsed.texts.is_empty() { return Ok("[]".to_string()); }
+    embed_texts(&parsed.texts)
+}
+
+/// One vector per text, as one JSON array. The model is held once for the whole batch, so there is one thread hop and one lock for N texts.
+#[cfg(feature = "ai")]
+fn embed_texts(texts: &[String]) -> Result<String, String> {
+    let slot = glyx_ai::shared_embed();
+    let mut model = slot.lock();
+    if model.is_none() {
+        // R3: block download unless aiModelDownload capability is declared.
+        if !glyx_security::get().can_ai_download() {
+            return Err("ai.embed: model not cached and 'aiModelDownload' capability is not declared. \
+                Add \"aiModelDownload\": true to glyx.config capabilities to permit downloads.".into());
+        }
+        *model = Some(glyx_ai::EmbedModel::load().map_err(|e| format!("ai.embed model load: {e}"))?);
+    }
+    let model = model.as_ref().expect("just loaded");
+    let mut out: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
+    for (i, text) in texts.iter().enumerate() {
+        out.push(model.embed(text).map_err(|e| format!("ai.embed: text {i}: {e}"))?);
+    }
+    serde_json::to_string(&out).map_err(|e| format!("ai.embed serialize: {e}"))
+}
+
+#[cfg(not(feature = "ai"))]
+fn embed_texts(texts: &[String]) -> Result<String, String> {
+    let cap = crate::cap_loader::ai_cap().ok_or_else(|| "ai capability not loaded".to_string())?;
+    let mut parts: Vec<String> = Vec::with_capacity(texts.len());
+    for (i, text) in texts.iter().enumerate() {
+        let bytes = text.as_bytes();
+        let mut out = vec![0u8; 65536];
+        let mut out_len: usize = 0;
+        let rc = unsafe {
+            (cap.embed)(std::ptr::null(), 0, bytes.as_ptr(), bytes.len(), out.as_mut_ptr(), &mut out_len, out.len())
+        };
+        if rc != 0 { return Err(format!("ai.embed: text {i}: vtable error {rc}")); }
+        parts.push(String::from_utf8_lossy(&out[..out_len.min(out.len())]).into_owned());
+    }
+    Ok(format!("[{}]", parts.join(",")))
+}
+
+#[cfg(test)]
+mod embed_batch_tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_list_answers_an_empty_list_without_a_model() {
+        assert_eq!(embed_batch_command(r#"{"texts":[]}"#).unwrap(), "[]");
+    }
+
+    #[test]
+    fn bad_arguments_are_refused_with_a_clear_message() {
+        assert!(embed_batch_command("not json").unwrap_err().contains("invalid arguments"));
+        assert!(embed_batch_command(r#"{"texts":"one"}"#).unwrap_err().contains("invalid arguments"));
+        assert!(embed_batch_command(r#"{}"#).unwrap_err().contains("invalid arguments"));
+        assert!(embed_batch_command(r#"{"texts":[1,2]}"#).unwrap_err().contains("invalid arguments"));
+    }
+
+    #[test]
+    fn a_batch_over_the_limit_is_refused_before_anything_loads() {
+        let many = serde_json::json!({ "texts": vec!["x"; MAX_EMBED_BATCH + 1] }).to_string();
+        let err = embed_batch_command(&many).unwrap_err();
+        assert!(err.contains("the most is 256"), "{err}");
+        let exact = serde_json::json!({ "texts": Vec::<String>::new() }).to_string();
+        assert_eq!(embed_batch_command(&exact).unwrap(), "[]");
+    }
+}

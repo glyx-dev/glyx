@@ -304,6 +304,46 @@ impl Streams {
         run: impl FnOnce(&mut dyn FnMut(&str) -> bool) -> Result<(), String> + Send + 'static,
         owner: Option<u32>,
     ) -> Result<u32, String> {
+        self.open_generator_with_cap("ai", run, owner)
+    }
+
+    /// Start a stream whose producer is an async task (a database cursor), for window `owner`. `make` is given the queue's sender, the count
+    /// of pieces produced (for tests) and the stop flag, and returns the future that does the work: it should `send(..).await` each piece, which
+    /// waits when the queue is full (so a slow consumer holds the producer back) and fails once the stream is closed. Cancelling the stream
+    /// aborts the task, which drops whatever it held (a database connection). An `Err` sent is what the next `read` reports. The stream
+    /// carries `cap`; must be called inside the Tokio runtime.
+    pub(crate) fn open_task_with_cap<F, Fut>(&self, cap: &'static str, make: F, owner: Option<u32>) -> Result<u32, String>
+    where
+        F: FnOnce(mpsc::Sender<Result<Vec<u8>, String>>, Arc<AtomicUsize>) -> Fut,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        self.insert(|limits| {
+            let (tx, rx) = mpsc::channel(limits.queue_chunks);
+            let produced = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let task = tokio::spawn(make(tx, Arc::clone(&produced)));
+            Entry::Reader {
+                state: tokio::sync::Mutex::new(ReaderState { rx, carry_err: None }),
+                turn: watch::channel((0, false)).0,
+                max_batch: limits.chunk_bytes * limits.queue_chunks,
+                task,
+                produced,
+                stop,
+                owner,
+                cap,
+                busy: Arc::new(AtomicBool::new(false)),
+            }
+        })
+    }
+
+    /// [`open_generator_for`](Self::open_generator_for) for a stream that carries another capability (a database cursor carries `db`): every
+    /// later call on the stream is checked against it.
+    pub(crate) fn open_generator_with_cap(
+        &self,
+        cap: &'static str,
+        run: impl FnOnce(&mut dyn FnMut(&str) -> bool) -> Result<(), String> + Send + 'static,
+        owner: Option<u32>,
+    ) -> Result<u32, String> {
         self.insert(|limits| {
             let (tx, rx) = mpsc::channel(limits.queue_chunks);
             let produced = Arc::new(AtomicUsize::new(0));
@@ -329,7 +369,7 @@ impl Streams {
                 produced,
                 stop,
                 owner,
-                cap: "ai",
+                cap,
                 busy: Arc::new(AtomicBool::new(false)),
             }
         })
@@ -884,6 +924,68 @@ pub(crate) fn generate_command(streams: &Streams, args: &str, owner: Option<u32>
     Ok(format!("{{\"id\":{id}}}"))
 }
 
+/// The arguments of `glyx_stream.query`.
+#[derive(serde::Deserialize)]
+pub(crate) struct QueryArgs {
+    /// The database file, as given to `db.open` (checked the same way).
+    pub path: String,
+    pub sql: String,
+    #[serde(default)]
+    pub params: Vec<serde_json::Value>,
+    /// Rows handed over at a time (default 200, at most 5000).
+    #[serde(rename = "batchRows")]
+    pub batch_rows: Option<usize>,
+}
+
+/// `glyx_stream.query`: a database cursor. Opens the file read-only on a connection of its own, runs the statement, and answers `{ "id": n }`;
+/// the rows come out of `glyx_stream.read` as lines of JSON, one object per row (so a read that carries several queued batches is still a
+/// list of whole lines). The cursor waits when the queue is full, so a slow consumer holds the read back instead of growing memory, and
+/// closing or cancelling the stream stops it. `check_path` is the `db.open` path rule (it answers the path to open, or why not).
+pub(crate) fn query_command(
+    streams: &Streams,
+    args: &str,
+    owner: Option<u32>,
+    check_path: impl Fn(&str) -> Result<String, String>,
+) -> Result<String, String> {
+    let a: QueryArgs = serde_json::from_str(args).map_err(|e| format!("invalid arguments: {e}"))?;
+    if a.sql.trim().is_empty() {
+        return Err("db.queryStream: a SQL statement is required".to_string());
+    }
+    let path = check_path(&a.path)?;
+    let batch_rows = a.batch_rows.unwrap_or(200).clamp(1, 5000);
+    // The cursor is an async task: each batch is sent with `send().await`, which waits when the queue is full, so a slow reader holds the
+    // read back; cancelling the stream aborts the task and the connection goes with it.
+    let (sql, params) = (a.sql, a.params);
+    let id = streams.open_task_with_cap("db", move |tx, produced| async move {
+        let pool = match glyx_db::open_read_only(&path).await {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = tx.send(Err(format!("db.queryStream: {e}"))).await;
+                return;
+            }
+        };
+        let sender = tx.clone();
+        let result = glyx_db::query_batches(&pool, &sql, params, batch_rows, |rows| {
+            let mut text = String::new();
+            for row in &rows {
+                // A row that cannot be written as JSON cannot happen for the values the database gives; skip nothing silently.
+                text.push_str(&serde_json::to_string(row).unwrap_or_else(|_| "null".to_string()));
+                text.push('\n');
+            }
+            let (sender, produced) = (sender.clone(), Arc::clone(&produced));
+            async move {
+                produced.fetch_add(1, Ordering::Relaxed);
+                sender.send(Ok(text.into_bytes())).await.is_ok()
+            }
+        }).await;
+        pool.close().await;
+        if let Err(e) = result {
+            let _ = tx.send(Err(format!("db.queryStream: {e}"))).await;
+        }
+    }, owner)?;
+    Ok(format!("{{\"id\":{id}}}"))
+}
+
 /// `glyx_stream.next`: the next batch of a walk, as `{ "items": [...] }` (every batch already queued, joined), or `{ "items": [], "done": true }`
 /// at the end. Requests are numbered and answered in order, like `glyx_stream.read`. The final batch ends with a `{ "$summary": ... }` item.
 pub(crate) async fn next_command(streams: &Streams, args: &str) -> Result<String, String> {
@@ -1137,6 +1239,12 @@ pub(crate) fn register(b: &mut BackendRegistryBuilder) {
     b.add_gated("glyx_stream.generate", &["ai"], move |args| {
         let s = Arc::clone(&s);
         async move { generate_command(&s, &args, crate::current_window()) }
+    });
+
+    let s = Arc::clone(&streams);
+    b.add_gated("glyx_stream.query", &["db"], move |args| {
+        let s = Arc::clone(&s);
+        async move { query_command(&s, &args, crate::current_window(), |p| crate::bindings::resolve_db_path_checked(p)) }
     });
 
     #[cfg(feature = "fetch")]
@@ -2225,7 +2333,141 @@ mod tests {
         SpawnOptions { stdout, stderr, stdin, timeout: timeout_ms.map(std::time::Duration::from_millis) }
     }
 
-    #[cfg(feature = "shell")]
+    // ── database cursor ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+    /// A database file with `rows` rows in `t(id, name)`, made on the test's own runtime.
+    fn seeded_db(tag: &str, rows: i64) -> String {
+        let dir = temp_dir(tag);
+        let path = dir.join("t.db").to_string_lossy().into_owned();
+        runtime().block_on(async {
+            let pool = glyx_db::open(&path).await.unwrap();
+            glyx_db::run(&pool, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)", vec![]).await.unwrap();
+            for i in 1..=rows {
+                glyx_db::run(&pool, "INSERT INTO t (id, name) VALUES (?, ?)", vec![serde_json::json!(i), serde_json::json!(format!("row {i}"))]).await.unwrap();
+            }
+            pool.close().await;
+        });
+        path
+    }
+
+    fn query_args(path: &str, sql: &str, extra: &str) -> String {
+        format!(r#"{{"path":{path:?},"sql":{sql:?}{extra}}}"#)
+    }
+
+    fn lines(bytes: &[u8]) -> Vec<serde_json::Value> {
+        std::str::from_utf8(bytes).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+
+    fn stream_id(answer: &str) -> u32 {
+        serde_json::from_str::<serde_json::Value>(answer).unwrap()["id"].as_u64().unwrap() as u32
+    }
+
+    fn remove_db(path: &str) {
+        std::fs::remove_dir_all(std::path::Path::new(path).parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_query_streams_its_rows_as_json_lines_and_ends() {
+        let path = seeded_db("query-rows", 120);
+        let s = Arc::new(limits(64, 2, 8));
+        runtime().block_on(async {
+            let args = query_args(&path, "SELECT id, name FROM t ORDER BY id", r#","batchRows":25"#);
+            let id = stream_id(&query_command(&s, &args, Some(1), |p| Ok(p.to_string())).unwrap());
+            let rows = lines(&drain(&s, id).await);
+            assert_eq!(rows.len(), 120);
+            assert_eq!(rows[0], serde_json::json!({"id": 1, "name": "row 1"}));
+            assert_eq!(rows[119]["id"], 120);
+            until(|| s.open_count() == 0).await;
+        });
+        remove_db(&path);
+    }
+
+    #[test]
+    fn query_parameters_are_bound() {
+        let path = seeded_db("query-params", 10);
+        let s = Arc::new(limits(64, 2, 8));
+        runtime().block_on(async {
+            let args = query_args(&path, "SELECT id FROM t WHERE id > ? ORDER BY id", r#","params":[7]"#);
+            let id = stream_id(&query_command(&s, &args, None, |p| Ok(p.to_string())).unwrap());
+            let ids: Vec<i64> = lines(&drain(&s, id).await).iter().map(|r| r["id"].as_i64().unwrap()).collect();
+            assert_eq!(ids, vec![8, 9, 10]);
+        });
+        remove_db(&path);
+    }
+
+    #[test]
+    fn a_slow_reader_holds_the_cursor_back_and_cancel_stops_it() {
+        let path = seeded_db("query-cancel", 3000);
+        // A queue of one small chunk: the cursor must wait for the reader instead of reading all 3000 rows ahead.
+        let s = Arc::new(limits(1, 1, 8));
+        runtime().block_on(async {
+            let args = query_args(&path, "SELECT * FROM t ORDER BY id", r#","batchRows":10"#);
+            let id = stream_id(&query_command(&s, &args, None, |p| Ok(p.to_string())).unwrap());
+            let first = s.read_next(id).await.unwrap().expect("some rows");
+            assert!(!lines(&first).is_empty());
+            // 3000 rows in batches of 10 are 300 pieces; with room for one it cannot have made them all.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert!(s.produced(id) < 300, "it ran ahead of the reader: {} pieces", s.produced(id));
+            s.cancel(id);
+            assert_eq!(s.open_count(), 0);
+        });
+        remove_db(&path);
+    }
+
+    #[test]
+    fn a_bad_statement_is_what_the_next_read_reports_and_a_write_does_not_happen() {
+        let path = seeded_db("query-bad", 1);
+        let s = Arc::new(limits(64, 2, 8));
+        runtime().block_on(async {
+            let id = stream_id(&query_command(&s, &query_args(&path, "SELEKT nonsense", ""), None, |p| Ok(p.to_string())).unwrap());
+            let err = s.read_next(id).await.unwrap_err();
+            assert!(err.contains("db.queryStream"), "{err}");
+            // A statement that writes does not get to: the cursor's connection is read-only.
+            let id = stream_id(&query_command(&s, &query_args(&path, "DELETE FROM t", ""), None, |p| Ok(p.to_string())).unwrap());
+            assert!(s.read_next(id).await.is_err());
+            let pool = glyx_db::open(&path).await.unwrap();
+            assert_eq!(glyx_db::query(&pool, "SELECT COUNT(*) AS n FROM t", vec![]).await.unwrap()[0]["n"], 1, "nothing was deleted");
+            pool.close().await;
+        });
+        remove_db(&path);
+    }
+
+    #[test]
+    fn a_query_is_refused_before_anything_starts_when_its_arguments_or_path_are_wrong() {
+        let s = Arc::new(limits(64, 2, 8));
+        runtime().block_on(async {
+            let ok = |p: &str| Ok(p.to_string());
+            assert!(query_command(&s, "not json", None, ok).unwrap_err().contains("invalid arguments"));
+            assert!(query_command(&s, r#"{"path":"a.db"}"#, None, ok).unwrap_err().contains("invalid arguments"));
+            assert!(query_command(&s, &query_args("a.db", "   ", ""), None, ok).unwrap_err().contains("SQL statement"));
+            assert!(query_command(&s, &query_args("a.db", "SELECT 1", ""), None, |_| Err("db path denied".to_string())).unwrap_err().contains("denied"));
+            assert_eq!(s.open_count(), 0, "nothing was left open");
+        });
+    }
+
+    #[test]
+    fn an_in_memory_database_has_no_cursor_and_says_why() {
+        let s = Arc::new(limits(64, 2, 8));
+        runtime().block_on(async {
+            let id = stream_id(&query_command(&s, &query_args(":memory:", "SELECT 1", ""), None, |p| Ok(p.to_string())).unwrap());
+            let err = s.read_next(id).await.unwrap_err();
+            assert!(err.contains("database file"), "{err}");
+        });
+    }
+
+    #[test]
+    fn a_query_stream_carries_the_db_capability_and_dies_with_its_window() {
+        let path = seeded_db("query-cap", 5);
+        let s = Arc::new(limits(64, 2, 8));
+        runtime().block_on(async {
+            let id = stream_id(&query_command(&s, &query_args(&path, "SELECT * FROM t", ""), Some(3), |p| Ok(p.to_string())).unwrap());
+            assert_eq!(s.capability_of(id), Ok("db"));
+            s.close_window(3);
+            assert_eq!(s.open_count(), 0);
+        });
+        remove_db(&path);
+    }
+
     async fn drain(s: &Streams, id: u32) -> Vec<u8> {
         let mut out = Vec::new();
         while let Some(chunk) = s.read_next(id).await.unwrap() {

@@ -1,5 +1,6 @@
 // @glyx-dev/react — SQLite database + vector database API.
 import { _noBinding } from './_shared.js';
+import { _readStreamOf, _streamCall, streamLines } from './streams.js';
 
 // ── SQLite database API ───────────────────────────────────────────────────────
 //
@@ -67,6 +68,9 @@ async function _runBackup(handle: any, dir: any, keep: number) {
   }
 }
 
+// The path each open handle was opened with: a row cursor opens the file again on a connection of its own (see `db.queryStream`).
+const _dbPaths = new Map<number, string>();
+
 /** Resolve the handle: explicit number > default > error. */
 function _dbHandle(h: any) {
   if (typeof h === 'number') return h;
@@ -85,6 +89,7 @@ export const db = {
     typeof __glyx_db_open !== 'undefined'
       ? __glyx_db_open(path).then((s: any) => {
           const h = Number(s);
+          _dbPaths.set(h, String(path));
           if (_defaultHandle === null) _defaultHandle = h;
           return h;
         })
@@ -103,6 +108,7 @@ export const db = {
     const h = handle ?? _defaultHandle;
     if (h === null || h === undefined) return Promise.resolve();
     if (_defaultHandle === h) _defaultHandle = null;
+    _dbPaths.delete(h);
     return typeof __glyx_db_close !== 'undefined'
       ? __glyx_db_close(h)
       : _noBinding('db.close');
@@ -127,6 +133,42 @@ export const db = {
     return typeof __glyx_db_query !== 'undefined'
       ? __glyx_db_query(handle, sql, JSON.stringify(params)).then(JSON.parse)
       : _noBinding('db.query');
+  },
+
+  /**
+   * Read the rows of a SELECT one at a time, as they are read from the file, instead of all at once: memory stays at a few hundred rows
+   * however big the result is, and the first rows are there before the last are read.
+   *
+   *   for await (const row of db.queryStream('SELECT * FROM events ORDER BY at')) { ... }
+   *   for await (const row of db.queryStream(handle, 'SELECT * FROM events WHERE kind = ?', ['click'], { batchRows: 500 })) { ... }
+   *
+   * Overloaded like `db.query` (the handle is optional when a default is set). `break` out of the loop and the read stops. A few things
+   * differ from `db.query`: the cursor runs on its own read-only connection (so it cannot write, and a long read does not hold up the
+   * app's own statements), which means an in-memory database has no cursor; it sees the database as it is when it starts, not later writes;
+   * and values come back as the database stores them, as for `db.query`.
+   *
+   * @param {{ batchRows?: number }} [opts]  rows read at a time, 1 to 5000 (default 200)
+   * @returns {AsyncIterable<Object>}
+   */
+  queryStream: (handleOrSql: any, a: any = [], b: any = [], c: any = {}): AsyncIterable<any> => {
+    const isExplicit = typeof handleOrSql === 'number';
+    const handle = isExplicit ? handleOrSql : _dbHandle(null);
+    const sql    = isExplicit ? a : handleOrSql;
+    const params = isExplicit ? b : a;
+    const opts   = (isExplicit ? c : b) ?? {};
+    return {
+      async *[Symbol.asyncIterator]() {
+        if (typeof (globalThis as any).__glyx_backend_call2 !== 'function') await _noBinding('db.queryStream');
+        const path = _dbPaths.get(handle);
+        if (path === undefined) throw new Error(`db.queryStream: unknown handle ${handle} (open the database with db.open first)`);
+        const opened = await _streamCall('glyx_stream.query', { path, sql: String(sql), params: Array.isArray(params) ? params : [], batchRows: opts.batchRows });
+        const stream = _readStreamOf(opened.id);
+        // Rows arrive as lines of JSON; breaking out of this loop cancels the read (streamLines does it).
+        for await (const line of streamLines(stream)) {
+          if (line.length > 0) yield JSON.parse(line);
+        }
+      },
+    };
   },
 
   /**

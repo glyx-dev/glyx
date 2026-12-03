@@ -3703,6 +3703,7 @@ name = "glyx-db"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "futures-util",
  "libsqlite3-sys",
  "log",
  "serde_json",

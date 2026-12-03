@@ -46,6 +46,14 @@ pub(super) fn cmd_build(
         }
     }
 
+    // `public/`, `assets/` and `migrations/` next to the binary too, so the built app works when started from its own folder
+    // (an image at `./public/logo.svg` is found relative to where the app is started, not relative to the project).
+    if let Some(dir) = bin_path.as_deref().and_then(|b| b.parent()) {
+        if let Err(e) = super::copy_static_folders(Path::new("."), dir) {
+            log::warn!("static folders not copied: {e}");
+        }
+    }
+
     if check_performance {
         if let Some(bin) = &bin_path {
             run_perf_check(bin, perf_budget, perf_duration)?;
@@ -383,6 +391,32 @@ fn precompile_with_runner(runner: &Path, app_js: &Path, snapshot: &Path, engine:
 /// icon-embedding step (rcedit rewrites the PE image and discards anything
 /// appended past the end of the file it recognizes, so the trailer must be
 /// re-written — with fresh offsets — after rcedit runs, not just copied).
+/// How many times, and how long between tries, to wait for a file another process holds (see [`retry_while_locked`]). About 9 s in all.
+const LOCK_RETRIES: u32 = 12;
+const LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Whether `e` is Windows saying another process has the file open (ERROR_SHARING_VIOLATION 32, ERROR_LOCK_VIOLATION 33). Never true
+/// elsewhere: on Unix those numbers mean something else.
+fn is_locked_by_another_process(e: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(32) | Some(33))
+}
+
+/// Run `op`, and if it fails only because another process holds the file, try again after `delay`, up to `tries` times in all. Any
+/// other error is returned at once, and the last error is returned when the tries run out.
+fn retry_while_locked<T>(tries: u32, delay: std::time::Duration, mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut attempt = 1;
+    loop {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) if is_locked_by_another_process(&e) && attempt < tries => {
+                attempt += 1;
+                std::thread::sleep(delay);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 pub(super) fn write_trailer(dest: &Path, snap_bytes: &[u8], js_bytes: &[u8], config_bytes: &[u8], flags: u32) -> Result<u32> {
     use std::io::Write;
 
@@ -401,9 +435,9 @@ pub(super) fn write_trailer(dest: &Path, snap_bytes: &[u8], js_bytes: &[u8], con
     let js_offset   = snap_offset + snap_bytes.len() as u64;
     let cfg_offset  = js_offset   + js_bytes.len()   as u64;
 
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(dest)
+    // The runner was copied to `dest` a moment ago; on Windows an antivirus scan or the indexer can still hold the new file for a
+    // second or two, and opening it then fails with a sharing violation. Wait it out instead of failing a first build.
+    let mut file = retry_while_locked(LOCK_RETRIES, LOCK_RETRY_DELAY, || std::fs::OpenOptions::new().append(true).open(dest))
         .with_context(|| format!("open {} for append", dest.display()))?;
 
     file.write_all(snap_bytes)  .context("write snapshot")?;
@@ -839,6 +873,52 @@ mod cap_staging_tests {
         assert_eq!(cap_release_asset("camera", "macos", "arm64"), "glyx_cap_camera-macos.dylib");
         assert_eq!(cap_release_asset("camera", "macos", "x64"), "glyx_cap_camera-macos-x64.dylib");
         assert_eq!(cap_release_asset("hid", "linux", "x64"), "glyx_cap_hid-linux.so");
+    }
+
+    fn locked() -> std::io::Error {
+        std::io::Error::from_raw_os_error(32)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_another_process_holds_is_waited_for() {
+        let mut calls = 0;
+        let got = retry_while_locked(5, std::time::Duration::from_millis(1), || {
+            calls += 1;
+            if calls < 3 { Err(locked()) } else { Ok("opened") }
+        });
+        assert_eq!(got.unwrap(), "opened");
+        assert_eq!(calls, 3, "two failures, then the third try worked");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_wait_ends_and_the_last_error_comes_back() {
+        let mut calls = 0;
+        let got: std::io::Result<()> = retry_while_locked(4, std::time::Duration::from_millis(1), || {
+            calls += 1;
+            Err(locked())
+        });
+        assert_eq!(got.unwrap_err().raw_os_error(), Some(32));
+        assert_eq!(calls, 4, "it tried as many times as it was allowed to, and no more");
+    }
+
+    #[test]
+    fn any_other_error_is_returned_at_once() {
+        let mut calls = 0;
+        let got: std::io::Result<()> = retry_while_locked(5, std::time::Duration::from_millis(1), || {
+            calls += 1;
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"))
+        });
+        assert_eq!(got.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(calls, 1, "a missing file is not a reason to wait");
+    }
+
+    #[test]
+    fn the_first_try_that_works_is_not_repeated() {
+        let mut calls = 0;
+        assert_eq!(retry_while_locked(5, std::time::Duration::from_millis(1), || { calls += 1; Ok(7) }).unwrap(), 7);
+        assert_eq!(calls, 1);
     }
 
     #[test]

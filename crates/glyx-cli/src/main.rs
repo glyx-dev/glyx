@@ -1266,6 +1266,22 @@ fn find_workspace_root() -> Result<Option<PathBuf>> {
     }
 }
 
+/// The project folders an app reads at run time by a relative path (`public/` for images and other static files, `assets/` for the icon
+/// and the like, `migrations/` for the database): copied from the project at `src_root` into `dest_root`, keeping the names. The app
+/// resolves `./public/logo.svg` against the folder it is started from, so these must sit next to the executable. A folder that is not there
+/// is skipped; nothing is copied onto itself.
+pub(crate) fn copy_static_folders(src_root: &Path, dest_root: &Path) -> Result<()> {
+    for name in ["public", "assets", "migrations"] {
+        let src = src_root.join(name);
+        if !src.is_dir() { continue; }
+        let dst = dest_root.join(name);
+        let same = std::fs::canonicalize(&src).ok().zip(std::fs::canonicalize(&dst).ok()).is_some_and(|(a, b)| a == b);
+        if same { continue; }
+        copy_dir_all(&src, &dst).with_context(|| format!("copy {name}/"))?;
+    }
+    Ok(())
+}
+
 fn copy_runtime_files(dest_root: &Path) -> Result<()> {
     let build_mode = std::fs::read_to_string("target/glyx/build-mode")
         .unwrap_or_else(|_| "portable".into());
@@ -1290,10 +1306,7 @@ fn copy_runtime_files(dest_root: &Path) -> Result<()> {
             println!("  ⚠ JS bundle {output} not found: run `glyx build` first");
         }
     }
-    let assets_dir = PathBuf::from("assets");
-    if assets_dir.exists() { copy_dir_all(&assets_dir, &dest_root.join("assets"))?; }
-    let migrations_dir = PathBuf::from("migrations");
-    if migrations_dir.exists() { copy_dir_all(&migrations_dir, &dest_root.join("migrations"))?; }
+    copy_static_folders(Path::new("."), dest_root)?;
 
     // Hash any capability modules present in the project root and write
     // glyx-caps.lock next to the exe so the runtime can verify them at startup.
@@ -1917,5 +1930,64 @@ mod workspace_detection_tests {
         assert_eq!(workspace_of_built_exe(Path::new("/usr/local/bin/glyx"), is_ws), None);
         // a `target` folder that isn't under the workspace
         assert_eq!(workspace_of_built_exe(Path::new("/other/target/debug/glyx"), is_ws), None);
+    }
+}
+
+#[cfg(test)]
+mod static_folder_tests {
+    use super::copy_static_folders;
+    use std::path::PathBuf;
+
+    fn temp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("glyx-static-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn public_assets_and_migrations_are_copied_with_their_contents() {
+        let (src, dst) = (temp("src"), temp("dst"));
+        std::fs::create_dir_all(src.join("public/img")).unwrap();
+        std::fs::write(src.join("public/glyx-mark.svg"), "<svg/>").unwrap();
+        std::fs::write(src.join("public/img/a.png"), [1u8, 2, 3]).unwrap();
+        std::fs::create_dir_all(src.join("assets")).unwrap();
+        std::fs::write(src.join("assets/icon.png"), [9u8]).unwrap();
+        std::fs::create_dir_all(src.join("migrations")).unwrap();
+        std::fs::write(src.join("migrations/001.sql"), "create table t(x);").unwrap();
+        std::fs::create_dir_all(src.join("src")).unwrap();
+        std::fs::write(src.join("src/app.tsx"), "secret source").unwrap();
+        copy_static_folders(&src, &dst).unwrap();
+        assert_eq!(std::fs::read_to_string(dst.join("public/glyx-mark.svg")).unwrap(), "<svg/>");
+        assert_eq!(std::fs::read(dst.join("public/img/a.png")).unwrap(), vec![1u8, 2, 3]);
+        assert_eq!(std::fs::read(dst.join("assets/icon.png")).unwrap(), vec![9u8]);
+        assert!(dst.join("migrations/001.sql").is_file());
+        assert!(!dst.join("src").exists(), "the app's sources are not shipped");
+        std::fs::remove_dir_all(src).ok();
+        std::fs::remove_dir_all(dst).ok();
+    }
+
+    #[test]
+    fn a_folder_the_project_does_not_have_is_skipped_and_a_second_copy_overwrites() {
+        let (src, dst) = (temp("skip-src"), temp("skip-dst"));
+        std::fs::create_dir_all(src.join("public")).unwrap();
+        std::fs::write(src.join("public/a.txt"), "one").unwrap();
+        copy_static_folders(&src, &dst).unwrap();
+        assert!(!dst.join("assets").exists() && !dst.join("migrations").exists());
+        std::fs::write(src.join("public/a.txt"), "two").unwrap();
+        copy_static_folders(&src, &dst).unwrap();
+        assert_eq!(std::fs::read_to_string(dst.join("public/a.txt")).unwrap(), "two");
+        std::fs::remove_dir_all(src).ok();
+        std::fs::remove_dir_all(dst).ok();
+    }
+
+    #[test]
+    fn nothing_is_copied_onto_itself() {
+        let d = temp("self");
+        std::fs::create_dir_all(d.join("public")).unwrap();
+        std::fs::write(d.join("public/a.txt"), "kept").unwrap();
+        copy_static_folders(&d, &d).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("public/a.txt")).unwrap(), "kept");
+        std::fs::remove_dir_all(d).ok();
     }
 }

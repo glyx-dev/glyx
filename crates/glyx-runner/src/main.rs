@@ -146,7 +146,8 @@ fn pending_js_staging_path() -> Option<std::path::PathBuf> {
 /// Load and verify a staged JS update.
 ///
 /// Reads `pending.js` and its `.sig` sidecar, verifies the Ed25519 signature
-/// against the embedded `UPDATE_PUBKEY`, and returns the JS source on success.
+/// against the app's own update keys (`updater.publicKeys`; Glyx's embedded `UPDATE_PUBKEY` when it declares none), and returns the JS source on success.
+/// The keys must already be registered (see `main`).
 ///
 /// On any failure (missing sig, bad sig, I/O error) both files are deleted
 /// and `None` is returned so the normal embedded bundle is used instead.
@@ -173,7 +174,7 @@ fn load_verified_pending_js() -> Option<String> {
 
     // F3: verify_signed_file_bytes reads, verifies, and returns the same bytes
     // in one step — no second read, so there is no verify→execute TOCTOU window.
-    match glyx_verify::verify_signed_file_bytes(&js_path, &sig_path, &glyx_verify::UPDATE_PUBKEY) {
+    match glyx_verify::verify_update_file_bytes(&js_path, &sig_path) {
         Ok(bytes) => {
             match String::from_utf8(bytes) {
                 Ok(src) => {
@@ -230,17 +231,23 @@ fn main() {
         .filter_module("naga",      log::LevelFilter::Warn)
         .init();
 
+    glyx_core::startup_mark("runner: logger ready");
+
+    // The app's config first, because it says whose key signs the app's updates (`updater.publicKeys`): the keys are registered
+    // (once, from Rust; no script can set them) before a staged update is checked.
+    let trailer = read_trailer();
+    if trailer.is_some() { glyx_core::startup_mark("runner: trailer read"); }
+    glyx_core::trust_update_keys_from_config(trailer.as_ref().map(|p| p.config_json.as_str()));
+
     // Check for a staged JS-only update before loading the normal bundle.
     // The update is only applied if its Ed25519 signature (written alongside
-    // by updater_download_js) verifies against the embedded UPDATE_PUBKEY.
+    // by updater_download_js) verifies against the app's update keys.
     // A missing or invalid sig deletes both files and falls back to the
     // embedded bundle — a tampered pending.js is never executed.
-    glyx_core::startup_mark("runner: logger ready");
     let pending_js = load_verified_pending_js();
     glyx_core::startup_mark("runner: pending update checked");
 
-    let mut config = if let Some(payload) = read_trailer() {
-        glyx_core::startup_mark("runner: trailer read");
+    let mut config = if let Some(payload) = trailer {
         eprintln!("[glyx] Loading app from embedded binary trailer.");
         glyx_core::AppConfig::from_trailer(payload.snapshot, payload.js_src, payload.js_compiled, &payload.config_json)
     } else {

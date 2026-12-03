@@ -3673,6 +3673,7 @@ dependencies = [
  "glyx-shell",
  "glyx-sysapi",
  "glyx-text",
+ "glyx-verify",
  "image",
  "log",
  "lru",
@@ -3954,6 +3955,7 @@ dependencies = [
 name = "glyx-verify"
 version = "0.2.0"
 dependencies = [
+ "base64 0.22.1",
  "ed25519-dalek",
  "log",
  "thiserror 1.0.69",

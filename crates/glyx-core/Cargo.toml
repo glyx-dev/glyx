@@ -31,6 +31,7 @@ webview  = ["glyx-runtime/webview"]
 a11y     = ["glyx-shell/a11y", "glyx-runtime/a11y", "dep:accesskit", "glyx-text/accesskit"]
 
 [dependencies]
+glyx-verify  = { path = "../glyx-verify" }
 glyx-gpu      = { path = "../glyx-gpu" }
 glyx-security = { path = "../glyx-security" }
 glyx-settings = { path = "../glyx-settings", features = ["json"] }

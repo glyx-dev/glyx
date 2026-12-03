@@ -33,6 +33,57 @@ pub(super) struct UpdaterCfgJson {
     pub(super) repo:     String,
     #[serde(rename = "binName")]
     pub(super) bin_name: String,
+    /// The public keys the app trusts for its own updates (see `trust_update_keys_from_config`).
+    #[serde(default, rename = "publicKeys")]
+    pub(super) public_keys: Vec<UpdateKeyJson>,
+}
+
+/// One entry of `updater.publicKeys`: `{ "id": "main", "key": "<base64 or hex of the 32-byte Ed25519 public key>" }`.
+#[derive(serde::Deserialize)]
+pub(super) struct UpdateKeyJson {
+    #[serde(default)]
+    pub(super) id:  String,
+    pub(super) key: String,
+}
+
+/// The keys of an `updater.publicKeys` list, parsed. A key that does not parse is an error naming it (and nothing is trusted from a list
+/// with a bad key: a half-read list could leave an app trusting fewer keys than it meant to, or the wrong ones).
+pub(super) fn parse_update_keys(list: &[UpdateKeyJson]) -> Result<Vec<glyx_verify::AppKey>, String> {
+    let mut out = Vec::with_capacity(list.len());
+    for (i, entry) in list.iter().enumerate() {
+        let id = if entry.id.trim().is_empty() { format!("key{}", i + 1) } else { entry.id.trim().to_string() };
+        let key = glyx_verify::parse_public_key(&entry.key).map_err(|e| format!("updater.publicKeys[{i}] ({id}): {e}"))?;
+        if out.iter().any(|k: &glyx_verify::AppKey| k.key == key) {
+            return Err(format!("updater.publicKeys[{i}] ({id}) repeats an earlier key"));
+        }
+        out.push(glyx_verify::AppKey { id, key });
+    }
+    Ok(out)
+}
+
+/// Register the keys an app trusts for its own updates, from its config (`updater.publicKeys`). Called once, early, by the host: the runner
+/// does it before it checks a staged update. Nothing in JavaScript can call this, and the first call wins, so a key cannot be added or
+/// swapped later. With no keys declared the app's updates are checked against Glyx's built-in key (as before); a list with a key that does
+/// not parse registers nothing and logs why, so the updater stays on the built-in key rather than half-trusting the list.
+pub fn trust_update_keys_from_config(config_json: Option<&str>) {
+    let json = match config_json {
+        Some(j) => j.to_string(),
+        None => read_config_json().unwrap_or_default(),
+    };
+    #[derive(serde::Deserialize)]
+    struct OnlyUpdater { updater: Option<UpdaterCfgJson> }
+    let Ok(parsed) = serde_json::from_str::<OnlyUpdater>(&json) else { return };
+    let Some(updater) = parsed.updater else { return };
+    if updater.public_keys.is_empty() { return; }
+    match parse_update_keys(&updater.public_keys) {
+        Ok(keys) => {
+            let count = keys.len();
+            if glyx_verify::set_app_update_keys(keys) {
+                log::info!("[updater] updates are verified with the app's own key{} from updater.publicKeys", if count == 1 { "" } else { "s" });
+            }
+        }
+        Err(e) => log::error!("[updater] {e} - none of updater.publicKeys is trusted, so updates are checked against Glyx's built-in key and an update signed with yours will be refused"),
+    }
 }
 
 /// A single JS plugin entry from `glyx.config.json`.
@@ -462,6 +513,8 @@ pub(super) fn apply_config_json(json: &str, cfg: &mut WindowConfig) -> (Capabili
     glyx_security::init_version(version);
 
     if let Some(u) = file.as_ref().and_then(|f| f.updater.as_ref()) {
+        // Hosts other than the runner register the app's update keys here (the runner already did, before the staged update check).
+        trust_update_keys_from_config(Some(json));
         glyx_security::init_update_origin(glyx_security::UpdateOrigin {
             owner:    u.owner.clone(),
             repo:     u.repo.clone(),
@@ -804,5 +857,54 @@ mod tests {
     fn missing_name_falls_back_to_index_based_name() {
         let p = plugin("src/plugins/foo.plugin.js", None, &[]);
         assert_eq!(validate_plugin_entry(&p, 3, None), Some("plugin3".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod update_key_tests {
+    use super::*;
+
+    fn entry(id: &str, key: &str) -> UpdateKeyJson {
+        UpdateKeyJson { id: id.to_string(), key: key.to_string() }
+    }
+
+    fn hex_of(b: u8) -> String {
+        std::iter::repeat(format!("{b:02x}")).take(32).collect()
+    }
+
+    #[test]
+    fn keys_in_the_config_are_parsed_in_order_with_their_names() {
+        let b64 = glyx_verify::encode_public_key(&[7u8; 32]);
+        let keys = parse_update_keys(&[entry("main", &hex_of(1)), entry("backup", &b64)]).unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!((keys[0].id.as_str(), keys[0].key), ("main", [1u8; 32]));
+        assert_eq!((keys[1].id.as_str(), keys[1].key), ("backup", [7u8; 32]));
+    }
+
+    #[test]
+    fn a_key_without_a_name_gets_one_from_its_place() {
+        let keys = parse_update_keys(&[entry("", &hex_of(1)), entry("  ", &hex_of(2))]).unwrap();
+        assert_eq!((keys[0].id.as_str(), keys[1].id.as_str()), ("key1", "key2"));
+    }
+
+    #[test]
+    fn a_bad_key_is_an_error_that_names_it_and_trusts_nothing_from_the_list() {
+        let err = parse_update_keys(&[entry("main", &hex_of(1)), entry("backup", "not a key!!")]).unwrap_err();
+        assert!(err.contains("updater.publicKeys[1]") && err.contains("backup"), "{err}");
+        assert!(parse_update_keys(&[entry("main", "")]).unwrap_err().contains("empty"));
+    }
+
+    #[test]
+    fn the_same_key_twice_is_refused() {
+        let err = parse_update_keys(&[entry("a", &hex_of(1)), entry("b", &hex_of(1))]).unwrap_err();
+        assert!(err.contains("repeats"), "{err}");
+    }
+
+    #[test]
+    fn the_updater_block_reads_its_public_keys_and_an_old_config_without_them_still_parses() {
+        let with: GlyxConfigFile = serde_json::from_str(r#"{"updater":{"owner":"o","repo":"r","binName":"b","publicKeys":[{"id":"main","key":"00"}]}}"#).unwrap();
+        assert_eq!(with.updater.unwrap().public_keys.len(), 1);
+        let without: GlyxConfigFile = serde_json::from_str(r#"{"updater":{"owner":"o","repo":"r","binName":"b"}}"#).unwrap();
+        assert!(without.updater.unwrap().public_keys.is_empty());
     }
 }

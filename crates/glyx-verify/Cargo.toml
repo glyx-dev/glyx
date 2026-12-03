@@ -10,3 +10,4 @@ signing = []  # enables sign_ed25519(); activate only in test/CI tooling, never 
 ed25519-dalek = { workspace = true }
 log           = { workspace = true }
 thiserror     = { workspace = true }
+base64        = { workspace = true }

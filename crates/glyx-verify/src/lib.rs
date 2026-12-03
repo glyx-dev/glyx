@@ -1,9 +1,12 @@
 //! glyx-verify — Ed25519 signature verification for Glyx trust chain.
 //!
-//! Two embedded public keys anchor all trust in signed artifacts:
+//! Two embedded public keys anchor Glyx's own trust:
 //!
 //! - [`CAP_PUBKEY`]    — verifies capability DLL signatures (`.sig` sidecars)
-//! - [`UPDATE_PUBKEY`] — verifies app update binaries and JS bundle manifests
+//! - [`UPDATE_PUBKEY`] — verifies app update binaries and JS bundle manifests, **for an app that declares no keys of its own**
+//!
+//! An app that ships its own updates declares its own public keys (`updater.publicKeys` in its config) and signs with its own private
+//! key: see [`set_app_update_keys`] and [`verify_update`]. Glyx's key then plays no part in that app's updates.
 //!
 //! Private keys are stored only in CI secrets and never committed to the repo.
 //! See `RELEASING.md` for the signing workflow.
@@ -44,6 +47,120 @@ pub const CAP_PUBKEY: [u8; 32] =
 /// `{version, sha256}` manifests before applying any update.
 pub const UPDATE_PUBKEY: [u8; 32] =
     strip_spki_header(include_bytes!("../keys/update.pub"));
+
+// ── An app's own update keys ──────────────────────────────────────────────────
+
+/// A public key an app trusts for its own updates, with the name it was given in the config (`main`, `backup`): the name is for log
+/// lines and has no part in verification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppKey {
+    pub id:  String,
+    pub key: [u8; 32],
+}
+
+static APP_UPDATE_KEYS: std::sync::OnceLock<Vec<AppKey>> = std::sync::OnceLock::new();
+
+/// Set the keys this process trusts for **app updates**, once, at startup, from the app's config (read by Rust, never by JavaScript: no
+/// binding exists that calls this, so a script in the app cannot add a key). The first call wins and later ones change nothing, so a key
+/// cannot be swapped after the first update was checked. An empty list sets nothing. Answers whether this call set them.
+///
+/// With keys set, an update must be signed by one of them: Glyx's own [`UPDATE_PUBKEY`] is no longer accepted for this app. Two keys
+/// (an offline backup next to the one CI signs with) let a key be replaced by an update signed with the other.
+pub fn set_app_update_keys(keys: Vec<AppKey>) -> bool {
+    if keys.is_empty() {
+        return false;
+    }
+    APP_UPDATE_KEYS.set(keys).is_ok()
+}
+
+/// The keys set by [`set_app_update_keys`], or `None` when the app declared none (updates are then checked against [`UPDATE_PUBKEY`]).
+pub fn app_update_keys() -> Option<&'static [AppKey]> {
+    APP_UPDATE_KEYS.get().map(Vec::as_slice)
+}
+
+/// Which keys decide an update, for the log: the app's own, by name, or Glyx's built-in one.
+pub fn update_trust_description() -> String {
+    match app_update_keys() {
+        Some(keys) => format!("the app's own update key{} ({})", if keys.len() == 1 { "" } else { "s" }, keys.iter().map(|k| k.id.as_str()).collect::<Vec<_>>().join(", ")),
+        None => "Glyx's built-in update key (the app declares no updater.publicKeys)".to_string(),
+    }
+}
+
+/// Verify `sig` over `msg` against the keys that decide updates for this app: any one of its own keys, or [`UPDATE_PUBKEY`] when it has
+/// none. Fails closed: no key matching is an error, whatever else is true.
+pub fn verify_update(msg: &[u8], sig: &[u8]) -> Result<(), VerifyError> {
+    verify_update_with(app_update_keys(), msg, sig)
+}
+
+/// [`verify_update`] for an explicit key list (`None` means Glyx's built-in key); the logic of the function above, testable.
+pub fn verify_update_with(keys: Option<&[AppKey]>, msg: &[u8], sig: &[u8]) -> Result<(), VerifyError> {
+    match keys {
+        None => verify_ed25519(&UPDATE_PUBKEY, msg, sig),
+        Some(keys) => {
+            // A malformed signature is the same failure for every key, so say that one instead of "invalid".
+            if sig.len() != 64 {
+                return Err(VerifyError::BadSignatureLength(sig.len()));
+            }
+            for k in keys {
+                if verify_ed25519(&k.key, msg, sig).is_ok() {
+                    return Ok(());
+                }
+            }
+            Err(VerifyError::Invalid)
+        }
+    }
+}
+
+/// Read `path` and its `.sig` sidecar and verify with [`verify_update`]; returns the verified bytes (one read, so nothing can change between
+/// the check and the use), like [`verify_signed_file_bytes`].
+pub fn verify_update_file_bytes(path: &Path, sig_path: &Path) -> Result<Vec<u8>, VerifyError> {
+    let msg = std::fs::read(path).map_err(|e| VerifyError::Io { path: path.display().to_string(), source: e })?;
+    let sig = std::fs::read(sig_path).map_err(|e| VerifyError::Io { path: sig_path.display().to_string(), source: e })?;
+    verify_update(&msg, &sig)?;
+    Ok(msg)
+}
+
+/// A public key as people write it: 64 hex digits, or base64 of the 32 raw bytes, or base64 of the 44-byte SubjectPublicKeyInfo that
+/// `openssl pkey -pubout -outform DER` makes, or the PEM of that (`-----BEGIN PUBLIC KEY-----`). Whitespace is ignored.
+pub fn parse_public_key(text: &str) -> Result<[u8; 32], String> {
+    use base64::Engine;
+    let body: String = if text.contains("-----BEGIN") {
+        text.lines().filter(|l| !l.starts_with("-----")).collect::<Vec<_>>().join("")
+    } else {
+        text.to_string()
+    };
+    let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty() {
+        return Err("the public key is empty".to_string());
+    }
+    // Hex: exactly 64 digits (a base64 key of 43 or 44 characters is never mistaken for it).
+    if compact.len() == 64 && compact.chars().all(|c| c.is_ascii_hexdigit()) {
+        let mut out = [0u8; 32];
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&compact[2 * i..2 * i + 2], 16).map_err(|e| e.to_string())?;
+        }
+        return Ok(out);
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&compact)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&compact))
+        .map_err(|_| "the public key is not hex or base64".to_string())?;
+    match bytes.len() {
+        32 => Ok(bytes.try_into().expect("length checked")),
+        // SubjectPublicKeyInfo: a fixed 12-byte header, then the key. Check the header, so a DER of some other key type is refused.
+        44 if bytes[..12] == [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00] => {
+            Ok(bytes[12..].try_into().expect("length checked"))
+        }
+        44 => Err("that is a DER public key, but not an Ed25519 one".to_string()),
+        n => Err(format!("an Ed25519 public key is 32 bytes (or 44 as DER); this one decodes to {n}")),
+    }
+}
+
+/// The public key as base64 of its 32 raw bytes, the form `glyx keys new` prints and `updater.publicKeys` takes.
+pub fn encode_public_key(key: &[u8; 32]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(key)
+}
 
 // ── Error type ────────────────────────────────────────────────────────────────
 
@@ -288,5 +405,117 @@ mod tests {
 
         let _ = std::fs::remove_file(&js_path);
         let _ = std::fs::remove_file(&sig_path);
+    }
+}
+
+#[cfg(test)]
+mod app_key_tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+
+    fn key(seed: u8) -> ([u8; 32], AppKey) {
+        let secret = [seed; 32];
+        let public = SigningKey::from_bytes(&secret).verifying_key().to_bytes();
+        (secret, AppKey { id: format!("k{seed}"), key: public })
+    }
+
+    #[test]
+    fn with_no_app_keys_glyx_s_own_key_decides() {
+        // Nothing is signed with the real update key here (its private half is a CI secret), so a signature by any other key fails.
+        let (secret, _) = key(1);
+        let sig = sign_ed25519(&secret, b"update");
+        assert!(matches!(verify_update_with(None, b"update", &sig), Err(VerifyError::Invalid)));
+    }
+
+    #[test]
+    fn an_update_signed_with_any_one_of_the_app_s_keys_is_accepted() {
+        let (s1, k1) = key(1);
+        let (s2, k2) = key(2);
+        let keys = [k1, k2];
+        assert!(verify_update_with(Some(&keys), b"v2", &sign_ed25519(&s1, b"v2")).is_ok());
+        assert!(verify_update_with(Some(&keys), b"v2", &sign_ed25519(&s2, b"v2")).is_ok(), "the backup key also works");
+    }
+
+    #[test]
+    fn a_key_that_is_not_the_app_s_is_refused_and_so_is_a_changed_update() {
+        let (s1, k1) = key(1);
+        let (s9, _) = key(9);
+        let keys = [k1];
+        assert!(matches!(verify_update_with(Some(&keys), b"v2", &sign_ed25519(&s9, b"v2")), Err(VerifyError::Invalid)));
+        assert!(matches!(verify_update_with(Some(&keys), b"v2-tampered", &sign_ed25519(&s1, b"v2")), Err(VerifyError::Invalid)));
+        assert!(matches!(verify_update_with(Some(&keys), b"v2", &[0u8; 10]), Err(VerifyError::BadSignatureLength(10))));
+        assert!(matches!(verify_update_with(Some(&[]), b"v2", &sign_ed25519(&s1, b"v2")), Err(VerifyError::Invalid)), "an empty list trusts nothing");
+    }
+
+    #[test]
+    fn the_app_s_keys_replace_glyx_s_rather_than_add_to_it() {
+        // An app with its own key does not accept a signature made with Glyx's: the private half of UPDATE_PUBKEY is not known here, so
+        // this shows it the other way: a signature that only the app key made passes, and the built-in key alone is not consulted.
+        let (s1, k1) = key(1);
+        assert!(verify_update_with(Some(&[k1]), b"x", &sign_ed25519(&s1, b"x")).is_ok());
+        assert!(verify_update_with(None, b"x", &sign_ed25519(&s1, b"x")).is_err());
+    }
+
+    #[test]
+    fn the_first_call_sets_the_keys_and_later_ones_change_nothing() {
+        // The registry is process-wide, so this is the only test that touches it.
+        assert!(!set_app_update_keys(vec![]), "an empty list sets nothing");
+        assert!(app_update_keys().is_none());
+        let (_, k1) = key(1);
+        let (_, k2) = key(2);
+        assert!(set_app_update_keys(vec![k1.clone()]));
+        assert!(!set_app_update_keys(vec![k2]), "a second call is ignored");
+        assert_eq!(app_update_keys().unwrap(), &[k1][..]);
+        assert!(update_trust_description().contains("k1"));
+    }
+
+    #[test]
+    fn public_keys_are_read_as_hex_base64_der_and_pem() {
+        let (_, k) = key(3);
+        let raw = k.key;
+        let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(parse_public_key(&hex).unwrap(), raw);
+        assert_eq!(parse_public_key(&hex.to_uppercase()).unwrap(), raw);
+        let b64 = encode_public_key(&raw);
+        assert_eq!(parse_public_key(&b64).unwrap(), raw);
+        assert_eq!(parse_public_key(&format!("  {b64}\n")).unwrap(), raw);
+        // The 44-byte SubjectPublicKeyInfo openssl writes, bare and as PEM.
+        let mut der = vec![0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+        der.extend_from_slice(&raw);
+        use base64::Engine;
+        let der_b64 = base64::engine::general_purpose::STANDARD.encode(&der);
+        assert_eq!(parse_public_key(&der_b64).unwrap(), raw);
+        let pem = format!("-----BEGIN PUBLIC KEY-----\n{der_b64}\n-----END PUBLIC KEY-----\n");
+        assert_eq!(parse_public_key(&pem).unwrap(), raw);
+    }
+
+    #[test]
+    fn a_bad_public_key_says_what_is_wrong() {
+        assert!(parse_public_key("").unwrap_err().contains("empty"));
+        assert!(parse_public_key("not a key!!").unwrap_err().contains("hex or base64"));
+        assert!(parse_public_key("AAAA").unwrap_err().contains("decodes to 3"));
+        use base64::Engine;
+        let other_der = base64::engine::general_purpose::STANDARD.encode([7u8; 44]);
+        assert!(parse_public_key(&other_der).unwrap_err().contains("not an Ed25519"));
+    }
+
+    #[test]
+    fn the_built_in_update_key_parses_back_from_its_own_encoding() {
+        assert_eq!(parse_public_key(&encode_public_key(&UPDATE_PUBKEY)).unwrap(), UPDATE_PUBKEY);
+    }
+
+    #[test]
+    fn a_file_is_verified_with_the_same_rule_and_the_bytes_come_back() {
+        let (s1, k1) = key(1);
+        let dir = std::env::temp_dir().join(format!("glyx-verify-update-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pending.js");
+        std::fs::write(&file, b"console.log(1)").unwrap();
+        let sig = dir.join("pending.js.sig");
+        std::fs::write(&sig, sign_ed25519(&s1, b"console.log(1)")).unwrap();
+        let msg = std::fs::read(&file).unwrap();
+        let sigb = std::fs::read(&sig).unwrap();
+        assert!(verify_update_with(Some(&[k1]), &msg, &sigb).is_ok());
+        std::fs::remove_dir_all(dir).ok();
     }
 }

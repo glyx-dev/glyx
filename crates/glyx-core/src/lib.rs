@@ -312,6 +312,8 @@ impl LabelKey {
 // ── Public API ────────────────────────────────────────────────────────────────
 
 pub use glyx_shell::startup_mark;
+/// Register the keys an app trusts for its own updates (`updater.publicKeys`); see `config::trust_update_keys_from_config`.
+pub use config::trust_update_keys_from_config;
 
 /// Compiles an app's JS into the form this runner's engine can run without parsing it: QuickJS bytecode, or V8's code cache. `glyx build`
 /// calls this through the runner it is about to embed the app in (`glyx-runner --glyx-compile-js`), so the result matches the engine exactly.

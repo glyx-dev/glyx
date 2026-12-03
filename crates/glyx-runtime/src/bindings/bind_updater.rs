@@ -10,7 +10,8 @@ use super::*;
 //
 //   CI signs release binary with UPDATE_SIGNING_KEY (private, never committed)
 //   → .sig sidecar uploaded alongside each GitHub Release asset
-//   → glyx-verify::UPDATE_PUBKEY (embedded) verifies before applying
+//   → glyx-verify::verify_update checks it before applying: against the app's own keys (`updater.publicKeys` in its config) when it
+//     declares any, otherwise against Glyx's built-in UPDATE_PUBKEY
 //
 // Set in glyx.config: updater: { owner, repo, binName }
 
@@ -191,9 +192,7 @@ pub fn updater_update_callback(
             }
 
             // 4. Verify signature before touching the running exe.
-            let verify_result = glyx_verify::verify_signed_file(
-                &tmp_bin, &tmp_sig, &glyx_verify::UPDATE_PUBKEY,
-            );
+            let verify_result = glyx_verify::verify_update_file_bytes(&tmp_bin, &tmp_sig).map(|_| ());
             // Clean up temp sig regardless.
             let _ = std::fs::remove_file(&tmp_sig);
 
@@ -344,7 +343,7 @@ pub fn updater_download_js_callback(
             let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
 
             // Verify signature BEFORE writing anything to disk.
-            glyx_verify::verify_ed25519(&glyx_verify::UPDATE_PUBKEY, &bytes, &sig_bytes)
+            glyx_verify::verify_update(&bytes, &sig_bytes)
                 .map_err(|e| format!("JS bundle signature invalid - update rejected: {e}"))?;
 
             let js = String::from_utf8(bytes.to_vec())

@@ -104,7 +104,7 @@ pub(crate) fn updater_update<'js>(
                     .map_err(|e| format!("sig download failed: {e}"))?;
             }
 
-            let verify_result = glyx_verify::verify_signed_file(&tmp_bin, &tmp_sig, &glyx_verify::UPDATE_PUBKEY);
+            let verify_result = glyx_verify::verify_update_file_bytes(&tmp_bin, &tmp_sig).map(|_| ());
             let _ = std::fs::remove_file(&tmp_sig);
             if let Err(e) = verify_result {
                 let _ = std::fs::remove_file(&tmp_bin);
@@ -163,7 +163,7 @@ pub(crate) fn updater_download_js<'js>(
         let resp = reqwest::get(&url).await.map_err(|e| e.to_string())?;
         if !resp.status().is_success() { return Err(format!("JS bundle fetch failed: HTTP {}", resp.status())); }
         let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-        glyx_verify::verify_ed25519(&glyx_verify::UPDATE_PUBKEY, &bytes, &sig_bytes)
+        glyx_verify::verify_update(&bytes, &sig_bytes)
             .map_err(|e| format!("JS bundle signature invalid - update rejected: {e}"))?;
         let js = String::from_utf8(bytes.to_vec()).map_err(|e| format!("JS bundle is not valid UTF-8: {e}"))?;
         let staging = pending_js_staging_path().ok_or_else(|| "could not determine staging path".to_string())?;

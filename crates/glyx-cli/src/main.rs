@@ -16,6 +16,7 @@ use std::process::Command;
 mod cmd_create;
 mod cmd_dev;
 mod cmd_inspect;
+mod cmd_keys;
 mod cmd_mcp;
 mod cmd_build;
 mod cmd_package;
@@ -286,6 +287,63 @@ enum Commands {
         #[command(subcommand)]
         cmd: CapsCommands,
     },
+    /// Make and use the keys that sign your app's own updates
+    ///
+    /// An app that updates itself trusts the keys listed in `updater.publicKeys` in its glyx.config; sign each release with the matching
+    /// private key. Without `publicKeys` an app's updates are checked against Glyx's own key, which only Glyx's releases are signed with.
+    ///
+    /// Example:
+    ///   glyx keys new                      # a key pair; prints the config to paste
+    ///   glyx keys sign dist/app.exe --key update-signing-key.bin
+    ///   glyx keys sign bundle.js --key-env UPDATE_SIGNING_KEY    # a CI secret
+    Keys {
+        #[command(subcommand)]
+        cmd: KeysCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum KeysCommands {
+    /// Make a new Ed25519 key pair for signing your updates
+    ///
+    /// Writes the private key (32 raw bytes) to `--out`, never over a file that exists, and prints the public key and the `updater`
+    /// config to add. Keep the private key out of the repository.
+    New {
+        /// Where to write the private key
+        #[arg(long, default_value = "update-signing-key.bin")]
+        out: std::path::PathBuf,
+        /// A name for the key in the config (shown in the app's log)
+        #[arg(long, default_value = "main")]
+        id: String,
+    },
+    /// Print the public key of a private key file
+    Public {
+        /// The private key file from `glyx keys new`
+        #[arg(long)]
+        key: std::path::PathBuf,
+    },
+    /// Sign a file (your app's binary, or its JS bundle); writes `<file>.sig` next to it
+    Sign {
+        /// The file to sign
+        file: std::path::PathBuf,
+        /// The private key file
+        #[arg(long)]
+        key: Option<std::path::PathBuf>,
+        /// Or the name of an environment variable holding the private key as base64 or hex (a CI secret)
+        #[arg(long = "key-env")]
+        key_env: Option<String>,
+    },
+    /// Check a file against its signature and a public key, as an installed app does
+    Verify {
+        /// The file that was signed
+        file: std::path::PathBuf,
+        /// The public key (base64, hex, or the PEM openssl writes)
+        #[arg(long)]
+        public: String,
+        /// The signature file (default: `<file>.sig`)
+        #[arg(long)]
+        sig: Option<std::path::PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -404,6 +462,12 @@ fn run() -> Result<()> {
         Commands::Generate { cmd }        => cmd_generate(cmd),
         Commands::Check { config_only }   => cmd_check(config_only, pm),
         Commands::Test { js, rust, args } => cmd_test(js, rust, &args, pm),
+        Commands::Keys { cmd } => match cmd {
+            KeysCommands::New { out, id } => cmd_keys::cmd_keys_new(&out, &id),
+            KeysCommands::Public { key } => cmd_keys::cmd_keys_public(&key),
+            KeysCommands::Sign { file, key, key_env } => cmd_keys::cmd_keys_sign(&file, key.as_deref(), key_env.as_deref()),
+            KeysCommands::Verify { file, public, sig } => cmd_keys::cmd_keys_verify(&file, sig.as_deref(), &public),
+        },
         Commands::Caps { cmd } => match cmd {
             CapsCommands::Build { dest, target } => {
                 let caps = read_capabilities_from_config();

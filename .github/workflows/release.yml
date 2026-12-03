@@ -311,12 +311,30 @@ jobs:
             -in "glyx_cap_${{ matrix.cap }}-windows.dll" \
             -out "glyx_cap_${{ matrix.cap }}-windows.dll.sig"
           rm -f cap-key.pem
+      # candle's 4-bit kernels (ai.generate) pick their SIMD when they are compiled: a second build with AVX2, FMA and F16C runs about 3x
+      # faster on a CPU that has them. The runtime chooses between the two at run time (cap_loader::load_ai), so both are shipped.
+      # RUSTFLAGS replaces the config's rustflags, so the MSVC one is repeated. Its own target dir keeps the plain build's cache valid.
+      - name: Build the AVX2 variant (ai)
+        if: matrix.cap == 'ai'
+        shell: bash
+        env:
+          RUSTFLAGS: "-C target-feature=+avx2,+fma,+f16c -C link-arg=/IGNORE:4098"
+          CAP_SIGNING_KEY: ${{ secrets.CAP_SIGNING_KEY }}
+        run: |
+          cargo build --release -p glyx-cap-ai --target-dir target-avx2
+          cp "target-avx2/release/glyx_cap_ai.dll" "glyx_cap_ai_avx2-windows.dll"
+          echo "$CAP_SIGNING_KEY" > cap-key.pem
+          openssl pkeyutl -sign -rawin -inkey cap-key.pem -in "glyx_cap_ai_avx2-windows.dll" -out "glyx_cap_ai_avx2-windows.dll.sig"
+          rm -f cap-key.pem
       - uses: actions/upload-artifact@v4
         with:
           name: cap-${{ matrix.cap }}-windows
           path: |
             glyx_cap_${{ matrix.cap }}-windows.dll
             glyx_cap_${{ matrix.cap }}-windows.dll.sig
+            glyx_cap_ai_avx2-windows.dll
+            glyx_cap_ai_avx2-windows.dll.sig
+          if-no-files-found: ignore
 
   cap-macos:
     name: Cap DLLs (macos ${{ matrix.arch }})
@@ -351,12 +369,27 @@ jobs:
             -in "glyx_cap_${{ matrix.cap }}-${PLATFORM}.dylib" \
             -out "glyx_cap_${{ matrix.cap }}-${PLATFORM}.dylib.sig"
           rm -f cap-key.pem
+      # The AVX2 build of ai for Intel Macs (see the Windows job); Apple silicon has no AVX2 and keeps the one build.
+      - name: Build the AVX2 variant (ai, Intel)
+        if: matrix.cap == 'ai' && matrix.arch == 'x64'
+        env:
+          RUSTFLAGS: "-C target-feature=+avx2,+fma,+f16c"
+          CAP_SIGNING_KEY: ${{ secrets.CAP_SIGNING_KEY }}
+        run: |
+          cargo build --release -p glyx-cap-ai --target-dir target-avx2
+          cp "target-avx2/release/libglyx_cap_ai.dylib" "glyx_cap_ai_avx2-macos-x64.dylib"
+          echo "$CAP_SIGNING_KEY" > cap-key.pem
+          openssl pkeyutl -sign -rawin -inkey cap-key.pem -in "glyx_cap_ai_avx2-macos-x64.dylib" -out "glyx_cap_ai_avx2-macos-x64.dylib.sig"
+          rm -f cap-key.pem
       - uses: actions/upload-artifact@v4
         with:
           name: cap-${{ matrix.cap }}-${{ env.PLATFORM }}
           path: |
             glyx_cap_${{ matrix.cap }}-${{ env.PLATFORM }}.dylib
             glyx_cap_${{ matrix.cap }}-${{ env.PLATFORM }}.dylib.sig
+            glyx_cap_ai_avx2-macos-x64.dylib
+            glyx_cap_ai_avx2-macos-x64.dylib.sig
+          if-no-files-found: ignore
 
   cap-linux:
     name: Cap DLLs (linux)
@@ -391,12 +424,27 @@ jobs:
             -in "glyx_cap_${{ matrix.cap }}-linux.so" \
             -out "glyx_cap_${{ matrix.cap }}-linux.so.sig"
           rm -f cap-key.pem
+      # The AVX2 build of ai (see the Windows job).
+      - name: Build the AVX2 variant (ai)
+        if: matrix.cap == 'ai'
+        env:
+          RUSTFLAGS: "-C target-feature=+avx2,+fma,+f16c"
+          CAP_SIGNING_KEY: ${{ secrets.CAP_SIGNING_KEY }}
+        run: |
+          cargo build --release -p glyx-cap-ai --target-dir target-avx2
+          cp "target-avx2/release/libglyx_cap_ai.so" "glyx_cap_ai_avx2-linux.so"
+          echo "$CAP_SIGNING_KEY" > cap-key.pem
+          openssl pkeyutl -sign -rawin -inkey cap-key.pem -in "glyx_cap_ai_avx2-linux.so" -out "glyx_cap_ai_avx2-linux.so.sig"
+          rm -f cap-key.pem
       - uses: actions/upload-artifact@v4
         with:
           name: cap-${{ matrix.cap }}-linux
           path: |
             glyx_cap_${{ matrix.cap }}-linux.so
             glyx_cap_${{ matrix.cap }}-linux.so.sig
+            glyx_cap_ai_avx2-linux.so
+            glyx_cap_ai_avx2-linux.so.sig
+          if-no-files-found: ignore
 
   # ── Publish GitHub Release ─────────────────────────────────────────────────
   publish:

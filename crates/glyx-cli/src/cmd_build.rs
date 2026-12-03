@@ -700,6 +700,23 @@ pub(crate) fn cap_file_name(cap: &str, os: &str) -> String {
     format!("glyx_cap_{}.{}", cap.replace('-', "_"), cap_ext(os))
 }
 
+/// The `ai` module built with AVX2, FMA and F16C (`glyx_cap_ai_avx2.<ext>`). The runtime picks it over the plain one when the CPU can run it
+/// (`cap_loader::load_ai`); only x86-64 has one, and only `ai`.
+pub(crate) fn cap_avx2_file_name(os: &str) -> String {
+    format!("glyx_cap_ai_avx2.{}", cap_ext(os))
+}
+
+/// Its release asset name: `glyx_cap_ai_avx2-<os>.<ext>` (Intel macOS: `-macos-x64`).
+pub(crate) fn cap_avx2_release_asset(os: &str, arch: &str) -> String {
+    let platform = if os == "macos" && arch == "x64" { "macos-x64" } else { os };
+    format!("glyx_cap_ai_avx2-{platform}.{}", cap_ext(os))
+}
+
+/// Whether a release has an AVX2 build of `cap` for this platform: `ai` on x86-64 Windows, Linux and Intel macOS.
+pub(crate) fn has_avx2_variant(cap: &str, os: &str, arch: &str) -> bool {
+    cap == "ai" && arch == "x64" && matches!(os, "windows" | "linux" | "macos")
+}
+
 /// The release asset name (`release.yml`): `glyx_cap_<name>-<os>.<ext>`. Intel macOS has its own
 /// module, `glyx_cap_<name>-macos-x64.dylib`; the unsuffixed macOS name stays Apple silicon, so
 /// releases that predate Intel keep working.
@@ -760,6 +777,30 @@ fn download_cap_dlls(caps: &[String], os: &str, arch: &str, dest: &Path, version
         }
         let _ = std::fs::write(dest.join(format!("{file}.version")), version);
         println!("  ✓ {}", dest.join(&file).display());
+
+        // The AVX2 build of `ai`, next to the plain one: the runtime uses it on a CPU that can, and falls back to the plain one otherwise.
+        // A release that does not have it (an older one) is not an error.
+        if has_avx2_variant(cap, os, arch) {
+            let vfile = cap_avx2_file_name(os);
+            if cap_is_staged(dest, &vfile, version) { continue; }
+            let vasset = cap_avx2_release_asset(os, arch);
+            let mut got = true;
+            for (src, dst) in [(vasset.clone(), vfile.clone()), (format!("{vasset}.sig"), format!("{vfile}.sig"))] {
+                let url = cap_asset_url(&src, version, mirror.as_deref());
+                if let Err(e) = download_to(&url, &dest.join(&dst)) {
+                    println!("  (no AVX2 build of the `ai` module in this release: {e}; the plain build will be used)");
+                    got = false;
+                    break;
+                }
+            }
+            if got {
+                let _ = std::fs::write(dest.join(format!("{vfile}.version")), version);
+                println!("  ✓ {} (used on CPUs with AVX2)", dest.join(&vfile).display());
+            } else {
+                let _ = std::fs::remove_file(dest.join(&vfile));
+                let _ = std::fs::remove_file(dest.join(format!("{vfile}.sig")));
+            }
+        }
     }
     Ok(())
 }
@@ -798,6 +839,19 @@ mod cap_staging_tests {
         assert_eq!(cap_release_asset("camera", "macos", "arm64"), "glyx_cap_camera-macos.dylib");
         assert_eq!(cap_release_asset("camera", "macos", "x64"), "glyx_cap_camera-macos-x64.dylib");
         assert_eq!(cap_release_asset("hid", "linux", "x64"), "glyx_cap_hid-linux.so");
+    }
+
+    #[test]
+    fn the_avx2_build_of_ai_has_its_own_names_and_only_x64_has_one() {
+        assert_eq!(cap_avx2_file_name("windows"), "glyx_cap_ai_avx2.dll");
+        assert_eq!(cap_avx2_file_name("linux"), "glyx_cap_ai_avx2.so");
+        assert_eq!(cap_avx2_release_asset("windows", "x64"), "glyx_cap_ai_avx2-windows.dll");
+        assert_eq!(cap_avx2_release_asset("macos", "x64"), "glyx_cap_ai_avx2-macos-x64.dylib");
+        assert!(has_avx2_variant("ai", "windows", "x64"));
+        assert!(has_avx2_variant("ai", "macos", "x64"));
+        assert!(!has_avx2_variant("ai", "macos", "arm64"), "Apple silicon has no AVX2");
+        assert!(!has_avx2_variant("audio", "windows", "x64"), "only ai has one");
+        assert!(!has_avx2_variant("ai", "linux", "arm64"));
     }
 
     #[test]

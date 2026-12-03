@@ -1336,6 +1336,31 @@ fn write_caps_lock(dest_root: &Path) -> Result<()> {
         }
     }
 
+    // The AVX2 build of `ai`, when `glyx build` staged one next to the plain module: it travels with the app the same way (the runtime
+    // prefers it on a CPU that can run it), so it is copied with its signature and pinned under its own key.
+    if cap_names.iter().any(|c| c == "ai") {
+        for ext in extensions {
+            let filename = format!("glyx_cap_ai_avx2.{ext}");
+            for dir in search_dirs {
+                let path = dir.join(&filename);
+                if !path.exists() { continue; }
+                let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+                hashes.insert("ai_avx2".to_string(), serde_json::Value::String(format!("{:x}", Sha256::digest(&bytes))));
+                let dest = dest_root.join(&filename);
+                let same = std::fs::canonicalize(&path).ok().zip(std::fs::canonicalize(&dest).ok()).is_some_and(|(a, b)| a == b);
+                if !same {
+                    std::fs::copy(&path, &dest).with_context(|| format!("copy {filename} to dist"))?;
+                    let sig_path = path.with_extension(format!("{ext}.sig"));
+                    if sig_path.exists() {
+                        std::fs::copy(&sig_path, dest_root.join(format!("{filename}.sig"))).with_context(|| format!("copy {filename}.sig to dist"))?;
+                    }
+                }
+                println!("Capability module: {filename} (AVX2 build of `ai`, hash pinned in glyx-caps.lock)");
+                break;
+            }
+        }
+    }
+
     if !hashes.is_empty() {
         let count = hashes.len();
         let lock = serde_json::to_string_pretty(&serde_json::Value::Object(hashes))?;

@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- **`glyx build` and `glyx package` ship the AVX2 build of the `ai` module** next to the plain one on x86-64 (Windows, Linux, Intel Macs), downloaded and signature-checked like the other modules; a release without it (an older one) is not an error and the plain module is used. The app carries the module twice. The lock file pins it as `ai_avx2`.
 - **`glyx dev --devtools` prints the DevTools link** (it only did with `--open`); `--open` also opens it in the browser.
 - **`glyx dev` builds the media library from source in a source checkout** (Windows): `glyx-media-c`'s own scripts, into `<checkout>/target/glyx-media-local`, with the app pointed at it by `GLYX_MEDIA_DIR`; again only when the C sources, the header or the build script change. The user cache keeps the signed release library that `glyx build` packages. It falls back to the release download when MSVC is missing or the build fails, and `GLYX_MEDIA_NO_BUILD=1` downloads instead.
 - **`glyx build` precompiles a QuickJS app** with the runner it embeds it in (`glyx-runner --glyx-compile-js`), so the app starts without being parsed; the source stays in the trailer as the fallback. `GLYX_NO_PRECOMPILE=1` ships the source alone.

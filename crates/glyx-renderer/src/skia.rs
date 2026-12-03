@@ -2437,6 +2437,25 @@ mod text_cost {
         }
     }
 
+    /// A red heart typed the usual way (U+2764 U+FE0F) is drawn as a red heart: it used to be a missing-glyph box in the text colour.
+    #[test]
+    fn a_heart_with_a_variation_selector_is_drawn_red() {
+        let has_font = std::path::Path::new("C:/Windows/Fonts/seguiemj.ttf").exists()
+            || std::path::Path::new("/System/Library/Fonts/Apple Color Emoji.ttc").exists()
+            || std::path::Path::new("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf").exists();
+        if !has_font || !color_emoji_enabled() { return; }
+        let mut ts = glyx_text::TextSystem::new();
+        let label = ts.label("\u{2764}\u{FE0F}", 32.0);
+        let mut r = TinySkiaRenderer::new_cpu_only(64, 48);
+        let mut frame = r.begin_frame();
+        frame.draw_text(&label, 4.0, 4.0, WHITE);
+        let red = frame.pixmap.pixels().iter().filter(|p| {
+            p.alpha() > 200 && p.red() as i32 > 150 && (p.red() as i32 - p.green() as i32) > 80 && (p.red() as i32 - p.blue() as i32) > 60
+        }).count();
+        r.finish_frame_soft(frame, |_, _, _, _| {});
+        assert!(red > 100, "the heart shows red: {red} red pixels");
+    }
+
     /// What drawing already-shaped text costs per call once its glyphs are
     /// cached: a chart redraws a couple of dozen axis labels on every frame.
     /// Prints the numbers; run with

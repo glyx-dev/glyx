@@ -134,6 +134,45 @@ impl TextAlign {
 ///   Windows → Segoe UI, macOS → Helvetica Neue (SF), Linux → DejaVu Sans.
 pub const DEFAULT_FONT_STACK: &str = "Segoe UI, Helvetica Neue, DejaVu Sans, Segoe UI Emoji, Segoe UI Symbol, sans-serif";
 
+/// The fonts that draw an emoji sequence whose cluster carries U+FE0F (emoji presentation): Windows, macOS, then Linux.
+const EMOJI_FONT_STACK: &str = "Segoe UI Emoji, Apple Color Emoji, Noto Color Emoji, Segoe UI Symbol, sans-serif";
+
+/// Byte ranges of the clusters in `text` that ask for emoji presentation: a character followed by U+FE0F, and a keycap's closing U+20E3.
+///
+/// Parley chooses one font for a whole cluster, and the first font of the stack (Segoe UI and its kind) has no glyph for U+FE0F, so a red
+/// heart typed the usual way (U+2764 U+FE0F) came out as a missing-glyph box. The cluster is given the emoji fonts first instead. A range
+/// is a style on the same bytes, so the text, its byte offsets and the caret positions that JavaScript computes are not touched.
+fn emoji_presentation_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    const VS16: char = '\u{FE0F}';
+    const KEYCAP: char = '\u{20E3}';
+    if !text.contains(VS16) { return Vec::new(); }
+    let mut out = Vec::new();
+    let mut prev: Option<(usize, char)> = None;
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if c == VS16 {
+            if let Some((start, _)) = prev {
+                let mut end = i + c.len_utf8();
+                if let Some(&(j, k)) = chars.peek() {
+                    if k == KEYCAP { end = j + k.len_utf8(); chars.next(); }
+                }
+                out.push(start..end);
+            }
+            prev = None;
+        } else {
+            prev = Some((i, c));
+        }
+    }
+    out
+}
+
+/// Apply [`emoji_presentation_ranges`] to a layout builder.
+fn push_emoji_presentation(builder: &mut parley::RangedBuilder<'_, ()>, text: &str) {
+    for range in emoji_presentation_ranges(text) {
+        builder.push(StyleProperty::FontFamily(FontFamily::Source(std::borrow::Cow::Borrowed(EMOJI_FONT_STACK))), range);
+    }
+}
+
 /// A font file the app ships and the family name it asked for, if it gave one.
 type AppFont = (std::path::PathBuf, Option<String>);
 
@@ -558,6 +597,7 @@ impl TextSystem {
         builder.push_default(StyleProperty::FontFamily(FontFamily::Source(
             std::borrow::Cow::Borrowed(DEFAULT_FONT_STACK),
         )));
+        push_emoji_presentation(&mut builder, text);
 
         let mut layout = builder.build(text);
         layout.break_all_lines(Some(max_width));
@@ -637,6 +677,7 @@ impl TextSystem {
         builder.push_default(StyleProperty::FontFamily(FontFamily::Source(
             std::borrow::Cow::Borrowed(family_stack(family)),
         )));
+        push_emoji_presentation(&mut builder, text);
         let mut layout = builder.build(text);
         layout.break_all_lines(Some(max_width));
         layout.align(Alignment::Start, AlignmentOptions::default());
@@ -1621,6 +1662,32 @@ mod tests {
         let sel = TextSelection::collapsed();
         let ak = access.to_access_selection("", &layout, sel).expect("caret maps");
         assert_eq!(access.from_access_selection("", &layout, &ak), Some(sel));
+    }
+
+    /// How many glyphs of a layout are the font's "missing glyph" (id 0), the box a user sees.
+    fn missing_glyphs(layout: &TextLayout) -> usize {
+        let mut n = 0;
+        for line in layout.inner.lines() {
+            for item in line.items() {
+                if let parley::layout::PositionedLayoutItem::GlyphRun(gr) = item {
+                    n += gr.glyphs().filter(|g| g.id == 0).count();
+                }
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn emoji_with_a_variation_selector_has_no_missing_glyph() {
+        // A red heart is U+2764 U+FE0F, a keycap is "1" U+FE0F U+20E3: the first font of the default stack has no glyph for U+FE0F, and
+        // the cluster used to show a box. They are drawn with the emoji font now.
+        let mut s = sys();
+        // A machine with no emoji font at all (a bare CI image) cannot draw these; there is nothing to check there.
+        if missing_glyphs(&s.label("\u{1F600}", 32.0)) > 0 { return; }
+        for text in ["\u{2764}\u{FE0F}", "a\u{2764}\u{FE0F}b", "1\u{FE0F}\u{20E3}", "\u{263A}\u{FE0F} \u{2764}\u{FE0F}"] {
+            assert_eq!(missing_glyphs(&s.label(text, 32.0)), 0, "{text:?} (label)");
+            assert_eq!(missing_glyphs(&s.styled_label(text, 32.0, 400.0, true, true, None)), 0, "{text:?} (styled)");
+        }
     }
 
     #[test]

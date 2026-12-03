@@ -205,6 +205,12 @@ pub fn updater_update_callback(
             // 5. Replace the running executable.
             let current_exe = std::env::current_exe()
                 .map_err(|e| format!("could not locate current exe: {e}"))?;
+            // Keep the executable that is about to be replaced, so an update that does not start can be undone (see update_guard).
+            if let Some(dir) = crate::update_guard::updates_dir() {
+                if let Err(e) = crate::update_guard::keep_previous_binary(&dir, &current_exe, &latest.version) {
+                    log::warn!("[updater] could not keep the current executable for a rollback ({e}); updating without one");
+                }
+            }
             self_update::Move::from_source(&tmp_bin)
                 .replace_using_temp(&tmp_dir.join("_glyx_replace_tmp"))
                 .to_dest(&current_exe)
@@ -349,6 +355,10 @@ pub fn updater_download_js_callback(
             let js = String::from_utf8(bytes.to_vec())
                 .map_err(|e| format!("JS bundle is not valid UTF-8: {e}"))?;
 
+            // A bundle that already failed here and was rolled back is not staged again.
+            if crate::update_guard::updates_dir().is_some_and(|d| crate::update_guard::js_is_known_bad(&d, js.as_bytes())) {
+                return Err("this JS update failed to start on this machine before and was rolled back; not applying it again".to_string());
+            }
             let staging = pending_js_staging_path()
                 .ok_or_else(|| "could not determine staging path".to_string())?;
             let sig_path = pending_js_sig_path()

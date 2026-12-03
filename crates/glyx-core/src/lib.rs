@@ -314,6 +314,36 @@ impl LabelKey {
 pub use glyx_shell::startup_mark;
 /// Register the keys an app trusts for its own updates (`updater.publicKeys`); see `config::trust_update_keys_from_config`.
 pub use config::trust_update_keys_from_config;
+/// The update safety net (an update that does not start is rolled back): see `glyx_runtime::update_guard`.
+pub use glyx_runtime::update_guard;
+
+/// At the very start of a launch: if this executable is an update that has not started in `update_guard::MAX_ATTEMPTS` launches, put the
+/// previous executable back and start it. Answers `true` when it did (the caller must exit at once); anything else, including every
+/// launch of an app that is not mid-update, answers `false` after one file check. `config_json` is the app's config (its `version` says
+/// which release this is).
+pub fn guard_update_on_start(config_json: Option<&str>) -> bool {
+    let Some(dir) = update_guard::updates_dir() else { return false };
+    if !dir.join("state.json").is_file() {
+        return false;
+    }
+    let json = match config_json {
+        Some(j) => j.to_string(),
+        None => config::read_config_json().unwrap_or_default(),
+    };
+    let Some(version) = serde_json::from_str::<serde_json::Value>(&json).ok().and_then(|v| v.get("version").and_then(|x| x.as_str()).map(str::to_string)) else {
+        return false;
+    };
+    let update_guard::BinaryLaunch::Restore { previous, version } = update_guard::binary_launch(&dir, &version) else { return false };
+    let Ok(exe) = std::env::current_exe() else { return false };
+    log::error!("[updater] version {version} did not start in {} launches: putting the previous version back", update_guard::MAX_ATTEMPTS);
+    match update_guard::restore_binary(&exe, &previous) {
+        Ok(()) => match std::process::Command::new(&exe).args(std::env::args_os().skip(1)).spawn() {
+            Ok(_) => true,
+            Err(e) => { log::error!("[updater] the previous version is back but did not start: {e}"); false }
+        },
+        Err(e) => { log::error!("[updater] could not put the previous version back: {e}"); false }
+    }
+}
 
 /// Compiles an app's JS into the form this runner's engine can run without parsing it: QuickJS bytecode, or V8's code cache. `glyx build`
 /// calls this through the runner it is about to embed the app in (`glyx-runner --glyx-compile-js`), so the result matches the engine exactly.
@@ -1610,6 +1640,8 @@ pub fn run(mut config: AppConfig) -> bool {
                 // `dev`-only — write-only (and warns) otherwise.
                 #[cfg(feature = "dev")]
                 let mut initial_eval_error: Option<String> = None;
+                // Whether the app's first evaluation threw: an update on trial is not confirmed then (see update_guard).
+                let mut eval_failed = false;
                 // Lets the React host config keep what devtools needs (node →
                 // component names) only when a devtools server is running.
                 #[cfg(feature = "dev")]
@@ -1637,6 +1669,7 @@ pub fn run(mut config: AppConfig) -> bool {
                         Ok(_)  => log::info!("Window {}: JS eval complete.", window_handle),
                         Err(e) => {
                             log::error!("Window {}: JS eval error: {}", window_handle, e);
+                            eval_failed = true;
                             #[cfg(feature = "dev")]
                             { initial_eval_error = Some(format!("Eval error: {}", e)); }
                         }
@@ -1644,6 +1677,10 @@ pub fn run(mut config: AppConfig) -> bool {
                 }
 
                 startup_mark("core: app evaluated");
+                // An update on trial (a staged bundle, a replaced executable) counts as good once the app has run clean for a while.
+                if !eval_failed {
+                    update_guard::confirm_healthy_soon();
+                }
                 // Startup is over: from here a startup-only setting refuses a runtime change (the settings read at startup have been read).
                 glyx_settings::global().finish_startup();
                 let win = window.clone();

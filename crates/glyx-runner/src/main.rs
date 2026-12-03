@@ -176,6 +176,14 @@ fn load_verified_pending_js() -> Option<String> {
     // in one step — no second read, so there is no verify→execute TOCTOU window.
     match glyx_verify::verify_update_file_bytes(&js_path, &sig_path) {
         Ok(bytes) => {
+            // A signed update can still be a bad one. This counts the launch (before the bundle runs, so a crash is counted) and, if the
+            // update has not started in a few launches, discards it and runs the embedded bundle: see glyx_core::update_guard.
+            if let Some(dir) = js_path.parent() {
+                if let glyx_core::update_guard::JsLaunch::Discard { reason } = glyx_core::update_guard::js_launch(dir, &bytes) {
+                    cleanup(&format!("staged update not applied: {reason}"));
+                    return None;
+                }
+            }
             match String::from_utf8(bytes) {
                 Ok(src) => {
                     eprintln!("[glyx] Applying verified pending JS update.");
@@ -237,6 +245,10 @@ fn main() {
     // (once, from Rust; no script can set them) before a staged update is checked.
     let trailer = read_trailer();
     if trailer.is_some() { glyx_core::startup_mark("runner: trailer read"); }
+    // If this executable is an update that has not started in a few launches, put the previous version back and start that instead.
+    if glyx_core::guard_update_on_start(trailer.as_ref().map(|p| p.config_json.as_str())) {
+        return;
+    }
     glyx_core::trust_update_keys_from_config(trailer.as_ref().map(|p| p.config_json.as_str()));
 
     // Check for a staged JS-only update before loading the normal bundle.

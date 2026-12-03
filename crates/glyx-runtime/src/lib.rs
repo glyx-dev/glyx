@@ -145,6 +145,7 @@ pub use glyx_tray::set_app_icon;
 pub mod bindings;
 pub mod print;
 mod ai_stream;
+pub mod update_guard;
 mod streams;
 mod walk;
 

@@ -561,6 +561,22 @@ impl Streams {
         }
     }
 
+    /// Take read stream `id` for a purpose that reads it to its end inside Rust (an upload): it must be untouched (nothing read yet) and not in
+    /// use by a pipe or another upload. Answers the number of the first request to make. The caller reads with the numbers that follow.
+    pub(crate) fn claim_reader(&self, id: u32) -> Result<u32, String> {
+        let entry = self.get(id)?;
+        let Entry::Reader { turn, busy, .. } = &*entry else {
+            return Err(format!("stream {id} is not a read stream"));
+        };
+        if turn.borrow().0 != 0 {
+            return Err(format!("stream {id} has been read from already: a request body needs a read stream nobody has read from yet"));
+        }
+        if busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return Err(format!("stream {id} is already being piped or sent"));
+        }
+        Ok(0)
+    }
+
     /// Bytes `pipe` has copied into writer `id` so far.
     pub(crate) fn pipe_progress(&self, id: u32) -> Result<u64, String> {
         match &*self.get(id)? {
@@ -1056,6 +1072,13 @@ pub(crate) async fn fetch_command(
     if let Some(body) = a.body {
         request = request.body(body);
     }
+    send_and_open(streams, request, owner).await
+}
+
+/// Send `request`, wait for the response headers and open the body as a reader: the part of `fetch` and `upload` that comes after the request
+/// is built. Answers `{ id, status, ok, statusText, headers, url }`.
+#[cfg(feature = "fetch")]
+async fn send_and_open(streams: &Streams, request: reqwest::RequestBuilder, owner: Option<u32>) -> Result<String, String> {
     let response = request.send().await.map_err(|e| e.to_string())?;
 
     let status = response.status();
@@ -1085,6 +1108,63 @@ pub(crate) async fn fetch_command(
     let mut meta = meta;
     meta["id"] = serde_json::json!(id);
     Ok(meta.to_string())
+}
+
+#[cfg(feature = "fetch")]
+#[derive(serde::Deserialize)]
+struct UploadArgs {
+    url: String,
+    method: Option<String>,
+    headers: Option<serde_json::Map<String, serde_json::Value>>,
+    /// The read stream to send as the body.
+    from: u32,
+}
+
+/// `glyx_stream.upload`: send read stream `from` (a file from `fs.openRead`, a download, anything that reads) as the body of a request, inside
+/// Rust: the chunks never reach JavaScript, memory stays at the queue's few chunks however big the body is, and a slow server holds the
+/// read back. The body is sent chunked (its length is not known up front), so the server must accept that; set `Content-Length` yourself in
+/// `headers` if it must not. After the same checks as `fetch`, answers as `glyx_stream.fetch` does (the response head, and a reader for its
+/// body). The source stream is finished whatever happens; it must be untouched, and the method POST (the default), PUT or PATCH.
+#[cfg(feature = "fetch")]
+pub(crate) async fn upload_command(
+    streams: &Arc<Streams>,
+    args: &str,
+    owner: Option<u32>,
+    check: impl Fn(&str) -> Result<(), String>,
+    client: reqwest::Client,
+    has: &(dyn Fn(&str) -> bool + Sync),
+) -> Result<String, String> {
+    let a: UploadArgs = serde_json::from_str(args).map_err(|e| format!("invalid arguments: {e}"))?;
+    check(&a.url)?;
+    let method = a.method.as_deref().unwrap_or("POST").to_ascii_uppercase();
+    let mut request = match method.as_str() {
+        "POST" => client.post(&a.url),
+        "PUT" => client.put(&a.url),
+        "PATCH" => client.patch(&a.url),
+        other => return Err(format!("a request with a streamed body needs POST, PUT or PATCH, not {other}")),
+    };
+    ensure_capability(streams, a.from, has)?;
+    let first = streams.claim_reader(a.from)?;
+    for (name, value) in a.headers.iter().flatten() {
+        if let Some(value) = value.as_str() {
+            request = request.header(name.as_str(), value);
+        }
+    }
+    let from = a.from;
+    let body = futures_util::stream::unfold((Arc::clone(streams), first, false), move |(src, seq, done)| async move {
+        if done {
+            return None;
+        }
+        match src.read_inner(from, seq).await {
+            Ok(Some(chunks)) => Some((Ok::<Vec<u8>, std::io::Error>(chunks.concat()), (src, seq.wrapping_add(1), false))),
+            Ok(None) => None,
+            Err(e) => Some((Err(std::io::Error::other(e)), (src, seq, true))),
+        }
+    });
+    let result = send_and_open(streams, request.body(reqwest::Body::wrap_stream(body)), owner).await;
+    // Whatever happened, the source has nothing more to give: release it (a no-op when it ended by itself).
+    streams.cancel(from);
+    result
 }
 
 /// The checks `fetch` makes before a request, for the stream version: scheme, private and loopback addresses, and the `network.allow` list.
@@ -1196,6 +1276,7 @@ pub(crate) async fn pipe_command(streams: &Streams, args: &str, has: &(dyn Fn(&s
 /// | `glyx_stream.open` (JSON) | `{ path, mode?, chunkKb? }` | `{ id }` |
 /// | `glyx_stream.walk` (JSON) | `{ path, maxDepth?, ignore?, followLinks?, type? }` | `{ id }`; see `walk.rs` |
 /// | `glyx_stream.fetch` (JSON) | `{ url, method?, headers?, body? }` | `{ id, status, ok, statusText, headers, url }` once the headers are in |
+/// | `glyx_stream.upload` (JSON) | `{ url, method?, headers?, from }` (`from`: a read stream) | as `glyx_stream.fetch`; the stream is the request body, sent inside Rust |
 /// | `glyx_stream.read` (binary) | 4-byte id, 4-byte request number (0, 1, 2, ... per stream) | status byte (0 data, 1 end), then the bytes of every chunk that was queued (one or more, up to `chunkKb * queueChunks`) |
 /// | `glyx_stream.next` (JSON) | `{ id, seq }` (a walk) | `{ items: [...] }` or `{ items: [], done: true }` |
 /// | `glyx_stream.write` (binary) | 4-byte id, then the chunk | no bytes; resolves when the chunk is queued |
@@ -1254,6 +1335,18 @@ pub(crate) fn register(b: &mut BackendRegistryBuilder) {
             .await
             .map_err(|e| format!("ai.embedBatch: {e}"))?
     });
+
+    #[cfg(feature = "fetch")]
+    {
+        let s = Arc::clone(&streams);
+        b.add_gated("glyx_stream.upload", &["network"], move |args| {
+            let s = Arc::clone(&s);
+            async move {
+                let client = crate::bindings::safe_http_client()?;
+                upload_command(&s, &args, crate::current_window(), check_fetch_url, client, &has_capability).await
+            }
+        });
+    }
 
     #[cfg(feature = "fetch")]
     {
@@ -2168,6 +2261,142 @@ mod tests {
             let _ = conn.write_all(b"0\r\n\r\n");
         });
         format!("http://127.0.0.1:{port}/file")
+    }
+
+    /// A server that reads one request completely (a chunked body or a Content-Length one), keeps its head and body, and answers 200 with the
+    /// body's length. The captured request comes out of the receiver.
+    #[cfg(feature = "fetch")]
+    fn serve_upload(status_line: &'static str) -> (String, std::sync::mpsc::Receiver<(String, Vec<u8>)>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((conn, _)) = listener.accept() else { return };
+            let mut reader = BufReader::new(conn.try_clone().unwrap());
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                if line == "\r\n" {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            let lower = head.to_ascii_lowercase();
+            let mut body = Vec::new();
+            if lower.contains("transfer-encoding: chunked") {
+                loop {
+                    let mut size_line = String::new();
+                    if reader.read_line(&mut size_line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let size = usize::from_str_radix(size_line.trim(), 16).unwrap_or(0);
+                    if size == 0 {
+                        let mut end = String::new();
+                        let _ = reader.read_line(&mut end);
+                        break;
+                    }
+                    let mut chunk = vec![0u8; size];
+                    reader.read_exact(&mut chunk).unwrap();
+                    body.extend(chunk);
+                    let mut crlf = [0u8; 2];
+                    reader.read_exact(&mut crlf).unwrap();
+                }
+            } else if let Some(len) = lower.lines().find_map(|l| l.strip_prefix("content-length: ")).and_then(|v| v.trim().parse::<usize>().ok()) {
+                body = vec![0u8; len];
+                reader.read_exact(&mut body).unwrap();
+            }
+            let answer = format!("{{\"len\":{}}}", body.len());
+            let mut conn = conn;
+            let _ = conn.write_all(format!("HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len()).as_bytes());
+            let _ = tx.send((head, body));
+        });
+        (format!("http://127.0.0.1:{port}/upload"), rx)
+    }
+
+    #[cfg(feature = "fetch")]
+    fn upload_args(url: &str, from: u32, extra: &str) -> String {
+        format!(r#"{{"url":{url:?},"from":{from}{extra}}}"#)
+    }
+
+    #[cfg(feature = "fetch")]
+    #[test]
+    fn a_file_stream_is_sent_as_the_body_of_a_request_and_arrives_whole() {
+        let dir = temp_dir("upload");
+        let path = patterned_file(&dir, "up.bin", 700_000);
+        let want = std::fs::read(&path).unwrap();
+        let (url, received) = serve_upload("200 OK");
+        let s = Arc::new(limits(64, 2, 8));
+        runtime().block_on(async {
+            let from = s.open_read_for(&path, None, Some(1)).await.unwrap();
+            let args = upload_args(&url, from, r#","method":"PUT","headers":{"X-Token":"abc"}"#);
+            let answer = upload_command(&s, &args, Some(1), |_| Ok(()), reqwest::Client::new(), &|_| true).await.unwrap();
+            let meta = meta_of(&answer);
+            assert_eq!(meta["status"], 200);
+            let id = meta["id"].as_u64().unwrap() as u32;
+            let reply = drain(&s, id).await;
+            assert_eq!(std::str::from_utf8(&reply).unwrap(), format!("{{\"len\":{}}}", want.len()));
+            assert_eq!(s.open_count(), 0, "the source and the response body are both closed");
+        });
+        let (head, body) = received.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(head.starts_with("PUT /upload"), "{head}");
+        assert!(head.to_ascii_lowercase().contains("x-token: abc"), "{head}");
+        assert_eq!(body.len(), want.len());
+        assert!(body == want, "the bytes arrived in order");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(feature = "fetch")]
+    #[test]
+    fn an_upload_is_refused_when_the_source_cannot_be_one() {
+        let dir = temp_dir("upload-refused");
+        let path = patterned_file(&dir, "up.bin", 1000);
+        let s = Arc::new(limits(64, 2, 8));
+        runtime().block_on(async {
+            let ok = |_: &str| Ok(());
+            let c = || reqwest::Client::new();
+            let from = s.open_read_for(&path, None, None).await.unwrap();
+            // A method that carries no body.
+            let err = upload_command(&s, &upload_args("http://127.0.0.1:9/x", from, r#","method":"GET""#), None, ok, c(), &|_| true).await.unwrap_err();
+            assert!(err.contains("POST, PUT or PATCH"), "{err}");
+            // Without the capability the source stream needs.
+            let err = upload_command(&s, &upload_args("http://127.0.0.1:9/x", from, ""), None, ok, c(), &|name| name != "fs").await.unwrap_err();
+            assert!(err.contains("missing capability"), "{err}");
+            // Not a stream, a writer, a stream already read from.
+            assert!(upload_command(&s, &upload_args("http://127.0.0.1:9/x", 4242, ""), None, ok, c(), &|_| true).await.is_err());
+            let out = temp_dir("upload-refused-out").join("o.bin");
+            let writer = s.open_write_for(&out, false, None).await.unwrap();
+            let err = upload_command(&s, &upload_args("http://127.0.0.1:9/x", writer, ""), None, ok, c(), &|_| true).await.unwrap_err();
+            assert!(err.contains("not a read stream"), "{err}");
+            s.cancel(writer);
+            assert!(s.read_next(from).await.unwrap().is_some());
+            let err = upload_command(&s, &upload_args("http://127.0.0.1:9/x", from, ""), None, ok, c(), &|_| true).await.unwrap_err();
+            assert!(err.contains("read from already"), "{err}");
+            // The URL check (the SSRF and allow-list rules) comes first.
+            let err = upload_command(&s, &upload_args("http://example.invalid/", from, ""), None, |_| Err("not allowed".to_string()), c(), &|_| true).await.unwrap_err();
+            assert!(err.contains("not allowed"), "{err}");
+            assert!(upload_command(&s, "{}", None, ok, c(), &|_| true).await.unwrap_err().contains("invalid arguments"));
+        });
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(feature = "fetch")]
+    #[test]
+    fn a_failed_upload_releases_the_source_file() {
+        let dir = temp_dir("upload-fail");
+        let path = patterned_file(&dir, "up.bin", 5000);
+        let s = Arc::new(limits(64, 2, 8));
+        runtime().block_on(async {
+            let from = s.open_read_for(&path, None, None).await.unwrap();
+            // Nothing listens on this port: the request fails, and the source must not be left open.
+            let err = upload_command(&s, &upload_args("http://127.0.0.1:1/x", from, ""), None, |_| Ok(()), reqwest::Client::new(), &|_| true).await.unwrap_err();
+            assert!(!err.is_empty());
+            assert_eq!(s.open_count(), 0, "the source was released");
+        });
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[cfg(feature = "fetch")]

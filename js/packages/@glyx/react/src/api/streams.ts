@@ -173,10 +173,13 @@ class ReadStream implements FileReadStream {
     streamIds.set(this, id);
   }
 
-  /** Hand the stream to `fs.pipe`: it must be untouched (nothing read, so no request is in flight), and is finished for this object afterwards. */
-  _giveToPipe(): number {
-    if (this.done) throw new Error('fs.pipe: the read stream is already finished');
-    if (this.seq !== 0) throw new Error('fs.pipe needs a read stream nobody has read from yet');
+  /**
+   * Hand the stream to `fs.pipe` (or to a request as its body): it must be untouched (nothing read, so no request is in flight), and is finished
+   * for this object afterwards. `what` names the caller in the error.
+   */
+  _giveToPipe(what = 'fs.pipe'): number {
+    if (this.done) throw new Error(`${what}: the read stream is already finished`);
+    if (this.seq !== 0) throw new Error(`${what} needs a read stream nobody has read from yet`);
     this.finish();
     return this.id;
   }

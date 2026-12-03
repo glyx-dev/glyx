@@ -23,6 +23,8 @@ beforeEach(() => {
   };
   g.__glyx_backend_call2 = (command: string, arg: any) => {
     calls.push({ command, arg });
+    if (command === 'glyx_stream.upload') return arg.url.includes('fail') ? Promise.reject(new Error('upload failed')) : Promise.resolve(JSON.stringify(head));
+    if (command === 'glyx_stream.open') return Promise.resolve(JSON.stringify({ id: 11 }));
     if (command === 'glyx_stream.fetch') return arg.url.includes('fail') ? Promise.reject(new Error('fetch: host is a private/loopback address (SSRF denied)')) : Promise.resolve(parsedJson ? head : JSON.stringify(head));
     if (command === 'glyx_stream.read') {
       const next = body.shift();
@@ -134,5 +136,42 @@ describe('fetch(url, { stream: true })', () => {
     const out = await fs.openWrite('download.bin');
     expect(await fs.pipe(res.body, out)).toBe(5);
     expect(pipeArgs).toEqual({ from: 3, to: 11 });
+  });
+});
+
+describe('fetch(url, { stream: true, body: a read stream })', () => {
+  test('sends the stream with the upload command, by its id, and describes the response', async () => {
+    const file = await fs.openRead('big.bin');
+    const res = await fetch('https://example.com/upload', { stream: true, method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: file });
+    expect(calls.map((c) => c.command)).toEqual(['glyx_stream.open', 'glyx_stream.upload']);
+    expect(calls[1].arg).toEqual({ url: 'https://example.com/upload', method: 'PUT', headers: { 'content-type': 'application/octet-stream' }, from: 11 });
+    expect(plainFetchCalls).toBe(0);
+    expect(res.status).toBe(200);
+    await res.cancel();
+  });
+
+  test('a stream body without stream: true is refused rather than sent as "{}"', async () => {
+    const file = await fs.openRead('big.bin');
+    await expect(fetch('https://example.com/upload', { method: 'PUT', body: file })).rejects.toThrow('stream: true');
+    expect(plainFetchCalls).toBe(0);
+    expect(calls.some((c) => c.command === 'glyx_stream.upload')).toBe(false);
+  });
+
+  test('a stream that has been read from cannot be a body, and says so', async () => {
+    const file = await fs.openRead('big.bin');
+    body = [new Uint8Array([1])];
+    await file.read();
+    await expect(fetch('https://example.com/upload', { stream: true, method: 'POST', body: file })).rejects.toThrow('nobody has read from');
+  });
+
+  test('a failed upload is the error of the call', async () => {
+    const file = await fs.openRead('big.bin');
+    await expect(fetch('https://example.com/fail', { stream: true, method: 'POST', body: file })).rejects.toThrow('upload failed');
+  });
+
+  test('a string body still goes the old way', async () => {
+    const res = await fetch('https://example.com/file', { stream: true, method: 'POST', body: 'text' });
+    expect(calls[0].command).toBe('glyx_stream.fetch');
+    await res.cancel();
   });
 });

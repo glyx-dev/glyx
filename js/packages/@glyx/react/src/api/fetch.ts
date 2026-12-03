@@ -39,7 +39,7 @@ import type { FileReadStream } from './streams.js';
  * Pass `stream: true` to get the body as a stream instead of one string (see `StreamResponse`): large and binary downloads.
  *
  * @param {{ method?: string, headers?: Record<string,string>, stream?: boolean,
- *           body?: string,
+ *           body?: string | FileReadStream,
  *           multipart?: Array<{name:string, value?:string, filename?:string,
  *                              base64?:string, contentType?:string}> }} [options]
  * @returns {Promise<{ status: number, ok: boolean, statusText: string,
@@ -145,12 +145,19 @@ async function collect(body: FileReadStream): Promise<Uint8Array> {
 }
 
 async function fetchStream(url: string, init: any, netId: number): Promise<StreamResponse> {
-  if (init.multipart) throw new TypeError('fetch: stream: true supports method, headers and a string body, not multipart; use fetch without stream for an upload');
+  if (init.multipart) throw new TypeError('fetch: stream: true supports method, headers and a string or stream body, not multipart; use fetch without stream for a multipart upload');
   const f = (globalThis as any).__glyx_backend_call2;
   if (typeof f !== 'function') throw new Error('fetch: stream: true needs a newer runner (__glyx_backend_call2 is missing)');
   let raw: any;
   try {
-    raw = await f('glyx_stream.fetch', { url, method: init.method, headers: init.headers, body: typeof init.body === 'string' ? init.body : undefined });
+    // A read stream (`fs.openRead(path)`) as the body is sent by the runtime itself, chunk by chunk, without passing through JavaScript.
+    const upload = init.body && typeof init.body === 'object' && typeof (init.body as any)._giveToPipe === 'function';
+    if (upload) {
+      const from = (init.body as any)._giveToPipe('fetch: a stream body');
+      raw = await f('glyx_stream.upload', { url, method: init.method, headers: init.headers, from });
+    } else {
+      raw = await f('glyx_stream.fetch', { url, method: init.method, headers: init.headers, body: typeof init.body === 'string' ? init.body : undefined });
+    }
   } catch (e) {
     netFailed(netId, e);
     throw e;
@@ -190,7 +197,13 @@ export async function fetch(url: string, options: any = {}): Promise<any> {
   // plain header object), while accepting the spec shapes libraries use.
   const init = { ...options };
   const hdrs = new GlyxHeaders(init.headers);
-  if (init.body != null && typeof init.body !== 'string' && !init.multipart) {
+  // A read stream (`fs.openRead(path)`) is a body of its own kind: sent by the runtime, only with `stream: true`. It must not fall into the
+  // "plain object becomes JSON" rule below, which would send "{}".
+  const streamBody = init.body != null && typeof init.body === 'object' && typeof (init.body as any)._giveToPipe === 'function';
+  if (streamBody && !init.stream) {
+    throw new TypeError('fetch: a stream body (fs.openRead) needs stream: true');
+  }
+  if (init.body != null && typeof init.body !== 'string' && !init.multipart && !streamBody) {
     const b = init.body;
     const isBinary = b instanceof ArrayBuffer || ArrayBuffer.isView(b);
     if (!isBinary && typeof b === 'object') {
@@ -207,7 +220,7 @@ export async function fetch(url: string, options: any = {}): Promise<any> {
 
   const netId = netStart('fetch', url, {
     method: (init.method || 'GET').toUpperCase(), headers: init.headers,
-    body: init.multipart ? `[multipart form: ${init.multipart.length} parts]` : init.body,
+    body: init.multipart ? `[multipart form: ${init.multipart.length} parts]` : streamBody ? '[streamed body]' : init.body,
   });
   if (init.stream) return fetchStream(url, init, netId);
   let data;

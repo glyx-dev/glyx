@@ -406,16 +406,28 @@ pub struct WindowController {
 
 // Dialog parent HWND wrapper
 //
-// rfd::AsyncFileDialog::set_parent() requires impl HasWindowHandle.
+// rfd::AsyncFileDialog::set_parent() requires impl HasWindowHandle + HasDisplayHandle (the second since rfd 0.15).
 // We construct a minimal wrapper from the raw isize stored in AsyncState.
 
 // Only used by bind_sys.rs's dialog binding (V8-only for now — QuickJS's
 // dialog binding doesn't parent native dialogs to the app window yet, a
-// known gap, not addressed here).
-#[cfg(all(target_os = "windows", feature = "v8"))]
+// known gap, not addressed here). It is compiled on Windows for either engine so that a build
+// without V8 still checks it (the QuickJS build is the one that can be built everywhere).
+#[cfg(target_os = "windows")]
+#[cfg_attr(not(feature = "v8"), allow(dead_code))]
 struct WinParent(isize);
 
-#[cfg(all(target_os = "windows", feature = "v8"))]
+#[cfg(target_os = "windows")]
+impl raw_window_handle::HasDisplayHandle for WinParent {
+    fn display_handle(
+        &self,
+    ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
+        // Windows has no display connection to name: the handle is the same for every window.
+        Ok(raw_window_handle::DisplayHandle::windows())
+    }
+}
+
+#[cfg(target_os = "windows")]
 impl raw_window_handle::HasWindowHandle for WinParent {
     fn window_handle(
         &self,

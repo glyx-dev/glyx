@@ -62,7 +62,7 @@ export interface Auth {
 
 /**
  * The URL that starts a sign-in: the provider's authorization URL with the OAuth query.
- * (Built by hand: the Glyx runtime has no `URLSearchParams`.)
+ * (Built by hand, which works on any runtime, including one older than the `URLSearchParams` that `@glyx-dev/react` now installs.)
  */
 export function buildAuthorizationUrl(provider: AuthProvider, redirect: string, state: string): string {
   const query = Object.entries({

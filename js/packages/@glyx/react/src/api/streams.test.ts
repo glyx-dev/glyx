@@ -511,3 +511,43 @@ describe('UTF-8 without TextEncoder and TextDecoder', () => {
     expect(Array.from(written[0])).toEqual([0x68, 0xc3, 0xa9]);
   });
 });
+
+describe('toReadableStream', () => {
+  test('gives the same chunks to a web reader, and ends', async () => {
+    chunks = [Uint8Array.of(1, 2), Uint8Array.of(3)];
+    const stream = (await fs.openRead('a.bin')).toReadableStream();
+    const reader = stream.getReader();
+    const got: number[][] = [];
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      got.push([...(value as Uint8Array)]);
+    }
+    expect(got).toEqual([[1, 2], [3]]);
+  });
+
+  test('works with for await', async () => {
+    chunks = [Uint8Array.of(9), Uint8Array.of(8)];
+    const seen: number[] = [];
+    for await (const chunk of (await fs.openRead('a.bin')).toReadableStream()) seen.push(chunk[0]);
+    expect(seen).toEqual([9, 8]);
+  });
+
+  test('cancelling the web stream cancels the file stream', async () => {
+    chunks = [Uint8Array.of(1), Uint8Array.of(2), Uint8Array.of(3)];
+    const stream = (await fs.openRead('a.bin')).toReadableStream();
+    const reader = stream.getReader();
+    await reader.read();
+    await reader.cancel();
+    expect(calls.some((c) => c.command === 'glyx_stream.cancel')).toBe(true);
+  });
+
+  test('reads nothing until asked, so a big file is not pulled in ahead of the consumer', async () => {
+    chunks = [Uint8Array.of(1), Uint8Array.of(2)];
+    const stream = (await fs.openRead('a.bin')).toReadableStream();
+    await new Promise((r) => setTimeout(r, 5));
+    expect(calls.filter((c) => c.command === 'glyx_stream.read').length).toBe(0);
+    await stream.getReader().read();
+    expect(calls.filter((c) => c.command === 'glyx_stream.read').length).toBeGreaterThan(0);
+  });
+});

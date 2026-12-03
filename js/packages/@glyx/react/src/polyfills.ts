@@ -5,6 +5,20 @@
 // and MessageChannel. These stubs are installed once when @glyx-dev/react
 // is first imported, before the reconciler initialises its scheduler.
 
+import { GlyxURLSearchParams } from './api/urlSearchParams.js';
+import { GlyxReadableStream, GlyxReadableStreamDefaultReader } from './api/readableStream.js';
+
+// Neither engine has URLSearchParams; apps and libraries build query strings with it.
+if (typeof (globalThis as any).URLSearchParams === 'undefined') {
+  (globalThis as any).URLSearchParams = GlyxURLSearchParams;
+}
+
+// Streams: `fs.openRead(...).toReadableStream()` and a streaming fetch body give one. Only the reading side exists (see readableStream.ts).
+if (typeof (globalThis as any).ReadableStream === 'undefined') {
+  (globalThis as any).ReadableStream = GlyxReadableStream;
+  (globalThis as any).ReadableStreamDefaultReader = GlyxReadableStreamDefaultReader;
+}
+
 if (typeof performance === 'undefined') {
   (globalThis as any).performance = {
     now: () => Number(__glyx_getTime()),

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-04
+
 ### Added
 - **`settings`**: `{ allowJsChanges?: boolean; lock?: string[] }` (`SettingsConfig`). Whether the app's JavaScript may change the runtime's settings (off by default, and then only the few marked for apps), and which settings are locked against every runtime change.
 - `fonts`: the font files the app ships (`['assets/fonts/Inter.ttf']`), so a style's `fontFamily` can name them. `glyx build` copies them next to the binary. An entry can be `{ src, family }` to register the file under a name of your own.

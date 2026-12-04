@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-04
+
 ### Fixed
 - **Typing in a long document laid out the whole document.** Wrapping measured every word and every space of every paragraph with a native call on each keystroke: 53,400 calls for 300 paragraphs of 60 words, several hundred milliseconds a key. Widths are now remembered by font, size, style and text (15 calls for the same document, none on a repeat; the cache holds at most 20,000 entries and starts again when full), the paragraph line height is remembered too, and a paragraph that did not change keeps its wrapped lines (a paragraph is immutable, so the lines are cached against the paragraph itself and a paragraph that leaves the document frees its entry).
 - **Exported HTML and Markdown could carry a script link or a style injection.** `docToHTML` and `docToMarkdown` wrote a span's `link` and `highlight` as they were, so a pasted or imported document with `javascript:alert(1)` as a link, or `red;background:url(...)` as a highlight, produced a page that runs script or restyles itself. Links are now limited to `http`, `https`, `mailto`, `tel` and relative targets (`safeLinkUrl`, exported, also drops a scheme hidden by a control character), highlights to hex and `rgb()`/`hsl()` colours, and the link editor refuses `javascript:`, `data:` and `vbscript:` targets. A Markdown link target with a space or a parenthesis is written in angle brackets, and an inline code span containing backticks is fenced with a longer run instead of a backslash, which Markdown does not read inside code.

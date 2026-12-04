@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-04
+
 ### Added
 - **Written in TypeScript** (`src/*.tsx`), with its declarations shipped in `types/`.
 - **Typed props for every component** (`ButtonProps`, `TabsProps`, `ModalProps`, ..., `ToastApi`, `ThemeOverrides`, `ThemeTokens`): required props are required, variants are unions, and a typo is an error. `useToast()` returns a typed `ToastApi`.

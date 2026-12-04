@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-04
+
 ### Fixed
 - `buildAuthorizationUrl` builds the query string without `URLSearchParams` (the Glyx runtime has none), and is exported with tests.
 

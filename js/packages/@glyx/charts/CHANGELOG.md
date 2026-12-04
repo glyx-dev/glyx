@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-04
+
 ### Added
 - **Hovering a bar, scatter or candlestick chart no longer redraws the whole chart either.** The hovered bar, dot or candle is lifted in its own small canvas that glides from one to the next (as the line and area charts' crosshair does), so a hover repaints a strip instead of the chart: about 60,000 px at 5 ms instead of the whole chart. One visual change: the *other* bars, dots and candles are no longer dimmed while one is hovered; `hoverDim` on `BarChart`, `ScatterChart` and `CandlestickChart` brings the dimming back (and the full redraw). `PieChart` is unchanged.
 - **Finer drawing from the complete 2D canvas.** The tooltip crosshair is now a real dashed line (`setLineDash`), not a row of short strokes, so it stays crisp at any scale. New opt-in props, all off by default so existing charts look the same: `gridDash` (dashed gridlines, `true` or your own `[on, off]` lengths; the zero line stays solid), `labelRotation` (turn the x labels by a number of degrees, or `'auto'` to turn them 45 degrees only when they would overlap; the plot makes room below), `glow` on `LineChart` / `AreaChart` (a soft shadow of the line's colour), `shade="radial"` on `PieChart` (each slice lighter towards the middle), and `exportRef` on every chart (a ref or callback that receives the canvas, so `await ref.current.toPNG()` saves the chart as a PNG). Rotated labels ease with the rest of a chart's animation.

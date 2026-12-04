@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-04
+
 ### Added
 - **Rich-text v2 icons.** `highlighter`, `align-left`, `align-center` and `align-right`, used by the highlight and alignment controls in `@glyx-dev/rich-text`'s toolbar (`code` and `link` already existed).
 - **Text formatting icons.** `bold`, `italic`, `underline`, `list`, `list-ordered`, `indent-increase`, `indent-decrease` and `type`, used by `@glyx-dev/rich-text`'s toolbar.

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-04
+
 ### Added
 - **Written in TypeScript.** The source is now TypeScript (`src/index.ts`), strictly type-checked, and the package ships its declarations (`types/`), so TypeScript apps get types for the whole public API.
 - **Typed props.** `DataTable`, its columns (`DataTableColumn`) and `getRowId`/`onSort`/`onRowPress` have real types, generic over the row type, instead of `any`. `height` is required, as it always was in practice.

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-04
+
 ### Added
 - **Written in TypeScript**, with its declarations shipped in `types/`.
 

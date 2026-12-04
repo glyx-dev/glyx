@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-04
+
 ### Added
 - **`onKeyboardDrag` on `SortableList` (and `onCardKeyboardDrag` on `Board`, with the column): hear a keyboard drag.** Called with `{ type: 'lift' | 'move' | 'drop' | 'cancel', item, from, to, moved? }`. The pointer already had `onDragStart`, `onDragMove` and `onDragEnd`; a keyboard pick-up, move or cancel had no hook, only the drop (through `onReorder`). There is still no hook for auto-scroll steps. 1 test.
 - **Auto-scroll while dragging.** When the pointer nears the edge of a scrolling container (a band of 48 px, or a third of a small one), the container scrolls, faster the closer the pointer is to the edge and at full speed (900 px/s) at it or up to 64 px past it. A column scrolls up and down, a board sideways, and where scrolling containers are nested on one axis the innermost wins. After each step the item under the pointer is looked up again, so the insertion line follows the content. A timer runs only while the pointer is in a band. `autoScroll` on `Draggable`, `SortableList` and `Board` (default on; `false` or `{ edge, maxSpeed, overshoot }`); `edgeSpeed`, `scrollTargetsAt` and `AutoScroller` are exported. Needs the new `scrollViewEntries()` from `@glyx-dev/react`. 12 tests on the arithmetic and the timer, 2 through a real drag.

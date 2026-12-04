@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-04
+
 ### Fixed
 - **The menu opened in the wrong place and could be covered.** It was positioned inside the wrapper it came from but with the pointer's window coordinates, so it appeared away from the pointer, and later siblings (the next row of a list) were drawn over it, so its items could not be clicked. It now opens in the app's root popover layer (`openPopover`), at the pointer in window coordinates, never clipped or covered, and flipped above near the bottom edge.
 

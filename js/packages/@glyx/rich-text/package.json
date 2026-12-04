@@ -1,6 +1,6 @@
 {
   "name": "@glyx-dev/rich-text",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "main": "src/index.tsx",
   "types": "types/index.d.ts",
@@ -12,10 +12,10 @@
   ],
   "description": "Rich text editor for Glyx apps",
   "dependencies": {
-    "@glyx-dev/icons": "^0.2.0"
+    "@glyx-dev/icons": "^0.2.1"
   },
   "peerDependencies": {
-    "@glyx-dev/react": "^0.2.0",
+    "@glyx-dev/react": "^0.2.1",
     "react": "*"
   }
 }

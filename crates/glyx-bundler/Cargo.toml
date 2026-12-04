@@ -1,6 +1,6 @@
 [package]
 name        = "glyx-bundler"
-version     = "0.2.0"
+version     = "0.2.1"
 edition     = "2021"
 description = "Bundles a Glyx app's JavaScript/TypeScript with esbuild (or Bun) and runs its TypeScript config"
 

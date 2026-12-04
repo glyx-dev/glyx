@@ -1,6 +1,6 @@
 [package]
 name        = "glyx-settings"
-version     = "0.2.0"
+version     = "0.2.1"
 edition     = "2021"
 description = "Glyx's runtime settings registry: typed, namespaced tunables with a scope and a safety class."
 

@@ -1,6 +1,6 @@
 {
   "name": "@glyx-dev/icons",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Icon set for Glyx apps \u2014 Lucide icons rendered as inline SVG.",
   "main": "src/index.ts",
   "types": "types/index.d.ts",
@@ -12,7 +12,7 @@
   ],
   "license": "MIT",
   "peerDependencies": {
-    "@glyx-dev/react": "^0.2.0",
+    "@glyx-dev/react": "^0.2.1",
     "react": "*"
   }
 }

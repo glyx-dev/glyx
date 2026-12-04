@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-04
+
 ### Added
 - **`fetch(url, { stream: true, body: await fs.openRead(path) })`: a streamed upload.** The read stream is the body of a POST (the default), PUT or PATCH, sent by the runtime chunk by chunk with no JavaScript per chunk and flat memory, with a slow server holding the read back. Sent chunked (set `Content-Length` in `headers` if the server needs one). The stream must be untouched and is released when the request ends. A stream body without `stream: true` throws instead of being turned into `{}` by the "plain object is JSON" rule. 5 tests. A `ReadableStream` or async iterable made in your own code is not a body yet.
 - **`db.queryStream(sql, params?, { batchRows? })`: the rows of a SELECT as they are read.** `for await (const row of db.queryStream('SELECT * FROM events'))` keeps memory at a few hundred rows however big the result, and `break` stops the read. Same overloads as `db.query` (the handle is optional). It runs on its own read-only connection, so it cannot write, does not hold up the app's statements, and an in-memory database has none; it sees the database as it was when it started. 8 tests.

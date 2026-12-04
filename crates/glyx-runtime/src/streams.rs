@@ -563,6 +563,7 @@ impl Streams {
 
     /// Take read stream `id` for a purpose that reads it to its end inside Rust (an upload): it must be untouched (nothing read yet) and not in
     /// use by a pipe or another upload. Answers the number of the first request to make. The caller reads with the numbers that follow.
+    #[cfg(feature = "fetch")]
     pub(crate) fn claim_reader(&self, id: u32) -> Result<u32, String> {
         let entry = self.get(id)?;
         let Entry::Reader { turn, busy, .. } = &*entry else {

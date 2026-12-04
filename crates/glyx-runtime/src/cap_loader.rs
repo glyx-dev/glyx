@@ -277,6 +277,7 @@ fn load_audio() -> Option<&'static AudioCap> {
 /// Whether this CPU can run the `ai` module built with AVX2, FMA and F16C (candle's 4-bit kernels choose their SIMD when they are compiled,
 /// so `ai.generate` runs about 3x faster in that build: 0.38 to 0.13 s per token on an i7-8650U). Most x86-64 CPUs since 2013 can; some
 /// Pentium and Celeron parts have it switched off, which is why the module is shipped twice and chosen here, at run time.
+#[cfg(not(feature = "ai"))]
 fn cpu_runs_avx2_build() -> bool {
     #[cfg(target_arch = "x86_64")]
     { std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") && std::is_x86_feature_detected!("f16c") }

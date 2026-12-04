@@ -103,7 +103,7 @@ test('a wheel handler gets first refusal on scrolling, with modifiers and a node
   registerWheel(701, (e) => { wheel.push(e); return e.ctrl; });
   registerScrollView(702, { onScroll: (dy) => scrolls.push(dy) });
   const prevLayout = globalThis.__glyx_getLayout;
-  globalThis.__glyx_getLayout = () => ({ x: 100, y: 50, width: 200, height: 80 });
+  globalThis.__glyx_getLayout = (id) => (id === 701 || id === 702 ? { x: 100, y: 50, width: 200, height: 80 } : null);   // only these two nodes have a layout: ScrollViews other test files left mounted must not catch the wheel
   try {
     dispatch([{ type: 'cursorMoved', x: 130, y: 70, target: 701 }]);
     // Plain wheel: offered, declined, so the ScrollView scrolls.

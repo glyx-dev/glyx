@@ -108,6 +108,7 @@ mod error_overlay;
 #[cfg(feature = "dev")]
 mod source_map;
 mod state;
+mod units;
 mod dev_mode;
 #[cfg(feature = "dev")]
 mod devtools;
@@ -837,6 +838,7 @@ fn build_window_controller(
     create_window_fn: Option<Arc<dyn Fn(u32, String, u32, u32) + Send + Sync>>,
     quit_fn:    Option<Arc<dyn Fn() + Send + Sync>>,
     restart_fn: Option<Arc<dyn Fn() + Send + Sync>>,
+    unit_mode:  units::UnitMode,
 ) -> WindowController {
     use winit::window::Fullscreen;
 
@@ -880,17 +882,23 @@ fn build_window_controller(
     let w10 = Arc::clone(&window);
     let w11 = Arc::clone(&window);
     let w_scale = Arc::clone(&window);
+    let w_size  = Arc::clone(&window);
+    let w_screen = Arc::clone(&window);
 
     WindowController {
+        // Layout units: physical pixels, or logical ones with `window.units: 'logical'`.
         get_window_size: Arc::new(move || {
             let s = w1.inner_size();
-            (s.width, s.height)
+            let scale = unit_mode.scale(&w_size);
+            ((s.width as f32 / scale).round() as u32, (s.height as f32 / scale).round() as u32)
         }),
-        get_scale_factor: Arc::new(move || w_scale.scale_factor()),
+        // The display's scale (or `GLYX_SCALE_FACTOR`, which only applies with logical units).
+        get_scale_factor: Arc::new(move || unit_mode.override_scale.unwrap_or_else(|| w_scale.scale_factor())),
         get_screen_size: Arc::new(move || {
             let monitor = w2.current_monitor()?;
             let s = monitor.size();
-            Some((s.width, s.height))
+            let scale = unit_mode.scale(&w_screen);
+            Some(((s.width as f32 / scale).round() as u32, (s.height as f32 / scale).round() as u32))
         }),
         request_redraw: Arc::new(move || {
             w10.request_redraw();
@@ -1166,6 +1174,8 @@ pub fn run(mut config: AppConfig) -> bool {
 
     // Save background color and render mode before `window` (ShellConfig) is moved into run().
     let window_bg = window.background_color;
+    // `window.units` and `GLYX_SCALE_FACTOR`: how layout units relate to physical pixels (see `units.rs`).
+    let unit_mode = units::UnitMode { logical: window.logical_units, override_scale: window.scale_override };
     // The settings registry: the `window` config values that replace a setting go in (a bad one is logged and the next source decides),
     // and every reader below takes the value in force (environment, then config, then the default).
     let settings = glyx_settings::global();
@@ -1399,6 +1409,7 @@ pub fn run(mut config: AppConfig) -> bool {
                     Some(Arc::clone(&create_fn)),
                     Some(Arc::clone(&quit_fn)),
                     Some(Arc::clone(&restart_fn)),
+                    unit_mode,
                 );
 
                 // Register in the window registry so duplicate-create calls
@@ -1484,6 +1495,7 @@ pub fn run(mut config: AppConfig) -> bool {
                                 Some(Arc::new(move || {
                                     let _ = proxy_rfb.send_event(GlyxUserEvent::Restart);
                                 })),
+                                unit_mode,
                             );
                             Box::new(GlyxRuntime::new_with_ipc(
                                 tokio_handle.clone(), Some(wc),
@@ -1746,6 +1758,8 @@ pub fn run(mut config: AppConfig) -> bool {
                     scroll_drawn: std::collections::HashMap::new(),
                     frame_serial: 0,
                     label_cache:  label_cache::LabelCache::new(label_cache_pinned),
+                    ui_scale:     unit_mode.scale(&window),
+                    unit_mode,
                     cursor_x:     0.0,
                     cursor_y:     0.0,
                     drag_active:  false,
@@ -1924,9 +1938,19 @@ pub fn run(mut config: AppConfig) -> bool {
                     let prev_w = s.gpu.width();
                     let prev_h = s.gpu.height();
                     s.gpu.resize(width, height);
-                    if s.gpu.width() != prev_w || s.gpu.height() != prev_h {
+                    // A window moved to a display with another scale (or whose scale was changed) arrives here as a resize.
+                    let scale = s.unit_mode.scale(&s.window);
+                    let scale_changed = (scale - s.ui_scale).abs() > 1e-4;
+                    s.ui_scale = scale;
+                    #[cfg(feature = "a11y")]
+                    if scale_changed { s.a11y_dirty = true; }
+                    if s.gpu.width() != prev_w || s.gpu.height() != prev_h || scale_changed {
                         s.layout_dirty = true;
-                        s.runtime.push_event(InputEvent::Resize { width, height });
+                        // Layout units, as `getWindowSize()` answers (physical pixels unless the app asked for logical ones).
+                        s.runtime.push_event(InputEvent::Resize {
+                            width:  (width  as f32 / scale).round() as u32,
+                            height: (height as f32 / scale).round() as u32,
+                        });
                     }
                 }
             }
@@ -1934,6 +1958,8 @@ pub fn run(mut config: AppConfig) -> bool {
             // ── Cursor movement ───────────────────────────────────────────
             ShellEvent::CursorMoved { window_handle, x, y } => {
                 if let Some(s) = windows.get_mut(&window_handle) {
+                    // The OS reports physical pixels; layout, hit tests and JavaScript use layout units (the same unless `window.units` is logical).
+                    let (x, y) = (x / s.ui_scale as f64, y / s.ui_scale as f64);
                     // Devtools select mode: outline what's under the pointer;
                     // the app doesn't see the move.
                     #[cfg(feature = "dev")]
@@ -2022,7 +2048,7 @@ pub fn run(mut config: AppConfig) -> bool {
                     // — only live when JS has never rendered anything, so it
                     // can never intercept a real app's own clicks.
                     if button == 0 && pressed && !s.decorations && s.js_root.is_none() {
-                        let win_w = s.gpu.width() as f32;
+                        let win_w = s.gpu.width() as f32 / s.ui_scale;
                         let btn = CLOSE_BTN_SIZE as f32;
                         if s.cursor_x >= win_w - btn && s.cursor_x <= win_w
                             && s.cursor_y >= 0.0 && s.cursor_y <= btn {
@@ -2315,6 +2341,7 @@ pub fn run(mut config: AppConfig) -> bool {
                     // The JS handler runs on the next frame, and React may commit
                     // the new offset a frame after that: hold across a few frames.
                     s.precise_scroll_frames = if precise { scene::PRECISE_SCROLL_FRAMES } else { 0 };
+                    let (delta_x, delta_y) = if precise { (delta_x / s.ui_scale, delta_y / s.ui_scale) } else { (delta_x, delta_y) };
                     s.runtime.push_event(InputEvent::Scroll { delta_x, delta_y });
                 }
             }
@@ -2790,6 +2817,7 @@ pub fn run(mut config: AppConfig) -> bool {
                 // A frame that is only a scroll of one scroller is done by moving the last frame's rows and drawing just the exposed ones
                 // (see `scroll_blit`); anything it is not sure about falls through to the usual damage below.
                 let scroll_blit = if matches!(s.gpu, Present::Soft(_))
+                    && s.ui_scale == 1.0
                     && matches!(s.renderer, glyx_renderer::AnyRenderer::TinySkia(_))
                     && !s.splash_state.as_ref().map_or(false, |sp| sp.is_visible())
                 {
@@ -2873,18 +2901,25 @@ pub fn run(mut config: AppConfig) -> bool {
                     static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !FIRST.swap(true, std::sync::atomic::Ordering::Relaxed) { startup_mark("core: first frame: before drawing"); }
                 }
-                let mut frame = match (&s.renderer, &frame_damage) {
+                let physical_damage: Option<Vec<damage_rects::Rect>> = match (&frame_damage, s.ui_scale) {
+                    (Some(rects), sc) if sc != 1.0 => Some(rects.iter().map(|&r| units::rect_to_physical_out(r, sc)).collect()),
+                    _ => None,
+                };
+                let renderer_damage: Option<&[damage_rects::Rect]> = physical_damage.as_deref().or(frame_damage.as_deref());
+                let mut frame = match (&s.renderer, renderer_damage) {
                     (glyx_renderer::AnyRenderer::TinySkia(_), Some(_)) => {
                         match &mut s.renderer {
-                            glyx_renderer::AnyRenderer::TinySkia(r) => match (&scroll_blit, frame_damage.as_deref()) {
+                            glyx_renderer::AnyRenderer::TinySkia(r) => match (&scroll_blit, renderer_damage) {
                                 (Some(b), Some(damage)) => glyx_renderer::AnyFrame::TinySkia(r.begin_frame_scrolled(damage, b.region, b.dy)),
-                                _ => glyx_renderer::AnyFrame::TinySkia(r.begin_frame_damaged(frame_damage.as_deref())),
+                                _ => glyx_renderer::AnyFrame::TinySkia(r.begin_frame_damaged(renderer_damage)),
                             },
                             _ => unreachable!(),
                         }
                     }
                     _ => s.renderer.begin_frame(),
                 };
+                // Everything drawn from here on is in layout units; the frame scales it to the surface.
+                frame.set_ui_scale(s.ui_scale as f64);
                 let mut any_cursor_active = false;
                 #[cfg(feature = "canvas3d")]
                 let mut canvas3d_overlays: Vec<(u32, f32, f32, f32, f32)> = Vec::new();
@@ -2922,8 +2957,9 @@ pub fn run(mut config: AppConfig) -> bool {
                         scene_cache_new:     &mut s.scene_cache_new,
                         boundary_cache:      &mut s.boundary_scene_cache,
                         boundary_cache_new:  &mut s.boundary_scene_cache_new,
-                        win_w: s.gpu.width()  as f64,
-                        win_h: s.gpu.height() as f64,
+                        win_w: (s.gpu.width()  as f32 / s.ui_scale) as f64,
+                        win_h: (s.gpu.height() as f32 / s.ui_scale) as f64,
+                        ui_scale: s.ui_scale,
                     };
                     render_subtree(root_id, 0.0, 0.0, 1.0, &mut render_ctx);
                 } else if !s.decorations {
@@ -2933,8 +2969,8 @@ pub fn run(mut config: AppConfig) -> bool {
                     // unclosable via any visible control. Same fixed
                     // top-right hit-box used by the MouseInput handler
                     // below and the Escape-key fallback.
-                    let win_w = s.gpu.width()  as f64;
-                    let win_h = s.gpu.height() as f64;
+                    let win_w = (s.gpu.width()  as f32 / s.ui_scale) as f64;
+                    let win_h = (s.gpu.height() as f32 / s.ui_scale) as f64;
                     frame.fill_rect(0.0, 0.0, win_w, win_h, peniko::Color::from_rgba8(20, 20, 24, 255));
                     frame.fill_rect(win_w - CLOSE_BTN_SIZE, 0.0, CLOSE_BTN_SIZE, CLOSE_BTN_SIZE,
                         peniko::Color::from_rgba8(70, 30, 30, 255));
@@ -2949,9 +2985,10 @@ pub fn run(mut config: AppConfig) -> bool {
                 // whenever a focused, cursor-showing TextInput is drawn.
                 if s.focused_node.is_some() {
                     if let Some((cx, cy, cw, ch)) = s.cursor_node_rect {
+                        let sc = s.ui_scale as f64;
                         s.window.set_ime_cursor_area(
-                            winit::dpi::PhysicalPosition::new(cx, cy),
-                            winit::dpi::PhysicalSize::new(cw.max(1.0), ch.max(1.0)),
+                            winit::dpi::PhysicalPosition::new(cx * sc, cy * sc),
+                            winit::dpi::PhysicalSize::new((cw * sc).max(1.0), (ch * sc).max(1.0)),
                         );
                     }
                 }
@@ -3057,8 +3094,8 @@ pub fn run(mut config: AppConfig) -> bool {
                 // Splash screen overlay — drawn on top of JS scene.
                 if let Some(sp) = &mut s.splash_state {
                     if sp.is_visible() {
-                        let sw = s.gpu.width()  as f64;
-                        let sh = s.gpu.height() as f64;
+                        let sw = (s.gpu.width()  as f32 / s.ui_scale) as f64;
+                        let sh = (s.gpu.height() as f32 / s.ui_scale) as f64;
                         let bg = rgba_to_vello(sp.background);
                         let image_scale = sp.image_scale; // read before the &mut borrow below
                         frame.fill_rect(0.0, 0.0, sw, sh, bg);
@@ -3795,6 +3832,20 @@ mod tests {
         let mut cfg = WindowConfig::default();
         let (caps, _plugins) = apply_config_json(json, &mut cfg);
         (cfg, caps)
+    }
+
+    #[test]
+    fn window_units_default_to_physical_pixels_and_logical_is_opt_in() {
+        let (cfg, _) = apply(r#"{ "window": { "width": 900, "height": 600 } }"#);
+        assert!(!cfg.logical_units);
+        assert_eq!(cfg.scale_override, None);
+        let (cfg, _) = apply(r#"{ "window": { "width": 900, "height": 600, "units": "logical" } }"#);
+        assert!(cfg.logical_units);
+        // Without GLYX_SCALE_FACTOR the display decides; the window is asked for in logical pixels.
+        assert!(matches!(cfg.window_size(900, 600), winit::dpi::Size::Logical(_)) || cfg.scale_override.is_some());
+        let (cfg, _) = apply(r#"{ "window": { "units": "pixels" } }"#);
+        assert!(!cfg.logical_units, "an unknown unit falls back to physical");
+        assert!(matches!(cfg.window_size(900, 600), winit::dpi::Size::Physical(_)));
     }
 
     #[test]

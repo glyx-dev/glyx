@@ -38,9 +38,11 @@ pub(crate) struct RenderCtx<'a> {
     /// down to its parent's). A scrollbar is drawn inside the innermost one, so a scroller wider than its
     /// clipping ancestor (a table's rows inside a horizontal pane) still shows its bar at the edge you can see.
     pub clips: Vec<[f64; 4]>,
-    /// Window dimensions in physical pixels — used for viewport culling.
+    /// Window dimensions in layout units (physical pixels unless `window.units` is logical) — used for viewport culling.
     pub win_w: f64,
     pub win_h: f64,
+    /// Physical pixels per layout unit. The overlays that are placed by the OS or the GPU (a WebView, a `Canvas3D`) are in physical pixels.
+    pub ui_scale: f32,
     /// Live camera streams — read-only; latest_image drawn directly via Vello.
     pub camera_streams: &'a std::collections::HashMap<u32, CameraStream>,
     /// Video playback streams — read-only; latest_image drawn directly via Vello.
@@ -783,13 +785,13 @@ pub(crate) fn render_subtree(id: u32, scroll_x: f64, scroll_y: f64, opacity: f32
                 if let Some(bg) = eff_bg.map(|c| apply_opacity(rgba_to_vello(c), child_opacity)) {
                     ctx.frame.fill_rect(rx, ry, rw, rh, bg);
                 }
-                ctx.canvas3d_overlays.push((id, rx as f32, ry as f32, rw as f32, rh as f32));
+                ctx.canvas3d_overlays.push((id, rx as f32 * ctx.ui_scale, ry as f32 * ctx.ui_scale, rw as f32 * ctx.ui_scale, rh as f32 * ctx.ui_scale));
             }
         }
         NodeType::WebView => {
             #[cfg(feature = "webview")]
             {
-                ctx.webview_overlays.push((id, rx as f32, ry as f32, rw as f32, rh as f32));
+                ctx.webview_overlays.push((id, rx as f32 * ctx.ui_scale, ry as f32 * ctx.ui_scale, rw as f32 * ctx.ui_scale, rh as f32 * ctx.ui_scale));
             }
         }
         NodeType::Camera => {

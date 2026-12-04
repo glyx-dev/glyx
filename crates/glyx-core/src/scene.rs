@@ -482,6 +482,8 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
                 structure_changed = true;
             }
             SceneCommand::CreateImage { id, path, width, height } => {
+                // An SVG is rasterized at the size it is drawn: physical pixels (the layout size times the scale), so it stays sharp.
+                let (width, height) = (width.map(|w| w * state.ui_scale), height.map(|h| h * state.ui_scale));
                 // SVGs are rasterized per requested display size, so the cache
                 // key carries the size; bitmaps decode once regardless of size.
                 let cache_key = if path.to_ascii_lowercase().ends_with(".svg") {

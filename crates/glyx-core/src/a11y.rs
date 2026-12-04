@@ -247,6 +247,10 @@ pub(super) fn build_tree(state: &mut PerWindowState) -> Option<TreeUpdate> {
         let Some(node) = state.js_nodes.get(&id) else { continue };
         let role = infer_role(node);
         let mut ax = AxNode::new(role);
+        // Bounds are in layout units; the screen reader wants window pixels. The root's transform maps everything under it.
+        if id == root_id && state.ui_scale != 1.0 {
+            ax.set_transform(accesskit::Affine::scale(state.ui_scale as f64));
+        }
 
         let label = node.props.aria_label.clone()
             .or_else(|| if matches!(node.node_type, NodeType::Text) { node.props.text.clone() } else { None });

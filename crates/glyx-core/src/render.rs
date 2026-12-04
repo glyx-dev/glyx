@@ -152,10 +152,12 @@ fn draw_border(
 /// rows). Shared by the renderer and by the blit's detection, so both mean the same thing by "how far this has scrolled".
 ///
 /// `rect` is the node's layout rectangle `(x, y, w, h)`; `max_child_bottom` / `max_child_right` are the furthest child edges (infinite when not
-/// a clip node or no children); `pad` the node's padding.
+/// a clip node or no children); `pad` the node's padding. `scale` is the physical pixels per layout unit: the offsets are rounded to whole
+/// *physical* pixels (1 in physical mode, where that is whole layout units).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn child_scroll_of(
     scroll_x: f64, scroll_y: f64, own_x: Option<f32>, own_y: Option<f32>, is_clip: bool,
-    max_child_bottom: f64, max_child_right: f64, pad: f64, rect: (f64, f64, f64, f64),
+    max_child_bottom: f64, max_child_right: f64, pad: f64, rect: (f64, f64, f64, f64), scale: f64,
 ) -> (f64, f64) {
     let (rx, ry, rw, rh) = rect;
     let x = match own_x {
@@ -179,7 +181,7 @@ pub(crate) fn child_scroll_of(
     } else {
         scroll_y + own
     };
-    (x.round(), y.round())
+    ((x * scale).round() / scale, (y * scale).round() / scale)
 }
 
 pub(crate) fn render_subtree(id: u32, scroll_x: f64, scroll_y: f64, opacity: f32, ctx: &mut RenderCtx<'_>) {
@@ -423,7 +425,7 @@ pub(crate) fn render_subtree(id: u32, scroll_x: f64, scroll_y: f64, opacity: f32
             let pad = match node.props.padding { Some(LengthValue::Px(px)) => px as f64, _ => 0.0 };
             let (child_scroll_x, child_scroll_y) = child_scroll_of(
                 scroll_x, scroll_y, own_x, node.props.scroll_offset_y, is_clip, max_child_bottom, max_child_right, pad,
-                (rl.x as f64, rl.y as f64, rw, rh),
+                (rl.x as f64, rl.y as f64, rw, rh), ctx.ui_scale as f64,
             );
             // What a scroller showed this frame, so the next frame can tell a pure scroll from anything else (see `scroll_blit`).
             if own_x.is_some() || node.props.scroll_offset_y.is_some() {
@@ -745,9 +747,12 @@ pub(crate) fn render_subtree(id: u32, scroll_x: f64, scroll_y: f64, opacity: f32
                 // A canvas repainted unchanged next to something that moves is blitted from a bitmap (see `canvas_cache`).
                 // Only when the bitmap is exactly what drawing it would give: a partial repaint, a whole-pixel position, a
                 // fully opaque node, and no easing in progress.
-                let at = [rx.round() as i32, ry.round() as i32, rw.round() as i32, rh.round() as i32];
-                let whole = (rx - at[0] as f64).abs() < 0.01 && (ry - at[1] as f64).abs() < 0.01
-                    && (rw - at[2] as f64).abs() < 0.01 && (rh - at[3] as f64).abs() < 0.01;
+                // In physical pixels: at a display scale the canvas's rectangle is whole ones only sometimes, and the cache only serves then.
+                let ps = ctx.ui_scale as f64;
+                let (px_x, px_y, px_w, px_h) = (rx * ps, ry * ps, rw * ps, rh * ps);
+                let at = [px_x.round() as i32, px_y.round() as i32, px_w.round() as i32, px_h.round() as i32];
+                let whole = (px_x - at[0] as f64).abs() < 0.01 && (px_y - at[1] as f64).abs() < 0.01
+                    && (px_w - at[2] as f64).abs() < 0.01 && (px_h - at[3] as f64).abs() < 0.01;
                 let mut keep = false;
                 if whole && !easing && child_opacity >= 0.999 && ctx.frame.is_partial() {
                     match ctx.canvas_pixels.plan(id, at, cmds) {
@@ -762,9 +767,9 @@ pub(crate) fn render_subtree(id: u32, scroll_x: f64, scroll_y: f64, opacity: f32
                 }
                 if keep {
                     // Drawn once on its own, then blitted: the same pixels, kept for the next repaint.
-                    let px = crate::canvas_export::render_premul(
+                    let px = crate::canvas_export::render_premul_scaled(
                         cmds, ctx.images, &mut *ctx.text_sys, &mut *ctx.label_cache,
-                        at[2] as u32, at[3] as u32, peniko::kurbo::Affine::IDENTITY, None,
+                        at[2] as u32, at[3] as u32, peniko::kurbo::Affine::IDENTITY, None, ps,
                     );
                     ctx.frame.draw_premul_pixels(&px, at[2] as u32, at[3] as u32, at[0], at[1]);
                     ctx.canvas_pixels.store(id, px);

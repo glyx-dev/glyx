@@ -701,8 +701,7 @@ impl AnyFrame {
 
     /// Whether this frame repaints only part of the window (only the CPU renderer does).
     pub fn is_partial(&self) -> bool {
-        // Not when scaled: its callers (the canvas pixel cache) work in whole device pixels at layout positions.
-        matches!(self, AnyFrame::TinySkia(f) if f.is_partial() && f.is_untransformed() && f.ui_scale() == 1.0)
+        matches!(self, AnyFrame::TinySkia(f) if f.is_partial() && f.is_untransformed())
     }
 
     /// Blits premultiplied RGBA8 pixels at whole-pixel `(x, y)`. `false` when this backend cannot (only the CPU renderer can).

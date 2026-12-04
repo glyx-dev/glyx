@@ -1751,6 +1751,7 @@ pub fn run(mut config: AppConfig) -> bool {
                     animations:  std::collections::HashMap::new(),
                     motion_clock: Default::default(),
                     images:       std::collections::HashMap::with_capacity(32),
+                    image_sources: std::collections::HashMap::new(),
                     images_by_path: ByteBudgetImageCache::new(256 * 1024 * 1024),
                     image_cache_hits: 0,
                     image_cache_misses: 0,
@@ -1944,6 +1945,7 @@ pub fn run(mut config: AppConfig) -> bool {
                     s.ui_scale = scale;
                     #[cfg(feature = "a11y")]
                     if scale_changed { s.a11y_dirty = true; }
+                    if scale_changed { scene::reload_svg_images(s); }
                     if s.gpu.width() != prev_w || s.gpu.height() != prev_h || scale_changed {
                         s.layout_dirty = true;
                         // Layout units, as `getWindowSize()` answers (physical pixels unless the app asked for logical ones).
@@ -2817,7 +2819,6 @@ pub fn run(mut config: AppConfig) -> bool {
                 // A frame that is only a scroll of one scroller is done by moving the last frame's rows and drawing just the exposed ones
                 // (see `scroll_blit`); anything it is not sure about falls through to the usual damage below.
                 let scroll_blit = if matches!(s.gpu, Present::Soft(_))
-                    && s.ui_scale == 1.0
                     && matches!(s.renderer, glyx_renderer::AnyRenderer::TinySkia(_))
                     && !s.splash_state.as_ref().map_or(false, |sp| sp.is_visible())
                 {
@@ -2902,7 +2903,8 @@ pub fn run(mut config: AppConfig) -> bool {
                     if !FIRST.swap(true, std::sync::atomic::Ordering::Relaxed) { startup_mark("core: first frame: before drawing"); }
                 }
                 let physical_damage: Option<Vec<damage_rects::Rect>> = match (&frame_damage, s.ui_scale) {
-                    (Some(rects), sc) if sc != 1.0 => Some(rects.iter().map(|&r| units::rect_to_physical_out(r, sc)).collect()),
+                    // (A scroll blit names its rectangles in physical pixels already.)
+                    (Some(rects), sc) if sc != 1.0 && scroll_blit.is_none() => Some(rects.iter().map(|&r| units::rect_to_physical_out(r, sc)).collect()),
                     _ => None,
                 };
                 let renderer_damage: Option<&[damage_rects::Rect]> = physical_damage.as_deref().or(frame_damage.as_deref());

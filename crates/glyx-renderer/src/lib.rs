@@ -99,6 +99,8 @@ pub struct GlyxRenderer {
     /// Swapped into FrameBuilder each frame and back on render_frame.
     /// Kept here so its Vec allocations survive across frames.
     scene:    Scene,
+    /// `scene` under the frame's scale (`window.units: 'logical'`), rebuilt each frame; unused at scale 1.
+    scaled_scene: Scene,
     /// Colour glyphs (emoji) rasterized so far; moved into the FrameBuilder with the scene and back.
     color_glyphs: color_glyphs::ColorGlyphCache,
     /// Window background color — clears the surface each frame.
@@ -179,6 +181,7 @@ impl GlyxRenderer {
         Ok(Self {
             renderer, blit, target,
             scene: Scene::new(),
+            scaled_scene: Scene::new(),
             color_glyphs: color_glyphs::ColorGlyphCache::new(),
             background_color: colors::BACKGROUND,
             pipeline_cache,
@@ -237,7 +240,7 @@ impl GlyxRenderer {
         self.scene.reset();
         // Move scene out; render_frame puts it back.
         let scene = std::mem::replace(&mut self.scene, Scene::new());
-        FrameBuilder { scene, color_glyphs: std::mem::replace(&mut self.color_glyphs, color_glyphs::ColorGlyphCache::new()), blend_open: false }
+        FrameBuilder { scene, ui_scale: 1.0, color_glyphs: std::mem::replace(&mut self.color_glyphs, color_glyphs::ColorGlyphCache::new()), blend_open: false }
     }
 
     /// Submit the frame to the GPU.
@@ -250,6 +253,7 @@ impl GlyxRenderer {
         frame:   FrameBuilder,
     ) -> Result<(), RendererError> {
         // Reclaim the scene the caller drew into.
+        let ui_scale = frame.ui_scale;
         self.scene = frame.scene;
         self.color_glyphs = frame.color_glyphs;
 
@@ -260,8 +264,16 @@ impl GlyxRenderer {
             self.target = RenderTarget::new(&gpu.device, w, h);
         }
 
+        // The scene is in layout units; with logical pixels the GPU draws it scaled (vector glyphs and shapes stay sharp).
+        let scene_to_draw: &Scene = if ui_scale != 1.0 {
+            self.scaled_scene.reset();
+            self.scaled_scene.append(&self.scene, Some(Affine::scale(ui_scale)));
+            &self.scaled_scene
+        } else {
+            &self.scene
+        };
         self.renderer.render_to_texture(
-            &gpu.device, &gpu.queue, &self.scene, &self.target.view,
+            &gpu.device, &gpu.queue, scene_to_draw, &self.target.view,
             &vello::RenderParams {
                 base_color:          self.background_color,
                 width:               w,
@@ -324,6 +336,8 @@ impl GlyxRenderer {
 /// renderer without a double-borrow error.
 pub struct FrameBuilder {
     pub(crate) scene: Scene,
+    /// Physical pixels per unit of the coordinates drawn into `scene` (see `AnyFrame::set_ui_scale`): the finished scene is scaled by it.
+    pub(crate) ui_scale: f64,
     color_glyphs: color_glyphs::ColorGlyphCache,
     /// A blend layer opened by `set_blend` and not yet closed.
     blend_open: bool,
@@ -687,7 +701,8 @@ impl AnyFrame {
 
     /// Whether this frame repaints only part of the window (only the CPU renderer does).
     pub fn is_partial(&self) -> bool {
-        matches!(self, AnyFrame::TinySkia(f) if f.is_partial() && f.is_untransformed())
+        // Not when scaled: its callers (the canvas pixel cache) work in whole device pixels at layout positions.
+        matches!(self, AnyFrame::TinySkia(f) if f.is_partial() && f.is_untransformed() && f.ui_scale() == 1.0)
     }
 
     /// Blits premultiplied RGBA8 pixels at whole-pixel `(x, y)`. `false` when this backend cannot (only the CPU renderer can).
@@ -698,19 +713,45 @@ impl AnyFrame {
         }
     }
 
+    /// Tell the frame how many physical pixels one unit of the coordinates it is given covers (`window.units: 'logical'`: the display's scale
+    /// factor; otherwise 1, which changes nothing). Call once, right after `begin_frame`.
+    ///
+    /// Each backend applies it where it is cheapest and crispest: Vello scales the finished scene (vector glyphs), Direct2D starts from a scale
+    /// transform (DirectWrite draws vector glyphs), and the CPU renderer multiplies the geometry and rasterizes glyphs at the physical size,
+    /// so its whole-pixel fast paths, glyph cache and partial repaint stay as they are.
+    pub fn set_ui_scale(&mut self, scale: f64) {
+        match self {
+            AnyFrame::Vello(f)    => f.ui_scale = scale,
+            AnyFrame::TinySkia(f) => f.set_ui_scale(scale),
+            #[cfg(target_os = "windows")]
+            AnyFrame::Direct2D(f) => f.set_ui_scale(scale),
+        }
+    }
+
+    /// The factor the coordinates passed to the drawing methods are multiplied by here: the CPU renderer's scale, 1 for the other backends
+    /// (they apply theirs elsewhere).
+    fn s(&self) -> f64 {
+        match self {
+            AnyFrame::TinySkia(f) => f.ui_scale(),
+            _ => 1.0,
+        }
+    }
+
     /// Whether a box lies wholly outside the area this frame repaints (only
     /// the CPU renderer redraws part of the window), so a drawing there can
     /// be skipped before any of its geometry is built.
     pub fn is_outside_damage(&self, x: f64, y: f64, w: f64, h: f64) -> bool {
+        let s = self.s();
         match self {
-            AnyFrame::TinySkia(f) => f.is_outside_damage(x, y, w, h),
+            AnyFrame::TinySkia(f) => f.is_outside_damage(x * s, y * s, w * s, h * s),
             _ => false,
         }
     }
 
-
     pub fn fill_rounded_rect(&mut self, x: f64, y: f64, w: f64, h: f64,
                               radius: f64, color: Color) {
+        let s = self.s();
+        let (x, y, w, h, radius) = (x * s, y * s, w * s, h * s, radius * s);
         match self {
             AnyFrame::Vello(f)    => f.fill_rounded_rect(x, y, w, h, radius, color),
             AnyFrame::TinySkia(f) => f.fill_rounded_rect(x, y, w, h, radius, color),
@@ -721,6 +762,10 @@ impl AnyFrame {
 
     pub fn fill_rounded_rect_with_brush(&mut self, x: f64, y: f64, w: f64, h: f64,
                                          radius: f64, brush: &Brush) {
+        let s = self.s();
+        let (x, y, w, h, radius) = (x * s, y * s, w * s, h * s, radius * s);
+        let scaled;
+        let brush = if s == 1.0 { brush } else { scaled = scale_brush(brush, s); &scaled };
         match self {
             AnyFrame::Vello(f)    => f.fill_rounded_rect_with_brush(x, y, w, h, radius, brush),
             AnyFrame::TinySkia(f) => f.fill_rounded_rect_with_brush(x, y, w, h, radius, brush),
@@ -730,6 +775,8 @@ impl AnyFrame {
     }
 
     pub fn fill_rect(&mut self, x: f64, y: f64, w: f64, h: f64, color: Color) {
+        let s = self.s();
+        let (x, y, w, h) = (x * s, y * s, w * s, h * s);
         match self {
             AnyFrame::Vello(f)    => f.fill_rect(x, y, w, h, color),
             AnyFrame::TinySkia(f) => f.fill_rect(x, y, w, h, color),
@@ -740,6 +787,8 @@ impl AnyFrame {
 
     pub fn stroke_rounded_rect(&mut self, x: f64, y: f64, w: f64, h: f64,
                                 radius: f64, stroke_width: f64, color: Color) {
+        let s = self.s();
+        let (x, y, w, h, radius, stroke_width) = (x * s, y * s, w * s, h * s, radius * s, stroke_width * s);
         match self {
             AnyFrame::Vello(f)    => f.stroke_rounded_rect(x, y, w, h, radius, stroke_width, color),
             AnyFrame::TinySkia(f) => f.stroke_rounded_rect(x, y, w, h, radius, stroke_width, color),
@@ -748,10 +797,12 @@ impl AnyFrame {
         }
     }
 
+    /// Shaped text with its top-left at `(x, y)`. The layout was shaped at the size the app asked for; on the CPU renderer its glyphs are
+    /// rasterized at that size times the scale, at positions scaled the same way.
     pub fn draw_text(&mut self, layout: &glyx_text::TextLayout, x: f64, y: f64, color: Color) {
         match self {
             AnyFrame::Vello(f)    => f.draw_text(layout, x, y, color),
-            AnyFrame::TinySkia(f) => f.draw_text(layout, x, y, color),
+            AnyFrame::TinySkia(f) => { let s = f.ui_scale(); f.draw_text_scaled(layout, x * s, y * s, color, s as f32) }
             #[cfg(target_os = "windows")]
             AnyFrame::Direct2D(f) => f.draw_text(layout, x, y, color),
         }
@@ -763,6 +814,7 @@ impl AnyFrame {
         match self {
             AnyFrame::Vello(f) => f.draw_text_transformed(layout, transform, color),
             _ => {
+                // The outlines come out in the coordinates `transform` gives; the drawing methods below scale their input.
                 let contours = text_outline::contours(layout, transform);
                 if !contours.is_empty() { self.fill_contours(&contours, &Brush::Solid(color), false); }
             }
@@ -772,6 +824,9 @@ impl AnyFrame {
     /// Clip what is drawn until the matching `pop_layer` to a shape: closed polygons, filled by the even-odd or
     /// non-zero rule. The CPU renderer builds a window-sized mask for it while it is open.
     pub fn push_clip_contours(&mut self, contours: &[Vec<f32>], even_odd: bool) {
+        let s = self.s();
+        let scaled;
+        let contours = if s == 1.0 { contours } else { scaled = scale_contours(contours, s); &scaled[..] };
         match self {
             AnyFrame::Vello(f)    => f.push_clip_contours(contours, even_odd),
             AnyFrame::TinySkia(f) => f.push_clip_contours(contours, even_odd),
@@ -781,6 +836,8 @@ impl AnyFrame {
     }
 
     pub fn draw_image(&mut self, image: &ImageData, x: f64, y: f64, w: f64, h: f64) {
+        let s = self.s();
+        let (x, y, w, h) = (x * s, y * s, w * s, h * s);
         match self {
             AnyFrame::Vello(f)    => f.draw_image(image, x, y, w, h),
             AnyFrame::TinySkia(f) => f.draw_image(image, x, y, w, h),
@@ -790,6 +847,7 @@ impl AnyFrame {
     }
 
     pub fn draw_image_with_transform(&mut self, image: &ImageData, transform: Affine) {
+        let transform = Affine::scale(self.s()) * transform;
         match self {
             AnyFrame::Vello(f)    => f.draw_image_with_transform(image, transform),
             AnyFrame::TinySkia(f) => f.draw_image_with_transform(image, transform),
@@ -803,6 +861,7 @@ impl AnyFrame {
     /// (which would otherwise fill with hundreds of stale frames). Vello
     /// uploads images per scene anyway, so it takes the normal path.
     pub fn draw_frame_image(&mut self, image: &ImageData, transform: Affine) {
+        let transform = Affine::scale(self.s()) * transform;
         match self {
             AnyFrame::Vello(f)    => f.draw_image_with_transform(image, transform),
             AnyFrame::TinySkia(f) => f.draw_frame_image(image, transform),
@@ -843,6 +902,9 @@ impl AnyFrame {
     /// `append_scene`), so this is a no-op there; callers use one path or the
     /// other based on `supports_caching`.
     pub fn push_transform(&mut self, affine: Affine) {
+        // `affine` is in the units of the coordinates drawn under it; the geometry reaches the backend scaled, so its translation must be too.
+        let s = self.s();
+        let affine = if s == 1.0 { affine } else { Affine::scale(s) * affine * Affine::scale(1.0 / s) };
         match self {
             AnyFrame::Vello(_)    => {}
             AnyFrame::TinySkia(f) => f.push_transform(affine),
@@ -861,6 +923,8 @@ impl AnyFrame {
     }
 
     pub fn push_layer(&mut self, x: f64, y: f64, w: f64, h: f64) {
+        let s = self.s();
+        let (x, y, w, h) = (x * s, y * s, w * s, h * s);
         match self {
             AnyFrame::Vello(f)    => f.push_layer(x, y, w, h),
             AnyFrame::TinySkia(f) => f.push_layer(x, y, w, h),
@@ -870,6 +934,8 @@ impl AnyFrame {
     }
 
     pub fn push_rounded_layer(&mut self, x: f64, y: f64, w: f64, h: f64, radius: f64) {
+        let s = self.s();
+        let (x, y, w, h, radius) = (x * s, y * s, w * s, h * s, radius * s);
         match self {
             AnyFrame::Vello(f)    => f.push_rounded_layer(x, y, w, h, radius),
             AnyFrame::TinySkia(f) => f.push_rounded_layer(x, y, w, h, radius),
@@ -879,6 +945,8 @@ impl AnyFrame {
     }
 
     pub fn push_layer_with_alpha(&mut self, x: f64, y: f64, w: f64, h: f64, alpha: f32) {
+        let s = self.s();
+        let (x, y, w, h) = (x * s, y * s, w * s, h * s);
         match self {
             AnyFrame::Vello(f)    => f.push_layer_with_alpha(x, y, w, h, alpha),
             AnyFrame::TinySkia(f) => f.push_layer_with_alpha(x, y, w, h, alpha),
@@ -897,6 +965,8 @@ impl AnyFrame {
     }
 
     pub fn fill_circle(&mut self, cx: f64, cy: f64, r: f64, color: Color) {
+        let s = self.s();
+        let (cx, cy, r) = (cx * s, cy * s, r * s);
         match self {
             AnyFrame::Vello(f)    => f.fill_circle(cx, cy, r, color),
             AnyFrame::TinySkia(f) => f.fill_circle(cx, cy, r, color),
@@ -906,6 +976,8 @@ impl AnyFrame {
     }
 
     pub fn stroke_circle(&mut self, cx: f64, cy: f64, r: f64, width: f64, color: Color) {
+        let s = self.s();
+        let (cx, cy, r, width) = (cx * s, cy * s, r * s, width * s);
         match self {
             AnyFrame::Vello(f)    => f.stroke_circle(cx, cy, r, width, color),
             AnyFrame::TinySkia(f) => f.stroke_circle(cx, cy, r, width, color),
@@ -915,6 +987,8 @@ impl AnyFrame {
     }
 
     pub fn stroke_line(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, width: f64, color: Color) {
+        let s = self.s();
+        let (x0, y0, x1, y1, width) = (x0 * s, y0 * s, x1 * s, y1 * s, width * s);
         match self {
             AnyFrame::Vello(f)    => f.stroke_line(x0, y0, x1, y1, width, color),
             AnyFrame::TinySkia(f) => f.stroke_line(x0, y0, x1, y1, width, color),
@@ -926,6 +1000,10 @@ impl AnyFrame {
     /// Fill several closed polygons together (shapes with holes), with any brush. Direct2D fills the first stop's
     /// colour for gradients other than linear.
     pub fn fill_contours(&mut self, contours: &[Vec<f32>], brush: &Brush, even_odd: bool) {
+        let s = self.s();
+        let (scaled_c, scaled_b);
+        let contours = if s == 1.0 { contours } else { scaled_c = scale_contours(contours, s); &scaled_c[..] };
+        let brush = if s == 1.0 { brush } else { scaled_b = scale_brush(brush, s); &scaled_b };
         match self {
             AnyFrame::Vello(f)    => f.fill_contours(contours, brush, even_odd),
             AnyFrame::TinySkia(f) => f.fill_contours(contours, brush, even_odd),
@@ -948,6 +1026,7 @@ impl AnyFrame {
 
     /// An image under `transform` at `alpha` opacity (0 to 1).
     pub fn draw_image_alpha(&mut self, image: &ImageData, transform: Affine, alpha: f32) {
+        let transform = Affine::scale(self.s()) * transform;
         match self {
             AnyFrame::Vello(f)    => f.draw_image_alpha(image, transform, alpha),
             AnyFrame::TinySkia(f) => f.draw_image_alpha(image, transform, alpha),
@@ -958,6 +1037,9 @@ impl AnyFrame {
 
     /// Fill a polygon from a flat `[x0,y0,…]` point list (auto-closed).
     pub fn fill_path(&mut self, pts: &[f32], color: Color) {
+        let s = self.s();
+        let scaled;
+        let pts = if s == 1.0 { pts } else { scaled = scale_points(pts, s); &scaled[..] };
         match self {
             AnyFrame::Vello(f)    => f.fill_path(pts, color),
             AnyFrame::TinySkia(f) => f.fill_path(pts, color),
@@ -968,6 +1050,10 @@ impl AnyFrame {
 
     /// `fill_path` with any brush (a linear gradient for chart area fills).
     pub fn fill_path_with_brush(&mut self, pts: &[f32], brush: &Brush) {
+        let s = self.s();
+        let (scaled_p, scaled_b);
+        let pts = if s == 1.0 { pts } else { scaled_p = scale_points(pts, s); &scaled_p[..] };
+        let brush = if s == 1.0 { brush } else { scaled_b = scale_brush(brush, s); &scaled_b };
         match self {
             AnyFrame::Vello(f)    => f.fill_path_with_brush(pts, brush),
             AnyFrame::TinySkia(f) => f.fill_path_with_brush(pts, brush),
@@ -978,12 +1064,59 @@ impl AnyFrame {
 
     /// Stroke a polyline from a flat point list; `closed` joins last→first.
     pub fn stroke_path(&mut self, pts: &[f32], width: f64, closed: bool, color: Color) {
+        let s = self.s();
+        let width = width * s;
+        let scaled;
+        let pts = if s == 1.0 { pts } else { scaled = scale_points(pts, s); &scaled[..] };
         match self {
             AnyFrame::Vello(f)    => f.stroke_path(pts, width, closed, color),
             AnyFrame::TinySkia(f) => f.stroke_path(pts, width, closed, color),
             #[cfg(target_os = "windows")]
             AnyFrame::Direct2D(f) => f.stroke_path(pts, width, closed, color),
         }
+    }
+}
+
+/// A flat `[x0, y0, x1, y1, …]` point list with every coordinate multiplied by `s`.
+fn scale_points(pts: &[f32], s: f64) -> Vec<f32> {
+    pts.iter().map(|v| (*v as f64 * s) as f32).collect()
+}
+
+fn scale_contours(contours: &[Vec<f32>], s: f64) -> Vec<Vec<f32>> {
+    contours.iter().map(|c| scale_points(c, s)).collect()
+}
+
+/// A brush with its geometry multiplied by `s` (a gradient's end points and radii; a solid colour has none).
+fn scale_brush(brush: &Brush, s: f64) -> Brush {
+    use vello::peniko::GradientKind;
+    let Brush::Gradient(g) = brush else { return brush.clone() };
+    let mut g = g.clone();
+    let pt = |p: vello::kurbo::Point| vello::kurbo::Point::new(p.x * s, p.y * s);
+    match &mut g.kind {
+        GradientKind::Linear(p) => { p.start = pt(p.start); p.end = pt(p.end); }
+        GradientKind::Radial(p) => {
+            p.start_center = pt(p.start_center); p.end_center = pt(p.end_center);
+            p.start_radius = (p.start_radius as f64 * s) as f32; p.end_radius = (p.end_radius as f64 * s) as f32;
+        }
+        GradientKind::Sweep(p) => { p.center = pt(p.center); }
+    }
+    Brush::Gradient(g)
+}
+
+#[cfg(test)]
+mod scale_tests {
+    use super::*;
+
+    #[test]
+    fn points_and_brushes_scale_together() {
+        assert_eq!(scale_points(&[1.0, 2.0, 3.5, 4.0], 2.0), vec![2.0, 4.0, 7.0, 8.0]);
+        assert_eq!(scale_contours(&[vec![1.0, 1.0], vec![2.0, 3.0]], 1.5), vec![vec![1.5, 1.5], vec![3.0, 4.5]]);
+        let g = Brush::Gradient(vello::peniko::Gradient::new_linear((0.0, 10.0), (0.0, 30.0)).with_stops([Color::from_rgba8(255, 0, 0, 255), Color::from_rgba8(0, 0, 255, 255)]));
+        let Brush::Gradient(scaled) = scale_brush(&g, 2.0) else { panic!() };
+        let vello::peniko::GradientKind::Linear(p) = scaled.kind else { panic!() };
+        assert_eq!((p.start.y, p.end.y), (20.0, 60.0));
+        // A solid colour is the same colour.
+        assert!(matches!(scale_brush(&Brush::Solid(Color::from_rgba8(1, 2, 3, 4)), 3.0), Brush::Solid(_)));
     }
 }
 

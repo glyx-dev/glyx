@@ -282,6 +282,7 @@ impl Direct2DRenderer {
             font_cache: self.font_cache.take(),
             image_cache: std::mem::take(&mut self.image_cache),
             xf:       kurbo::Affine::IDENTITY,
+            base_xf:  kurbo::Affine::IDENTITY,
             xf_stack: Vec::new(),
         }
     }
@@ -332,6 +333,8 @@ pub struct Direct2DFrame {
     /// every draw and layer clip; kept here so image draws that set their own
     /// transform can compose with it and restore it.
     xf:       kurbo::Affine,
+    /// What `xf` goes back to with no node transform in effect: identity, or the scale of `window.units: 'logical'` (see `set_ui_scale`).
+    base_xf:  kurbo::Affine,
     xf_stack: Vec<kurbo::Affine>,
 }
 
@@ -368,8 +371,18 @@ impl Direct2DFrame {
         unsafe { self.rt.SetTransform(&d2d_matrix(self.xf) as *const _); }
     }
 
+    /// Draw everything scaled by `scale` (physical pixels per unit of the coordinates given): the render target applies it to shapes, layers
+    /// and DirectWrite glyphs alike, so text stays vector-sharp. Call once, before drawing.
+    pub fn set_ui_scale(&mut self, scale: f64) {
+        let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        self.base_xf = kurbo::Affine::scale(scale);
+        self.xf = self.base_xf;
+        self.xf_stack.clear();
+        unsafe { self.rt.SetTransform(&d2d_matrix(self.xf) as *const _); }
+    }
+
     pub fn pop_transform(&mut self) {
-        self.xf = self.xf_stack.pop().unwrap_or(kurbo::Affine::IDENTITY);
+        self.xf = self.xf_stack.pop().unwrap_or(self.base_xf);
         unsafe { self.rt.SetTransform(&d2d_matrix(self.xf) as *const _); }
     }
 

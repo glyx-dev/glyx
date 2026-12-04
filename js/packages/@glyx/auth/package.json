@@ -1,6 +1,6 @@
 {
   "name": "@glyx-dev/auth",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "type": "module",
   "main": "src/index.ts",
   "types": "types/index.d.ts",
@@ -12,11 +12,11 @@
   ],
   "description": "OAuth flows via deep links + OS keychain token storage.",
   "dependencies": {
-    "@glyx-dev/keychain": "^0.2.1"
+    "@glyx-dev/keychain": "^0.2.2"
   },
   "peerDependencies": {
     "react": "^18.2.0",
-    "@glyx-dev/react": "^0.2.1"
+    "@glyx-dev/react": "^0.2.2"
   },
   "scripts": {
     "test": "bun test --preload ../testing/setup.js"

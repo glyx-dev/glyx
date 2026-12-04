@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-04
+
 ### Added
 - **`shell.run(bin, args, { timeoutMs })`** sets the time after which the process is killed (default 30 s). Arguments containing `& | ; $` or a backtick are no longer refused. 2 tests.
 - **`glyxWindow.getScaleFactor()`, `useScaleFactor()` and `globalThis.devicePixelRatio`**: physical pixels per logical pixel (1 at 100%, 2 on a Retina or 200% display). Window and layout sizes are physical pixels, so an app multiplies a length by it to look the same on every display. `useScaleFactor()` updates when the window moves to a display with another scale. 2 tests.

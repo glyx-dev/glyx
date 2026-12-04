@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-04
+
 ### Added
 - **`window.units`**: `'physical'` (default) or `'logical'`, so lengths and the window size are logical pixels scaled to the display.
 

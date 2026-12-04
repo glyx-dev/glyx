@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-04
+
 ### Fixed
 - **Build and Package with a target work.** The extension passed `--target windows`, which `glyx build` and `glyx package` do not accept: the target is an argument (`glyx build windows`).
 - **New projects use the configured CLI** (`glyx.cliPath`) and ask for TypeScript or JavaScript (`--typescript`).

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-04
+
 ### Changed
 - **The `.claude/SKILLS.md` a new project gets is current.** It named an API that never existed (`dialog.showOpenDialog`) and a renamed prop (`_veloxOnMount`); it now lists the CLI commands, the `network` and `shellExec` capability keys, `useScaleFactor`, `shell.run`/`shell.spawn`, and what `binding not available` and a `Canvas3D` that draws nothing mean. A test keeps the examples' copies identical to it.
 

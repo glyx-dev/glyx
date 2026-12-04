@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- The `shellAgent` type's comment no longer says streaming `shell.spawn()` is unimplemented: it is built, under `shellExec`.
+
 ## [0.2.1] - 2026-12-04
 
 ### Added

@@ -109,8 +109,8 @@ export interface ShellExecCapability {
  *  enumerate which binaries they'll need ahead of time.
  *
  *  Status: capability + security enforcement exist; the native activity
- *  overlay and streaming `shell.spawn()`/`shell.poll()` API are designed
- *  but not yet implemented. */
+ *  overlay is designed but not yet implemented. (Streaming output is built
+ *  and works under `shellExec`: `shell.spawn()`.) */
 export interface ShellAgentCapability {
   /** The only filesystem root spawned processes' cwd may resolve within. */
   scopeDir: string;

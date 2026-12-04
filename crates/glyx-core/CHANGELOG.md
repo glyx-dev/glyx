@@ -4,6 +4,9 @@ Changes to the native runtime and renderer (`glyx-core`, and the crates it drive
 
 ## [Unreleased]
 
+### Fixed
+- **The prebuilt runners have `fetch`, `WebSocket`, the updater and `shell.run`/`shell.spawn`.** They were built with `--no-default-features --features <engine>` and none of those features, so in an app run by the downloaded runner (every app made with `glyx create`, `glyx dev` or `glyx build` without a Rust toolchain) `fetch()` rejected with "`__glyx_fetch` binding is not available" and `shell.run()` with "binding not available". `glyx-runner`'s `v8` and `quickjs` features now include a new `apis` feature that turns them on. Each is still refused until the app's config grants it (`network`, `shellExec`, `updater`).
+
 ## [0.2.1] - 2026-12-04
 
 ### Added

@@ -116,6 +116,14 @@ function getProjectName(): string {
       if (cfg.name) return cfg.name;
     } catch {}
   }
+  // glyx.config.ts (what `glyx create` writes): the first top-level `name: '...'`.
+  const tsPath = path.join(root, 'glyx.config.ts');
+  if (fs.existsSync(tsPath)) {
+    try {
+      const m = /^\s*name:\s*['"`]([^'"`]+)['"`]/m.exec(fs.readFileSync(tsPath, 'utf-8'));
+      if (m) return m[1];
+    } catch {}
+  }
   return path.basename(root);
 }
 
@@ -192,7 +200,7 @@ async function cmdRun1(command: 'build' | 'dev') {
   let args = '';
   if (command === 'build') {
     const target = vscode.workspace.getConfiguration('glyx').get<string>('buildTarget');
-    if (target) args = ` --target ${target}`;
+    if (target) args = ` ${target}`;   // `glyx build [TARGET]`
   }
 
   const term = vscode.window.createTerminal({
@@ -210,17 +218,27 @@ async function cmdPackage() {
   const target = await vscode.window.showQuickPick(
     [
       { label: '$(device-desktop) Current Platform', value: '' },
-      { label: '$(symbol-keyword) Windows',          value: '--target windows' },
-      { label: '$(symbol-keyword) macOS',            value: '--target macos' },
-      { label: '$(symbol-keyword) Linux',            value: '--target linux' },
+      { label: '$(symbol-keyword) Windows',          value: 'windows' },
+      { label: '$(symbol-keyword) macOS',            value: 'macos' },
+      { label: '$(symbol-keyword) Linux',            value: 'linux' },
     ],
     { title: 'Package Glyx App — Target Platform', placeHolder: 'Select a target' }
   );
   if (!target) return;
 
+  const kind = await vscode.window.showQuickPick(
+    [
+      { label: '$(file-zip) Archive', description: 'a zip of the app and its files', value: '' },
+      { label: '$(package) Installer', description: 'NSIS Setup .exe, AppImage or DMG for the target', value: '--installer' },
+    ],
+    { title: 'Package Glyx App — Kind', placeHolder: 'Select what to produce' }
+  );
+  if (!kind) return;
+
   const term = vscode.window.createTerminal({ name: 'Glyx Package', cwd: root });
   term.show();
-  term.sendText(`${getCli()} package${target.value ? ' ' + target.value : ''}`);
+  // `glyx package [TARGET] [--installer]`
+  term.sendText(`${getCli()} package${target.value ? ' ' + target.value : ''}${kind.value ? ' ' + kind.value : ''}`);
 }
 
 const DEVTOOLS_PANELS: { id: string; label: string }[] = [
@@ -284,9 +302,18 @@ async function cmdCreateProject() {
   });
   if (!folder) return;
 
+  const language = await vscode.window.showQuickPick(
+    [
+      { label: 'TypeScript', description: 'src/app.tsx, tsconfig.json, `glyx check`', value: ' --typescript' },
+      { label: 'JavaScript', description: 'src/app.jsx', value: '' },
+    ],
+    { title: 'New Glyx app — Language', placeHolder: 'Select a language' }
+  );
+  if (!language) return;
+
   const term = vscode.window.createTerminal({ name: 'Glyx Create', cwd: folder[0].fsPath });
   term.show();
-  term.sendText(`glyx create ${name}`);
+  term.sendText(`${getCli()} create ${name}${language.value}`);
 }
 
 // ── Tree View ──────────────────────────────────────────────────────────────────

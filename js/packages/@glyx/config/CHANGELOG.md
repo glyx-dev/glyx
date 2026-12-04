@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- **The types accept what the runtime accepts**: `capabilities.tray`, `menubar`, `autostart` and `print` (a TypeScript config with `menubar: true` was a type error), `fs.delete`, and `updater.publicKeys` (`UpdatePublicKey`).
 - The `shellAgent` type's comment no longer says streaming `shell.spawn()` is unimplemented: it is built, under `shellExec`.
 
 ## [0.2.1] - 2026-12-04

@@ -60,6 +60,25 @@
       "description": "ICU locales to bundle. Controls which locales Intl.* and toLocaleString() format correctly. Defaults to ['en']. Glyx trims the bundled icudtl.dat to just these locales at build time, keeping packaged apps light. Locales not listed still work but fall back to root/English formatting data.",
       "examples": [["en"], ["en", "de", "ja"]]
     },
+    "fonts": {
+      "type": "array",
+      "description": "Font files the app ships, so fontFamily can name them. Paths are relative to the project; glyx build copies the files next to the binary.",
+      "items": {
+        "oneOf": [
+          { "type": "string" },
+          { "type": "object", "additionalProperties": false, "required": ["src"], "properties": { "src": { "type": "string" }, "family": { "type": "string", "description": "Register the file under this family name instead of the one inside it." } } }
+        ]
+      }
+    },
+    "settings": {
+      "type": "object",
+      "description": "Who may change the runtime's settings.",
+      "additionalProperties": false,
+      "properties": {
+        "allowJsChanges": { "type": "boolean", "description": "Let the app's JavaScript change the few settings marked for apps with settings.set(). Off by default." },
+        "lock": { "type": "array", "items": { "type": "string" }, "description": "Settings, by name, locked against every runtime change, DevTools included." }
+      }
+    },
     "window": {
       "type": "object",
       "description": "Main window configuration.",
@@ -73,24 +92,49 @@
         "width": {
           "type": "integer",
           "minimum": 100,
-          "description": "Initial window width in logical pixels.",
+          "description": "Initial window width in physical pixels (on a 2x display the window is half the size it is on a 1x display).",
           "default": 1280
         },
         "height": {
           "type": "integer",
           "minimum": 100,
-          "description": "Initial window height in logical pixels.",
+          "description": "Initial window height in physical pixels.",
           "default": 800
         },
-        "minWidth": {
-          "type": "integer",
-          "minimum": 100,
-          "description": "Minimum resizable width in logical pixels."
+        "renderMode": {
+          "type": "string",
+          "enum": ["auto", "skia", "gpu", "cpu", "direct2d"],
+          "description": "Rendering backend. auto picks per machine (tiny-skia on integrated or no GPU, Vello on discrete GPUs); skia is the CPU rasterizer; gpu is Vello on wgpu; cpu is Vello's CPU path; direct2d is Windows-only and experimental.",
+          "default": "auto"
         },
-        "minHeight": {
+        "maxFps": {
           "type": "integer",
-          "minimum": 100,
-          "description": "Minimum resizable height in logical pixels."
+          "minimum": 15,
+          "maximum": 500,
+          "description": "Frame-rate ceiling for continuous redraws (animations, video, drags). Default: the monitor's refresh rate. Applies to the CPU renderer."
+        },
+        "maxJsHeapMb": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 512,
+          "description": "V8 heap cap in MB. Default: chosen from the bundle size."
+        },
+        "labelCacheEntries": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 1000000,
+          "description": "Pin the shaped-text cache to this many entries (about 2 KB each). Default: it sizes itself."
+        },
+        "canvasCacheMb": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 256,
+          "description": "Memory budget in MB of the pixel cache for repainted-but-unchanged canvases. 0 turns it off. CPU renderer only.",
+          "default": 16
+        },
+        "preventDuplicateWindows": {
+          "type": "boolean",
+          "description": "glyxWindow.create() for a title that is already open focuses that window instead of opening a twin."
         },
         "resizable": {
           "type": "boolean",
@@ -262,6 +306,18 @@
           "type": "boolean",
           "description": "Register OS-level global keyboard shortcuts."
         },
+        "env": {
+          "type": "object",
+          "description": "Environment variables the app may read with getEnv().",
+          "additionalProperties": false,
+          "properties": {
+            "allow": { "type": "array", "items": { "type": "string" }, "description": "Variable names (or patterns) the app may read." }
+          }
+        },
+        "usb": {
+          "type": "boolean",
+          "description": "USB device enumeration."
+        },
         "storage": {
           "type": "boolean",
           "description": "Persistent key-value storage via @glyx-dev/store."
@@ -345,6 +401,19 @@
           "type": "string",
           "description": "Release asset filename prefix — matches `{binName}-{platform}`, exactly what `glyx package` produces.",
           "examples": ["my-app"]
+        },
+        "publicKeys": {
+          "type": "array",
+          "description": "Ed25519 public keys the app trusts for its own updates (glyx keys new). Set, an update must be signed by one of them and Glyx's own key is no longer accepted for this app.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["key"],
+            "properties": {
+              "id": { "type": "string", "description": "A label for the key, shown in logs." },
+              "key": { "type": "string", "description": "The public key: 64 hex digits, base64 of the 32 raw bytes, or a PEM public key." }
+            }
+          }
         }
       }
     },
@@ -370,6 +439,10 @@
           "items": { "type": "string" },
           "description": "Extra directories to watch for HMR (the entry's directory is always watched).",
           "examples": [["src", "shared"]]
+        },
+        "inspect": {
+          "oneOf": [{ "type": "boolean" }, { "type": "integer" }],
+          "description": "Enable the Chrome DevTools Protocol inspector in glyx dev. true uses port 9229; a number picks the port. Same as glyx dev --inspect."
         }
       }
     },

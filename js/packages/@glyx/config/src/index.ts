@@ -78,8 +78,10 @@ export interface WindowConfig {
 }
 
 export interface FsCapability {
-  read?:  string[];
-  write?: string[];
+  read?:   string[];
+  write?:  string[];
+  /** Globs the app may delete. Left out: the `write` globs apply. `[]` blocks deleting altogether. */
+  delete?: string[];
 }
 
 export interface NetworkCapability {
@@ -133,6 +135,14 @@ export interface Capabilities {
   shellExec?:       ShellExecCapability;
   shellAgent?:      ShellAgentCapability;
   mdns?:            boolean;
+  /** System tray icons (`tray`). */
+  tray?:            boolean;
+  /** The native window menu bar (`menubar`): Windows and macOS. */
+  menubar?:         boolean;
+  /** Launch at login (`autostart`). */
+  autostart?:       boolean;
+  /** Printing files and listing printers (`print`). */
+  print?:           boolean;
   system?:          boolean;
   power?:           boolean;
   storage?:         boolean;
@@ -198,6 +208,19 @@ export interface UpdaterConfig {
    *  (`.exe` appended automatically on Windows), which is exactly what
    *  `glyx package` produces. */
   binName: string;
+  /**
+   * The Ed25519 public keys the app trusts for its own updates (made with `glyx keys new`; sign each release with `glyx keys sign`).
+   * Set, an update must be signed by one of them and Glyx's own key is no longer accepted for this app. Left out: updates are checked
+   * against Glyx's key.
+   */
+  publicKeys?: UpdatePublicKey[];
+}
+
+/** A public key an app trusts for its updates: hex or base64 of the 32 raw bytes `glyx keys new` prints. */
+export interface UpdatePublicKey {
+  /** A label for the key, shown in logs (for example `'2026'`). */
+  id?: string;
+  key: string;
 }
 
 export interface PluginConfig {

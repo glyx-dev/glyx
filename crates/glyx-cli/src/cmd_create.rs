@@ -673,7 +673,7 @@ Window size, layout and pointer positions are in **physical pixels**: on a 2x di
 
 Run a program from the app (needs `shellExec: { allow: ['ffmpeg'] }` in the config).
 
-1. `await shell.run('git', ['status'])` waits and returns `{ stdout, stderr, exitCode }`; it is stopped after 30 s
+1. `await shell.run('git', ['status'])` waits and returns `{ stdout, stderr, exitCode }`; it is stopped after 30 s (`shell.run(bin, args, { timeoutMs })` changes that)
 2. For long jobs use `const p = await shell.spawn('ffmpeg', [...])` and `for await (const line of p.lines())`, then `await p.wait()`; there is no 30 s limit
 3. Arguments are an array and never go through a shell
 
@@ -714,7 +714,7 @@ older than 0.2.2 have no `fetch`, `shell`, or updater. Fix: update the CLI (`npm
 **Canvas ctx is null**: `canvasRef.current` is accessed before the `Canvas` mounts.
 Fix: guard with `if (!ctx) return` inside the `useEffect`, or use the `_glyxOnMount` callback.
 
-**Canvas3D draws nothing**: a JS-only project runs on the prebuilt runner, which has no 3D renderer. `Canvas3D` needs a native (`--native`) project built with the `canvas3d` feature.
+**Canvas3D draws nothing**: the prebuilt runner of 0.2.0 and 0.2.1 has no 3D renderer. Update the CLI (`npm i -g glyx-cli`); from 0.2.2 the runner includes it.
 "#.to_string()
 }
 

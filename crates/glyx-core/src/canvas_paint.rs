@@ -994,7 +994,9 @@ mod tests {
         let (tx0, ty0, tx1, ty1, turned_n) = painted_box(&turned, 120);
         assert!((ty1 - ty0) > (tx1 - tx0) * 2, "turned text is taller than wide: {}x{}", tx1 - tx0, ty1 - ty0);
         let ratio = turned_n as f64 / flat_n as f64;
-        assert!(ratio > 0.8 && ratio < 1.25, "about the same ink, got {ratio} ({flat_n} vs {turned_n})");
+        // Upright glyphs are hinted and turned ones are not, so the counts differ by a font-dependent margin (0.76 on the Linux CI
+        // fonts, near 1 on Windows); a wrong scale would be off by 2x or more.
+        assert!(ratio > 0.6 && ratio < 1.6, "about the same ink, got {ratio} ({flat_n} vs {turned_n})");
         // And a mirrored transform draws it too (it used to ignore the flip).
         let mirrored = text([-1.0, 0.0, 0.0, 1.0, 110.0, 10.0]);
         assert!(painted_box(&mirrored, 120).4 > 100);

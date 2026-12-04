@@ -1,9 +1,10 @@
 //! glyx — CLI for the Glyx desktop app framework.
 //!
 //! Commands:
-//!   glyx create <name> [--native]       Scaffold a new project
+//!   glyx create <name> [--native] [--typescript]   Scaffold a new project
 //!   glyx dev                            Start dev server with hot reload
-//!   glyx build [--target <os>]          Production build (bun → runner/cargo)
+//!   glyx check                          Check the project (type-checks TypeScript)
+//!   glyx build [<os>] [--bundle|--portable]   Production build (bundler → runner + trailer, or cargo)
 //!   glyx package [--target <os>]        Create distributable installer/archive
 //!   glyx runtime list|build|install     Manage cached glyx-runner binaries
 
@@ -15,6 +16,7 @@ use std::process::Command;
 mod cmd_create;
 mod cmd_dev;
 mod cmd_inspect;
+mod cmd_keys;
 mod cmd_mcp;
 mod cmd_build;
 mod cmd_package;
@@ -24,6 +26,8 @@ mod cmd_check;
 mod cmd_test;
 mod cmd_generate;
 mod cmd_runtime;
+mod signed_asset;
+mod snapshot_blob;
 mod tools;
 mod updates;
 pub mod pm;
@@ -84,8 +88,9 @@ struct Cli {
 enum Commands {
     /// Scaffold a new Glyx project
     ///
-    /// Creates a ready-to-run project: src/app.jsx entry, glyx.config.ts,
-    /// package.json wired to the Glyx packages, and .gitignore.
+    /// Creates a ready-to-run project: src/app.jsx entry (src/app.tsx and a
+    /// tsconfig.json with --typescript), glyx.config.ts, package.json wired to
+    /// the Glyx packages, and .gitignore.
     ///
     /// By default the project is JS-only — it runs on a prebuilt glyx-runner
     /// binary, so no Rust toolchain is required. Use --native to generate a
@@ -110,6 +115,9 @@ enum Commands {
               value_parser = ["blank", "notes", "dashboard", "settings"],
               verbatim_doc_comment)]
         template: String,
+        /// Write the app in TypeScript (app.tsx, tsconfig.json, `glyx check`)
+        #[arg(long, visible_alias = "ts")]
+        typescript: bool,
     },
     /// Start the dev server with hot reload
     ///
@@ -279,6 +287,63 @@ enum Commands {
         #[command(subcommand)]
         cmd: CapsCommands,
     },
+    /// Make and use the keys that sign your app's own updates
+    ///
+    /// An app that updates itself trusts the keys listed in `updater.publicKeys` in its glyx.config; sign each release with the matching
+    /// private key. Without `publicKeys` an app's updates are checked against Glyx's own key, which only Glyx's releases are signed with.
+    ///
+    /// Example:
+    ///   glyx keys new                      # a key pair; prints the config to paste
+    ///   glyx keys sign dist/app.exe --key update-signing-key.bin
+    ///   glyx keys sign bundle.js --key-env UPDATE_SIGNING_KEY    # a CI secret
+    Keys {
+        #[command(subcommand)]
+        cmd: KeysCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum KeysCommands {
+    /// Make a new Ed25519 key pair for signing your updates
+    ///
+    /// Writes the private key (32 raw bytes) to `--out`, never over a file that exists, and prints the public key and the `updater`
+    /// config to add. Keep the private key out of the repository.
+    New {
+        /// Where to write the private key
+        #[arg(long, default_value = "update-signing-key.bin")]
+        out: std::path::PathBuf,
+        /// A name for the key in the config (shown in the app's log)
+        #[arg(long, default_value = "main")]
+        id: String,
+    },
+    /// Print the public key of a private key file
+    Public {
+        /// The private key file from `glyx keys new`
+        #[arg(long)]
+        key: std::path::PathBuf,
+    },
+    /// Sign a file (your app's binary, or its JS bundle); writes `<file>.sig` next to it
+    Sign {
+        /// The file to sign
+        file: std::path::PathBuf,
+        /// The private key file
+        #[arg(long)]
+        key: Option<std::path::PathBuf>,
+        /// Or the name of an environment variable holding the private key as base64 or hex (a CI secret)
+        #[arg(long = "key-env")]
+        key_env: Option<String>,
+    },
+    /// Check a file against its signature and a public key, as an installed app does
+    Verify {
+        /// The file that was signed
+        file: std::path::PathBuf,
+        /// The public key (base64, hex, or the PEM openssl writes)
+        #[arg(long)]
+        public: String,
+        /// The signature file (default: `<file>.sig`)
+        #[arg(long)]
+        sig: Option<std::path::PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -384,7 +449,7 @@ fn run() -> Result<()> {
     let pm = pm::detect(cli.pm.as_deref(), &config_json)?;
 
     match cli.command {
-        Commands::Create { name, native, template } => cmd_create(&name, native, &template, pm),
+        Commands::Create { name, native, template, typescript } => cmd_create(&name, native, &template, typescript, pm),
         Commands::Dev { inspect, devtools, open } => cmd_dev(inspect, devtools, open, pm, cli.icupkg.clone()),
         Commands::Inspect { port, no_open } => cmd_inspect::cmd_inspect(port, no_open),
         Commands::Mcp => unreachable!("handled above"),
@@ -397,6 +462,12 @@ fn run() -> Result<()> {
         Commands::Generate { cmd }        => cmd_generate(cmd),
         Commands::Check { config_only }   => cmd_check(config_only, pm),
         Commands::Test { js, rust, args } => cmd_test(js, rust, &args, pm),
+        Commands::Keys { cmd } => match cmd {
+            KeysCommands::New { out, id } => cmd_keys::cmd_keys_new(&out, &id),
+            KeysCommands::Public { key } => cmd_keys::cmd_keys_public(&key),
+            KeysCommands::Sign { file, key, key_env } => cmd_keys::cmd_keys_sign(&file, key.as_deref(), key_env.as_deref()),
+            KeysCommands::Verify { file, public, sig } => cmd_keys::cmd_keys_verify(&file, sig.as_deref(), &public),
+        },
         Commands::Caps { cmd } => match cmd {
             CapsCommands::Build { dest, target } => {
                 let caps = read_capabilities_from_config();
@@ -815,22 +886,26 @@ fn glyx_home() -> Result<PathBuf> {
     }
 
     let exe = std::env::current_exe().context("Cannot determine executable path")?;
-    let mut dir = exe.as_path();
-    loop {
-        dir = dir.parent().context("Could not find glyx home directory")?;
-        let cargo_toml = dir.join("Cargo.toml");
-        if cargo_toml.exists() {
-            let content = std::fs::read_to_string(&cargo_toml).unwrap_or_default();
-            if content.contains("[workspace]") && content.contains("glyx-core") {
-                return Ok(dir.to_path_buf());
-            }
-        }
-        if dir.parent().is_none() { break; }
+    let is_workspace = |dir: &Path| {
+        let content = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap_or_default();
+        content.contains("[workspace]") && content.contains("glyx-core")
+    };
+    if let Some(workspace) = workspace_of_built_exe(&exe, is_workspace) {
+        return Ok(workspace);
     }
     anyhow::bail!(
         "Not running from inside the glyx source workspace — this is expected \
          for a published glyx-cli install and isn't an error by itself."
     )
+}
+
+/// The glyx workspace a binary at `exe` was *built into*: a folder above it that
+/// is a glyx workspace and whose `target/` holds the binary (`target/debug/glyx`).
+/// A binary that is merely somewhere inside a checkout, like the npm wrapper's
+/// `js/packages/glyx-cli/bin/glyx-bin`, is a downloaded release: it is not a build
+/// of that source, and must not make a project made with it link to the checkout.
+fn workspace_of_built_exe(exe: &Path, is_workspace: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    exe.ancestors().skip(1).find(|dir| exe.starts_with(dir.join("target")) && is_workspace(dir)).map(Path::to_path_buf)
 }
 
 fn relpath(from_dir: &Path, to: &Path) -> String {
@@ -888,41 +963,16 @@ fn read_project_name() -> Option<String> {
 /// Resolve the project config to a JSON string.
 fn resolve_config_json() -> Result<String> {
     if Path::new("glyx.config.ts").exists() {
-        // Execute glyx.config.ts directly — NOT via `bun run` (which triggers
-        // bun's server-detection heuristic on default-exported objects).
-        let out = exec_config_ts("glyx.config.ts")?;
-        if !out.status.success() {
-            bail!("glyx.config.ts execution failed:\n{}", String::from_utf8_lossy(&out.stderr));
-        }
-        let json = String::from_utf8(out.stdout)
-            .context("glyx.config.ts output is not valid UTF-8")?;
-        return Ok(json.trim().to_string());
+        // `defineConfig` prints the config as JSON and exits. Run it with the
+        // bundler's backend: esbuild + Node, or Bun if that is what is available.
+        let bundler = glyx_bundler::Bundler::auto().map_err(anyhow::Error::msg)?;
+        return bundler
+            .eval_config("glyx.config.ts")
+            .map_err(|e| anyhow::anyhow!("glyx.config.ts execution failed:
+{e}"));
     }
     std::fs::read_to_string("glyx.config.json")
         .context("neither glyx.config.ts nor glyx.config.json found")
-}
-
-/// Execute a TypeScript config file and return its output.
-/// Uses `bun <file>` (direct execution, no server detection) with `node --import tsx`
-/// as a fallback for non-bun environments.
-fn exec_config_ts(file: &str) -> std::io::Result<std::process::Output> {
-    // Try bun first (native TS support, direct file execution)
-    let bun_result = if cfg!(target_os = "windows") {
-        std::process::Command::new("cmd").args(["/C", "bun", file]).output()
-    } else {
-        std::process::Command::new("bun").arg(file).output()
-    };
-    if let Ok(out) = bun_result {
-        if out.status.success() || !out.stdout.is_empty() {
-            return Ok(out);
-        }
-    }
-    // Fallback: tsx (works with npm/pnpm/yarn projects that have tsx installed)
-    if cfg!(target_os = "windows") {
-        std::process::Command::new("cmd").args(["/C", "npx", "tsx", file]).output()
-    } else {
-        std::process::Command::new("npx").args(["tsx", file]).output()
-    }
 }
 
 // ── Icon helpers ──────────────────────────────────────────────────────────────
@@ -1216,6 +1266,22 @@ fn find_workspace_root() -> Result<Option<PathBuf>> {
     }
 }
 
+/// The project folders an app reads at run time by a relative path (`public/` for images and other static files, `assets/` for the icon
+/// and the like, `migrations/` for the database): copied from the project at `src_root` into `dest_root`, keeping the names. The app
+/// resolves `./public/logo.svg` against the folder it is started from, so these must sit next to the executable. A folder that is not there
+/// is skipped; nothing is copied onto itself.
+pub(crate) fn copy_static_folders(src_root: &Path, dest_root: &Path) -> Result<()> {
+    for name in ["public", "assets", "migrations"] {
+        let src = src_root.join(name);
+        if !src.is_dir() { continue; }
+        let dst = dest_root.join(name);
+        let same = std::fs::canonicalize(&src).ok().zip(std::fs::canonicalize(&dst).ok()).is_some_and(|(a, b)| a == b);
+        if same { continue; }
+        copy_dir_all(&src, &dst).with_context(|| format!("copy {name}/"))?;
+    }
+    Ok(())
+}
+
 fn copy_runtime_files(dest_root: &Path) -> Result<()> {
     let build_mode = std::fs::read_to_string("target/glyx/build-mode")
         .unwrap_or_else(|_| "portable".into());
@@ -1240,10 +1306,7 @@ fn copy_runtime_files(dest_root: &Path) -> Result<()> {
             println!("  ⚠ JS bundle {output} not found: run `glyx build` first");
         }
     }
-    let assets_dir = PathBuf::from("assets");
-    if assets_dir.exists() { copy_dir_all(&assets_dir, &dest_root.join("assets"))?; }
-    let migrations_dir = PathBuf::from("migrations");
-    if migrations_dir.exists() { copy_dir_all(&migrations_dir, &dest_root.join("migrations"))?; }
+    copy_static_folders(Path::new("."), dest_root)?;
 
     // Hash any capability modules present in the project root and write
     // glyx-caps.lock next to the exe so the runtime can verify them at startup.
@@ -1350,6 +1413,31 @@ fn write_caps_lock(dest_root: &Path) -> Result<()> {
         }
     }
 
+    // The AVX2 build of `ai`, when `glyx build` staged one next to the plain module: it travels with the app the same way (the runtime
+    // prefers it on a CPU that can run it), so it is copied with its signature and pinned under its own key.
+    if cap_names.iter().any(|c| c == "ai") {
+        for ext in extensions {
+            let filename = format!("glyx_cap_ai_avx2.{ext}");
+            for dir in search_dirs {
+                let path = dir.join(&filename);
+                if !path.exists() { continue; }
+                let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+                hashes.insert("ai_avx2".to_string(), serde_json::Value::String(format!("{:x}", Sha256::digest(&bytes))));
+                let dest = dest_root.join(&filename);
+                let same = std::fs::canonicalize(&path).ok().zip(std::fs::canonicalize(&dest).ok()).is_some_and(|(a, b)| a == b);
+                if !same {
+                    std::fs::copy(&path, &dest).with_context(|| format!("copy {filename} to dist"))?;
+                    let sig_path = path.with_extension(format!("{ext}.sig"));
+                    if sig_path.exists() {
+                        std::fs::copy(&sig_path, dest_root.join(format!("{filename}.sig"))).with_context(|| format!("copy {filename}.sig to dist"))?;
+                    }
+                }
+                println!("Capability module: {filename} (AVX2 build of `ai`, hash pinned in glyx-caps.lock)");
+                break;
+            }
+        }
+    }
+
     if !hashes.is_empty() {
         let count = hashes.len();
         let lock = serde_json::to_string_pretty(&serde_json::Value::Object(hashes))?;
@@ -1376,24 +1464,110 @@ fn copy_app_payload(dest_root: &Path, bin: &Path) -> Result<()> {
     copy_media_dll_if_needed(dest_root)
 }
 
-/// Copy the cached glyx-media DLL **and all FFmpeg runtime DLLs** into `dest_root`
-/// when `capabilities.video: true` is declared in glyx.config.json.
-fn copy_media_dll_if_needed(dest_root: &Path) -> Result<()> {
-    // Capability lives at capabilities.video (or capabilities.camera/microphone),
-    // not at the top level.
-    let config_str = std::fs::read_to_string("glyx.config.json").unwrap_or_default();
-    let media_enabled: bool = serde_json::from_str::<serde_json::Value>(&config_str)
+/// Whether the app's config declares a capability that needs the media library: any of video / camera / microphone, at
+/// `capabilities.<name>` (not the top level). Reads `glyx.config.ts` or `.json`.
+fn media_declared_in_config() -> bool {
+    let src = resolve_config_json().unwrap_or_default();
+    serde_json::from_str::<serde_json::Value>(&src)
         .ok()
         .and_then(|v| {
             let caps = v.get("capabilities")?;
-            // Any of video / camera / microphone requires the media DLL.
-            let video = caps.get("video").and_then(|b| b.as_bool()).unwrap_or(false);
-            let cam   = caps.get("camera").and_then(|b| b.as_bool()).unwrap_or(false);
-            let mic   = caps.get("microphone").and_then(|b| b.as_bool()).unwrap_or(false);
-            Some(video || cam || mic)
+            let on = |k: &str| caps.get(k).and_then(|b| b.as_bool()).unwrap_or(false);
+            Some(on("video") || on("camera") || on("microphone"))
         })
-        .unwrap_or(false);
-    if !media_enabled { return Ok(()); }
+        .unwrap_or(false)
+}
+
+/// The media library `glyx dev` runs the app with. Inside a source checkout it is built from `glyx-media-c` (a minute or two,
+/// once, again only when those sources change) into `<checkout>/target/glyx-media-local`, and the app is pointed at it with
+/// `GLYX_MEDIA_DIR`: the user cache (`~/.glyx/cache/media`) keeps the signed library `glyx build` packages. Anywhere else, or
+/// when that cannot be done, the library comes from the Glyx release into the cache. Returns the directory to point the
+/// app at, if there is one. Says plainly when neither works.
+pub(crate) fn prepare_media_for_dev() -> Option<PathBuf> {
+    if !media_declared_in_config() { return None; }
+    if let Some(dir) = build_media_from_source() { return Some(dir); }
+    ensure_media_downloaded_for_dev();
+    None
+}
+
+/// The checksum of what the library is built from: the C sources, the build script and the version it is named for.
+fn media_source_stamp(src: &Path) -> Option<String> {
+    let mut h = crc32fast::Hasher::new();
+    for f in ["glyx_media.c", "glyx_media.h", "build-windows.ps1"] {
+        h.update(&std::fs::read(src.join(f)).ok()?);
+    }
+    h.update(glyx_media::download::GLYX_MEDIA_VERSION.as_bytes());
+    Some(format!("{:08x}", h.finalize()))
+}
+
+/// Builds glyx-media from the checkout's `glyx-media-c` with its own scripts (`build-windows.ps1`, which finds MSVC with
+/// `vswhere`, then `generate-dev-manifest.ps1`, an unsigned manifest that debug builds and `GLYX_MEDIA_SKIP_VERIFY` accept).
+/// The scripts write to `%USERPROFILE%\.glyx\cache\media`, so they run with `USERPROFILE` pointing into the checkout's
+/// `target`, which keeps the user's cache (and the signed library in it) untouched. `None`: not a source checkout, not
+/// Windows (the other platforms still download), turned off with `GLYX_MEDIA_NO_BUILD=1`, or the build failed (reported).
+fn build_media_from_source() -> Option<PathBuf> {
+    if !cfg!(target_os = "windows") || std::env::var("GLYX_MEDIA_NO_BUILD").as_deref() == Ok("1") { return None; }
+    let home = glyx_source_checkout()?;
+    let src = home.join("glyx-media-c");
+    if !src.join("build-windows.ps1").exists() || !src.join("generate-dev-manifest.ps1").exists() { return None; }
+    let stamp = media_source_stamp(&src)?;
+
+    let root = home.join("target").join("glyx-media-local");
+    let dir = root.join(".glyx").join("cache").join("media");
+    let stem = glyx_media::download::dll_stem();
+    let dll = dir.join(format!("{stem}.dll"));
+    let stamp_file = dir.join(format!("{stem}.source-stamp"));
+    let built = |dir: &Path| dir.join(format!("{stem}.manifest.json")).exists() && dir.join(format!("{stem}.manifest.sig")).exists();
+    if dll.exists() && built(&dir) && std::fs::read_to_string(&stamp_file).ok().as_deref() == Some(stamp.as_str()) {
+        return Some(dir);
+    }
+
+    println!("  Building glyx-media from source ({}): a minute or two, once, and again only when those files change.", src.display());
+    println!("    GLYX_MEDIA_NO_BUILD=1 downloads the release library instead.");
+    let run = |script: &str| -> Result<(), String> {
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(src.join(script))
+            .current_dir(&src)
+            .env("USERPROFILE", &root)
+            .output()
+            .map_err(|e| format!("could not run powershell: {e}"))?;
+        if out.status.success() { return Ok(()); }
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let tail: Vec<&str> = text.lines().rev().filter(|l| !l.trim().is_empty()).take(8).collect::<Vec<_>>().into_iter().rev().collect();
+        Err(format!("{script} failed:\n      {}", tail.join("\n      ")))
+    };
+    let result = std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("cannot create {}: {e}", dir.display()))
+        .and_then(|_| run("build-windows.ps1"))
+        .and_then(|_| run("generate-dev-manifest.ps1"))
+        .and_then(|_| if dll.exists() { Ok(()) } else { Err(format!("{} was not produced", dll.display())) })
+        .and_then(|_| std::fs::write(&stamp_file, &stamp).map_err(|e| format!("cannot write the stamp: {e}")));
+    match result {
+        Ok(()) => { println!("  glyx-media built: {}", dll.display()); Some(dir) }
+        Err(e) => {
+            println!("  ⚠ building glyx-media from source failed, so the release library is used instead: {e}");
+            println!("    (it needs MSVC: the \"C++ build tools\" workload of Build Tools for Visual Studio)");
+            None
+        }
+    }
+}
+
+/// The release library, into the user cache, when the app declares video, camera or microphone and this Glyx's version is not
+/// there yet; says plainly when it cannot be had.
+fn ensure_media_downloaded_for_dev() {
+    let Ok(cache_dir) = glyx_media::download::cache_dir() else { return };
+    let media_dll = cache_dir.join(format!("{}.{}", glyx_media::download::dll_stem(), glyx_media::download::dll_ext()));
+    ensure_media_cached(&cache_dir, &media_dll);
+    if !media_dll.exists() {
+        println!("  ⚠ video, camera and microphone won't work: {}", glyx_media::download::unavailable_reason());
+    }
+}
+
+/// Copy the cached glyx-media DLL **and all FFmpeg runtime DLLs** into `dest_root`
+/// when `capabilities.video: true` is declared in glyx.config.json.
+fn copy_media_dll_if_needed(dest_root: &Path) -> Result<()> {
+    if !media_declared_in_config() { return Ok(()); }
 
     let home = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
@@ -1735,5 +1909,85 @@ name = \"glyx-runner\"
         assert!(!stamp_is_stale(Some(&after), env!("CARGO_PKG_VERSION")));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod workspace_detection_tests {
+    use super::workspace_of_built_exe;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn only_a_binary_built_into_the_workspace_target_counts() {
+        let ws = Path::new("/src/glyx");
+        let is_ws = |d: &Path| d == ws;
+        // `cargo build`: target/debug/glyx
+        assert_eq!(workspace_of_built_exe(&ws.join("target/debug/glyx"), is_ws), Some(PathBuf::from("/src/glyx")));
+        assert_eq!(workspace_of_built_exe(&ws.join("target/x86_64-pc-windows-msvc/release/glyx.exe"), is_ws), Some(PathBuf::from("/src/glyx")));
+        // the npm wrapper's downloaded binary, inside the checkout: not a build of it
+        assert_eq!(workspace_of_built_exe(&ws.join("js/packages/glyx-cli/bin/glyx-bin"), is_ws), None);
+        // an installed copy elsewhere
+        assert_eq!(workspace_of_built_exe(Path::new("/usr/local/bin/glyx"), is_ws), None);
+        // a `target` folder that isn't under the workspace
+        assert_eq!(workspace_of_built_exe(Path::new("/other/target/debug/glyx"), is_ws), None);
+    }
+}
+
+#[cfg(test)]
+mod static_folder_tests {
+    use super::copy_static_folders;
+    use std::path::PathBuf;
+
+    fn temp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("glyx-static-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn public_assets_and_migrations_are_copied_with_their_contents() {
+        let (src, dst) = (temp("src"), temp("dst"));
+        std::fs::create_dir_all(src.join("public/img")).unwrap();
+        std::fs::write(src.join("public/glyx-mark.svg"), "<svg/>").unwrap();
+        std::fs::write(src.join("public/img/a.png"), [1u8, 2, 3]).unwrap();
+        std::fs::create_dir_all(src.join("assets")).unwrap();
+        std::fs::write(src.join("assets/icon.png"), [9u8]).unwrap();
+        std::fs::create_dir_all(src.join("migrations")).unwrap();
+        std::fs::write(src.join("migrations/001.sql"), "create table t(x);").unwrap();
+        std::fs::create_dir_all(src.join("src")).unwrap();
+        std::fs::write(src.join("src/app.tsx"), "secret source").unwrap();
+        copy_static_folders(&src, &dst).unwrap();
+        assert_eq!(std::fs::read_to_string(dst.join("public/glyx-mark.svg")).unwrap(), "<svg/>");
+        assert_eq!(std::fs::read(dst.join("public/img/a.png")).unwrap(), vec![1u8, 2, 3]);
+        assert_eq!(std::fs::read(dst.join("assets/icon.png")).unwrap(), vec![9u8]);
+        assert!(dst.join("migrations/001.sql").is_file());
+        assert!(!dst.join("src").exists(), "the app's sources are not shipped");
+        std::fs::remove_dir_all(src).ok();
+        std::fs::remove_dir_all(dst).ok();
+    }
+
+    #[test]
+    fn a_folder_the_project_does_not_have_is_skipped_and_a_second_copy_overwrites() {
+        let (src, dst) = (temp("skip-src"), temp("skip-dst"));
+        std::fs::create_dir_all(src.join("public")).unwrap();
+        std::fs::write(src.join("public/a.txt"), "one").unwrap();
+        copy_static_folders(&src, &dst).unwrap();
+        assert!(!dst.join("assets").exists() && !dst.join("migrations").exists());
+        std::fs::write(src.join("public/a.txt"), "two").unwrap();
+        copy_static_folders(&src, &dst).unwrap();
+        assert_eq!(std::fs::read_to_string(dst.join("public/a.txt")).unwrap(), "two");
+        std::fs::remove_dir_all(src).ok();
+        std::fs::remove_dir_all(dst).ok();
+    }
+
+    #[test]
+    fn nothing_is_copied_onto_itself() {
+        let d = temp("self");
+        std::fs::create_dir_all(d.join("public")).unwrap();
+        std::fs::write(d.join("public/a.txt"), "kept").unwrap();
+        copy_static_folders(&d, &d).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("public/a.txt")).unwrap(), "kept");
+        std::fs::remove_dir_all(d).ok();
     }
 }

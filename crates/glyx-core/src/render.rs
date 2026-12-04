@@ -16,11 +16,17 @@ pub(crate) struct RenderCtx<'a> {
     pub z_order: &'a std::collections::HashMap<u32, SmallVec<[u32; 4]>>,
     pub frame: &'a mut AnyFrame,
     pub text_sys: &'a mut TextSystem,
-    pub label_cache: &'a mut lru::LruCache<LabelKey, CachedLabel>,
+    pub label_cache: &'a mut crate::label_cache::LabelCache,
     pub canvas_cmds: &'a std::collections::HashMap<u32, Vec<CanvasCmd>>,
     /// Interpolated command lists for canvases easing toward new data: drawn
     /// in place of `canvas_cmds` (their target) while they move.
     pub canvas_anim: &'a std::collections::HashMap<u32, Vec<CanvasCmd>>,
+    /// Bitmaps of canvases that were repainted unchanged (see `canvas_cache.rs`).
+    pub canvas_pixels: &'a mut crate::canvas_cache::CanvasPixelCache,
+    /// What each scroller passed on to its children as of the frames drawn so far: `(x, y, frame serial)`. Written as nodes are drawn.
+    pub scroll_drawn: &'a mut std::collections::HashMap<u32, (f64, f64, u64)>,
+    /// Which frame is being drawn (`PerWindowState::frame_serial` after this frame's increment).
+    pub frame_serial: u64,
     /// Accumulated (canvas3d_id, x, y, w, h) for post-Vello 3D overlay rendering.
     #[cfg(feature = "canvas3d")]
     pub canvas3d_overlays: &'a mut Vec<(u32, f32, f32, f32, f32)>,
@@ -28,11 +34,14 @@ pub(crate) struct RenderCtx<'a> {
     /// positioning — a webview is a real OS child window, not Vello content.
     #[cfg(feature = "webview")]
     pub webview_overlays: &'a mut Vec<(u32, f32, f32, f32, f32)>,
+    /// The visible rects `[x, y, w, h]` of the clipping nodes being drawn, innermost last (each already cut
+    /// down to its parent's). A scrollbar is drawn inside the innermost one, so a scroller wider than its
+    /// clipping ancestor (a table's rows inside a horizontal pane) still shows its bar at the edge you can see.
+    pub clips: Vec<[f64; 4]>,
     /// Window dimensions in physical pixels — used for viewport culling.
     pub win_w: f64,
     pub win_h: f64,
     /// Live camera streams — read-only; latest_image drawn directly via Vello.
-    #[cfg(feature = "camera")]
     pub camera_streams: &'a std::collections::HashMap<u32, CameraStream>,
     /// Video playback streams — read-only; latest_image drawn directly via Vello.
     pub video_streams: &'a std::collections::HashMap<u32, VideoStream>,
@@ -82,8 +91,96 @@ fn apply_opacity(c: peniko::Color, opacity: f32) -> peniko::Color {
     if opacity >= 1.0 { c } else { c.multiply_alpha(opacity) }
 }
 
+/// Draw a border on one node. Uniform widths + colours + radii keep the old
+/// single centred stroke; per-corner radii use the same centred stroke on a
+/// flattened contour; per-side widths/colours draw four inside bands with a
+/// diagonal join at each corner.
+fn draw_border(
+    frame: &mut AnyFrame,
+    x: f64, y: f64, w: f64, h: f64,
+    widths: [f64; 4],
+    colors: [[u8; 4]; 4],
+    radii: [f64; 4],
+    contour: Option<&[f32]>,
+    opacity: f32,
+) {
+    if !widths.iter().any(|v| *v > 0.0) {
+        return;
+    }
+    let uniform_widths = crate::border::widths_are_uniform(widths);
+    let uniform_radii = crate::border::radii_are_uniform(radii);
+    let uniform_colors = colors.iter().all(|c| *c == colors[0]);
+    let color = |c: [u8; 4]| apply_opacity(rgba_to_vello(c), opacity);
 
-pub(crate) fn render_subtree(id: u32, scroll_y: f64, opacity: f32, ctx: &mut RenderCtx<'_>) {
+    if uniform_widths && uniform_colors && uniform_radii {
+        frame.stroke_rounded_rect(x, y, w, h, radii[0], widths[0], color(colors[0]));
+        return;
+    }
+    if uniform_widths && uniform_colors {
+        // Same centred stroke as the uniform border, but with four corner
+        // radii: stroke the flattened outline.
+        let owned;
+        let pts = match contour {
+            Some(c) => c,
+            None => {
+                owned = crate::border::rounded_rect_contour(x, y, w, h, radii);
+                &owned
+            }
+        };
+        if pts.len() >= 6 {
+            frame.stroke_path(pts, widths[0], true, color(colors[0]));
+        }
+        return;
+    }
+    for side in crate::border::BorderSide::ALL {
+        let idx = side.index();
+        if widths[idx] <= 0.0 {
+            continue;
+        }
+        let pts = crate::border::side_contour(side, x, y, w, h, widths, radii);
+        if pts.len() >= 6 {
+            frame.fill_path(&pts, color(colors[idx]));
+        }
+    }
+}
+
+
+/// The scroll offsets a clipping node passes on to its children: what it inherits from the scrollers around it, plus its own offset clamped to
+/// what its content allows, in whole pixels (so scrolling is a shift of whole pixels, which `scroll_blit` can do by moving the last frame's
+/// rows). Shared by the renderer and by the blit's detection, so both mean the same thing by "how far this has scrolled".
+///
+/// `rect` is the node's layout rectangle `(x, y, w, h)`; `max_child_bottom` / `max_child_right` are the furthest child edges (infinite when not
+/// a clip node or no children); `pad` the node's padding.
+pub(crate) fn child_scroll_of(
+    scroll_x: f64, scroll_y: f64, own_x: Option<f32>, own_y: Option<f32>, is_clip: bool,
+    max_child_bottom: f64, max_child_right: f64, pad: f64, rect: (f64, f64, f64, f64),
+) -> (f64, f64) {
+    let (rx, ry, rw, rh) = rect;
+    let x = match own_x {
+        None => scroll_x,
+        Some(ox) if is_clip && max_child_right.is_finite() => {
+            let max_s = (max_child_right + pad - (rx + rw)).max(0.0);
+            scroll_x + (ox as f64).min(max_s).max(0.0)
+        }
+        Some(ox) if is_clip => scroll_x + (ox as f64).max(0.0),
+        Some(ox) => scroll_x + ox as f64,
+    };
+    // Inherited scroll (from outer ScrollViews) must always pass through; clamp only THIS node's own scroll offset against its own overflow.
+    // Otherwise a small clip:true box inside a scrolled ancestor would reset its children to the un-scrolled position (text drifts out of
+    // the box and appears to vanish).
+    let own = own_y.unwrap_or(0.0) as f64;
+    let y = if is_clip && max_child_bottom.is_finite() {
+        let max_s = (max_child_bottom + pad - (ry + rh)).max(0.0);
+        scroll_y + own.min(max_s).max(0.0)
+    } else if is_clip {
+        scroll_y + own.max(0.0)
+    } else {
+        scroll_y + own
+    };
+    (x.round(), y.round())
+}
+
+pub(crate) fn render_subtree(id: u32, scroll_x: f64, scroll_y: f64, opacity: f32, ctx: &mut RenderCtx<'_>) {
     // ── O4b: clean-node fast path ────────────────────────────────────────
     // If dirty_subtrees is non-empty AND this node is absent from it, the node
     // didn't change this frame.  Replay its cached Vello scene fragment — no
@@ -135,7 +232,7 @@ pub(crate) fn render_subtree(id: u32, scroll_y: f64, opacity: f32, ctx: &mut Ren
     let Some(layout_id) = node.layout_id                                             else { return };
     let Some(rl)        = ctx.resolved_by_id.get(&layout_id).copied()                    else { return };
 
-    let rx = rl.x as f64;
+    let rx = rl.x as f64 - scroll_x;
     let ry = rl.y as f64 - scroll_y;
     let rw = rl.width  as f64;
     let rh = rl.height as f64;
@@ -145,8 +242,19 @@ pub(crate) fn render_subtree(id: u32, scroll_y: f64, opacity: f32, ctx: &mut Ren
     let own_opacity = ov.and_then(|o| o.opacity)
         .unwrap_or_else(|| node.props.opacity.unwrap_or(1.0));
     let eff_radius    = ov.and_then(|o| o.radius).or(node.props.border_radius).unwrap_or(0.0) as f64;
+    let eff_radii = if let Some(r) = ov.and_then(|o| o.radius) {
+        let r = if r.is_finite() { r.max(0.0) as f64 } else { 0.0 };
+        [r; 4]
+    } else {
+        node.props.effective_border_radii().map(|r| r as f64)
+    };
+    let eff_widths = node.props.effective_border_widths().map(|w| w as f64);
+    let eff_colors = if let Some(c) = ov.and_then(|o| o.border_color) {
+        [c; 4]
+    } else {
+        node.props.effective_border_colors()
+    };
     let eff_bg        = ov.and_then(|o| o.background).or(node.props.background_color);
-    let eff_border    = ov.and_then(|o| o.border_color).or(node.props.border_color);
     let eff_shadow    = ov.and_then(|o| o.shadow).or(node.box_shadow);
     let eff_transform = ov.and_then(|o| o.transform).or(node.transform);
     let child_opacity = opacity * own_opacity;
@@ -155,8 +263,8 @@ pub(crate) fn render_subtree(id: u32, scroll_y: f64, opacity: f32, ctx: &mut Ren
     // Skip nodes entirely outside the window — analogous to Chromium's tile
     // rasterization: only content inside the visible area generates GPU draw calls.
     //
-    // `ry` already incorporates all accumulated scroll_y from outer ScrollViews,
-    // so this correctly culls items scrolled above or below the visible area.
+    // `rx` / `ry` already incorporate all accumulated scroll_x / scroll_y from outer ScrollViews,
+    // so this correctly culls items scrolled out of view on either axis.
     //
     // Nodes with a CSS transform are exempt: translate/rotate can move an
     // off-screen layout box back into the visible area.
@@ -230,14 +338,23 @@ pub(crate) fn render_subtree(id: u32, scroll_y: f64, opacity: f32, ctx: &mut Ren
 
     match node.node_type {
         NodeType::View => {
-            let radius = eff_radius;
+            let radii = eff_radii;
+            let radii_uniform = crate::border::radii_are_uniform(radii);
+            let contour = if radii_uniform {
+                None
+            } else {
+                Some(crate::border::rounded_rect_contour(rx, ry, rw, rh, radii))
+            };
 
             // ── Box shadow ────────────────────────────────────────────────
             if let Some((sx, sy, sc)) = eff_shadow {
-                ctx.frame.fill_rounded_rect(
-                    rx + sx, ry + sy, rw, rh, radius,
-                    apply_opacity(sc, child_opacity),
-                );
+                let sc = apply_opacity(sc, child_opacity);
+                if radii_uniform {
+                    ctx.frame.fill_rounded_rect(rx + sx, ry + sy, rw, rh, radii[0], sc);
+                } else {
+                    let c = crate::border::rounded_rect_contour(rx + sx, ry + sy, rw, rh, radii);
+                    ctx.frame.fill_path(&c, sc);
+                }
             }
 
             // ── Background (gradient takes precedence over solid) ─────────
@@ -251,16 +368,23 @@ pub(crate) fn render_subtree(id: u32, scroll_y: f64, opacity: f32, ctx: &mut Ren
                     (1.0_f32, apply_opacity(c2, child_opacity)),
                 ]);
                 let brush = peniko::Brush::Gradient(gradient);
-                ctx.frame.fill_rounded_rect_with_brush(rx, ry, rw, rh, radius, &brush);
+                if radii_uniform {
+                    ctx.frame.fill_rounded_rect_with_brush(rx, ry, rw, rh, radii[0], &brush);
+                } else {
+                    let c = contour.as_ref().expect("per-corner radii have a contour");
+                    ctx.frame.fill_path_with_brush(c, &brush);
+                }
             } else if let Some(bg) = eff_bg.map(|c| apply_opacity(rgba_to_vello(c), child_opacity)) {
-                ctx.frame.fill_rounded_rect(rx, ry, rw, rh, radius, bg);
+                if radii_uniform {
+                    ctx.frame.fill_rounded_rect(rx, ry, rw, rh, radii[0], bg);
+                } else {
+                    let c = contour.as_ref().expect("per-corner radii have a contour");
+                    ctx.frame.fill_path(c, bg);
+                }
             }
 
             // ── Border ────────────────────────────────────────────────────
-            if let Some(bw) = node.props.border_width.filter(|w| *w > 0.0) {
-                let bc = eff_border.unwrap_or([80, 80, 120, 255]);
-                ctx.frame.stroke_rounded_rect(rx, ry, rw, rh, radius, bw as f64, apply_opacity(rgba_to_vello(bc), child_opacity));
-            }
+            draw_border(ctx.frame, rx, ry, rw, rh, eff_widths, eff_colors, radii, contour.as_deref(), child_opacity);
 
             let overflows = matches!(node.props.overflow.as_deref(), Some("hidden" | "scroll"));
             let is_clip = node.props.clip.unwrap_or(false) || overflows;
@@ -279,36 +403,53 @@ pub(crate) fn render_subtree(id: u32, scroll_y: f64, opacity: f32, ctx: &mut Ren
                 f64::NEG_INFINITY
             };
 
-            let child_scroll_y = {
-                // Inherited scroll (from outer ScrollViews) must always pass through;
-                // clamp only THIS node's own scroll offset against its own overflow.
-                // Otherwise a small clip:true box inside a scrolled ancestor would
-                // reset its children to the un-scrolled position (text drifts out of
-                // the box and appears to vanish).
-                let own = node.props.scroll_offset_y.unwrap_or(0.0) as f64;
-                if is_clip && max_child_bottom.is_finite() {
-                    let pad   = match node.props.padding { Some(LengthValue::Px(px)) => px as f64, _ => 0.0 };
-                    let max_s = (max_child_bottom + pad - (rl.y as f64 + rh)).max(0.0);
-                    scroll_y + own.min(max_s).max(0.0)
-                } else if is_clip {
-                    scroll_y + own.max(0.0)
-                } else {
-                    scroll_y + own
-                }
+            // Horizontal scrolling is opt-in: only a node that carries `scroll_offset_x` (even 0) scrolls
+            // sideways, so an ordinary clip box whose content happens to be wider is not affected.
+            let own_x = node.props.scroll_offset_x;
+            let max_child_right: f64 = if is_clip && own_x.is_some() {
+                node.children.iter()
+                    .filter_map(|&cid| {
+                        let cn   = ctx.nodes.get(&cid)?;
+                        let clid = cn.layout_id?;
+                        ctx.resolved_by_id.get(&clid).copied()
+                            .map(|crl| (crl.x + crl.width) as f64)
+                    })
+                    .fold(f64::NEG_INFINITY, f64::max)
+            } else {
+                f64::NEG_INFINITY
             };
+            let pad = match node.props.padding { Some(LengthValue::Px(px)) => px as f64, _ => 0.0 };
+            let (child_scroll_x, child_scroll_y) = child_scroll_of(
+                scroll_x, scroll_y, own_x, node.props.scroll_offset_y, is_clip, max_child_bottom, max_child_right, pad,
+                (rl.x as f64, rl.y as f64, rw, rh),
+            );
+            // What a scroller showed this frame, so the next frame can tell a pure scroll from anything else (see `scroll_blit`).
+            if own_x.is_some() || node.props.scroll_offset_y.is_some() {
+                ctx.scroll_drawn.insert(id, (child_scroll_x, child_scroll_y, ctx.frame_serial));
+            }
 
+            // The clipping ancestor's visible rect, before this node's own joins the stack.
+            let outer_clip = ctx.clips.last().copied();
             if is_clip {
-                if radius > 0.0 {
-                    ctx.frame.push_rounded_layer(rx, ry, rw, rh, radius);
-                } else {
-                    ctx.frame.push_layer(rx, ry, rw, rh);
+                if radii_uniform {
+                    if radii[0] > 0.0 {
+                        ctx.frame.push_rounded_layer(rx, ry, rw, rh, radii[0]);
+                    } else {
+                        ctx.frame.push_layer(rx, ry, rw, rh);
+                    }
+                } else if let Some(c) = &contour {
+                    let contours = [c.to_vec()];
+                    ctx.frame.push_clip_contours(&contours, false);
                 }
+                let (x0, y0) = outer_clip.map_or((rx, ry), |c| (rx.max(c[0]), ry.max(c[1])));
+                let (x1, y1) = outer_clip.map_or((rx + rw, ry + rh), |c| ((rx + rw).min(c[0] + c[2]), (ry + rh).min(c[1] + c[3])));
+                ctx.clips.push([x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]);
             }
 
             // Children in z_order (pre-sorted on change — see `reconcile_z_order`).
             let children = ctx.sorted_children(id);
             for child_id in children {
-                render_subtree(child_id, child_scroll_y, child_opacity, ctx);
+                render_subtree(child_id, child_scroll_x, child_scroll_y, child_opacity, ctx);
             }
 
             // ── Scrollbar (drawn on top of children, inside clip) ────────
@@ -320,16 +461,35 @@ pub(crate) fn render_subtree(id: u32, scroll_y: f64, opacity: f32, ctx: &mut Ren
                 // Both rl.y and max_child_bottom are window-absolute. Content height is
                 // the distance from this node's top to the furthest child bottom.
                 let content_height = max_child_bottom - rl.y as f64;
-                draw_scrollbar(rx, ry, rw, rh, child_scroll_y, content_height, bar_w, bar_color, ctx.frame);
+                // The bar sits on the right edge you can see: a list as wide as its table is cut off by the
+                // pane around it, and its own right edge may be far off to the side.
+                let visible_w = outer_clip.map_or(rw, |c| ((rx + rw).min(c[0] + c[2]) - rx).max(0.0));
+                draw_scrollbar(rx, ry, visible_w, rh, child_scroll_y, content_height, bar_w, bar_color, ctx.frame);
+            }
+            if is_clip && own_x.is_some() && node.props.show_scrollbar.unwrap_or(true) && max_child_right.is_finite() {
+                let bar_w = node.props.scrollbar_width.unwrap_or(8.0) as f64;
+                let bar_color = node.props.scrollbar_color.as_deref()
+                    .map(parse_scrollbar_color)
+                    .unwrap_or_else(|| peniko::Color::from_rgba8(140, 140, 170, 153));
+                let content_width = max_child_right - rl.x as f64;
+                let visible_h = outer_clip.map_or(rh, |c| ((ry + rh).min(c[1] + c[3]) - ry).max(0.0));
+                draw_hscrollbar(rx, ry, rw, visible_h, child_scroll_x, content_width, bar_w, bar_color, ctx.frame);
             }
 
             if is_clip {
+                ctx.clips.pop();
                 ctx.frame.pop_layer();
             }
         }
 
         NodeType::Image => {
-            let radius = eff_radius;
+            let radii = eff_radii;
+            let radii_uniform = crate::border::radii_are_uniform(radii);
+            let contour = if radii_uniform {
+                None
+            } else {
+                Some(crate::border::rounded_rect_contour(rx, ry, rw, rh, radii))
+            };
             let resize_mode = node.props.image_resize_mode.as_deref().unwrap_or("stretch");
             if let Some(image_id) = node.props.image_id {
                 if let Some(image) = ctx.images.get(&image_id) {
@@ -355,12 +515,15 @@ pub(crate) fn render_subtree(id: u32, scroll_y: f64, opacity: f32, ctx: &mut Ren
                         _ => (rx, ry, rw, rh),
                     };
 
-                    let needs_clip = resize_mode == "cover" || radius > 0.0;
+                    let needs_clip = resize_mode == "cover" || radii.iter().any(|r| *r > 0.0);
                     if needs_clip {
-                        if radius > 0.0 {
-                            ctx.frame.push_rounded_layer(rx, ry, rw, rh, radius);
-                        } else {
+                        if radii.iter().all(|r| *r <= 0.0) {
                             ctx.frame.push_layer(rx, ry, rw, rh);
+                        } else if radii_uniform {
+                            ctx.frame.push_rounded_layer(rx, ry, rw, rh, radii[0]);
+                        } else if let Some(c) = &contour {
+                            let contours = [c.to_vec()];
+                            ctx.frame.push_clip_contours(&contours, false);
                         }
                     }
 
@@ -370,15 +533,20 @@ pub(crate) fn render_subtree(id: u32, scroll_y: f64, opacity: f32, ctx: &mut Ren
                         ctx.frame.pop_layer();
                     }
 
-                    if let Some(bw) = node.props.border_width.filter(|w| *w > 0.0) {
-                        let bc = eff_border.unwrap_or([80, 80, 120, 255]);
-                        ctx.frame.stroke_rounded_rect(rx, ry, rw, rh, radius, bw as f64, apply_opacity(rgba_to_vello(bc), child_opacity));
-                    }
+                    draw_border(ctx.frame, rx, ry, rw, rh, eff_widths, eff_colors, radii, contour.as_deref(), child_opacity);
                 } else {
-                    ctx.frame.fill_rounded_rect(rx, ry, rw, rh, 0.0, apply_opacity(colors::TEXT_MUTED, child_opacity));
+                    if radii_uniform {
+                        ctx.frame.fill_rounded_rect(rx, ry, rw, rh, radii[0], apply_opacity(colors::TEXT_MUTED, child_opacity));
+                    } else if let Some(c) = &contour {
+                        ctx.frame.fill_path(c, apply_opacity(colors::TEXT_MUTED, child_opacity));
+                    }
                 }
             } else {
-                ctx.frame.fill_rounded_rect(rx, ry, rw, rh, 0.0, apply_opacity(colors::TEXT_MUTED, child_opacity));
+                if radii_uniform {
+                    ctx.frame.fill_rounded_rect(rx, ry, rw, rh, radii[0], apply_opacity(colors::TEXT_MUTED, child_opacity));
+                } else if let Some(c) = &contour {
+                    ctx.frame.fill_path(c, apply_opacity(colors::TEXT_MUTED, child_opacity));
+                }
             }
         }
 
@@ -398,12 +566,13 @@ pub(crate) fn render_subtree(id: u32, scroll_y: f64, opacity: f32, ctx: &mut Ren
             let bold        = tstyle.bold;
             let italic      = tstyle.italic;
             let line_height = tstyle.line_height;
+            let family      = tstyle.family;
             let max_width   = tbox.wrap_width();
             let show_cursor     = node.props.show_cursor.unwrap_or(false);
             // numberOfLines={1} on display text: cut to the box with "…".
             // (Editors and single-line inputs scroll instead.)
             let ellipsized = if node.props.number_of_lines == Some(1) && !show_cursor && !tbox.single_line {
-                ctx.text_sys.ellipsize(text, font_size, bold, italic, rw as f32)
+                ctx.text_sys.ellipsize_in(text, font_size, bold, italic, rw as f32, family)
             } else { None };
             let text = ellipsized.as_deref().unwrap_or(text);
             let cursor_position = node.props.cursor_position.map(|p| p as usize);
@@ -414,11 +583,11 @@ pub(crate) fn render_subtree(id: u32, scroll_y: f64, opacity: f32, ctx: &mut Ren
 
             // LabelKey::new() is allocation-free (hashes text, packs fields).
             // Derive it twice instead of cloning — cheaper than a String clone.
-            if ctx.label_cache.peek(&LabelKey::new(text, font_size, max_width, bold, italic, line_height)).is_none() {
-                let lbl = CachedLabel::new(ctx.text_sys, text, font_size, max_width, color, bold, italic, line_height);
-                ctx.label_cache.put(LabelKey::new(text, font_size, max_width, bold, italic, line_height), lbl);
+            if ctx.label_cache.peek(&LabelKey::new(text, font_size, max_width, bold, italic, line_height).in_family(family)).is_none() {
+                let lbl = CachedLabel::new_in(ctx.text_sys, text, font_size, max_width, color, bold, italic, line_height, family);
+                ctx.label_cache.put(LabelKey::new(text, font_size, max_width, bold, italic, line_height).in_family(family), lbl);
             }
-            let label = ctx.label_cache.get(&LabelKey::new(text, font_size, max_width, bold, italic, line_height)).unwrap();
+            let label = ctx.label_cache.get(&LabelKey::new(text, font_size, max_width, bold, italic, line_height).in_family(family)).unwrap();
 
             let (dx, dy) = tbox.origin(label.width as f32, label.text_height as f32);
             let tx = rx + dx as f64;
@@ -446,8 +615,8 @@ pub(crate) fn render_subtree(id: u32, scroll_y: f64, opacity: f32, ctx: &mut Ren
                         let a = sb.max(ls);
                         let b = eb.min(le);
                         let cp_a = text[ls..a].chars().count();
-                        let x0 = ctx.text_sys.measure_to_cursor(
-                            &text[ls..], font_size, max_width, cp_a) as f64;
+                        let x0 = ctx.text_sys.measure_to_cursor_styled(
+                            &text[ls..], font_size, max_width, cp_a, bold, italic, family) as f64;
                         // Selection reaching THIS line's end (newline or soft
                         // wrap): use the line's right edge — measuring a cursor
                         // at the boundary lands on the next line (x = 0).
@@ -456,8 +625,8 @@ pub(crate) fn render_subtree(id: u32, scroll_y: f64, opacity: f32, ctx: &mut Ren
                             l_right as f64
                         } else {
                             let cp_b = text[ls..b].chars().count();
-                            ctx.text_sys.measure_to_cursor(
-                                &text[ls..], font_size, max_width, cp_b) as f64
+                            ctx.text_sys.measure_to_cursor_styled(
+                                &text[ls..], font_size, max_width, cp_b, bold, italic, family) as f64
                         };
                         // Fully-selected empty lines still get a visible sliver
                         // so line coverage reads clearly.
@@ -503,15 +672,15 @@ pub(crate) fn render_subtree(id: u32, scroll_y: f64, opacity: f32, ctx: &mut Ren
                         let a = pb.max(ls);
                         let b = eb.min(le);
                         let cp_a = text[ls..a].chars().count();
-                        let x0 = ctx.text_sys.measure_to_cursor(
-                            &text[ls..], font_size, max_width, cp_a) as f64;
+                        let x0 = ctx.text_sys.measure_to_cursor_styled(
+                            &text[ls..], font_size, max_width, cp_a, bold, italic, family) as f64;
                         let to_line_end = b >= le || text[b..le].starts_with('\n');
                         let x1 = if to_line_end {
                             l_right as f64
                         } else {
                             let cp_b = text[ls..b].chars().count();
-                            ctx.text_sys.measure_to_cursor(
-                                &text[ls..], font_size, max_width, cp_b) as f64
+                            ctx.text_sys.measure_to_cursor_styled(
+                                &text[ls..], font_size, max_width, cp_b, bold, italic, family) as f64
                         };
                         let w = x1 - x0;
                         if w > 0.0 {
@@ -543,8 +712,8 @@ pub(crate) fn render_subtree(id: u32, scroll_y: f64, opacity: f32, ctx: &mut Ren
                         let (line_top, line_start) = label.layout.caret_line(byte_idx);
                         let first_top = label.layout.caret_line(0).0;
                         let cp_in_line = text[line_start..byte_idx].chars().count();
-                        let cx = ctx.text_sys.measure_to_cursor(
-                            &text[line_start..], font_size, max_width, cp_in_line,
+                        let cx = ctx.text_sys.measure_to_cursor_styled(
+                            &text[line_start..], font_size, max_width, cp_in_line, bold, italic, family,
                         ) as f64;
                         (cx, cur_top + (line_top - first_top) as f64)
                     } else {
@@ -566,46 +735,44 @@ pub(crate) fn render_subtree(id: u32, scroll_y: f64, opacity: f32, ctx: &mut Ren
             }
             // Clip all canvas draw commands to the node's layout rect.
             ctx.frame.push_layer(rx, ry, rw, rh);
-            if let Some(cmds) = ctx.canvas_anim.get(&id).or_else(|| ctx.canvas_cmds.get(&id)) {
-                // Clip pushes still open, so a canvas with unbalanced
-                // pushClip/popClip can't leak clips into the rest of the frame.
-                let mut clip_depth = 0usize;
-                for cmd in cmds {
-                    match cmd {
-                        // `fillText` needs the TextSystem to shape real glyphs, so
-                        // it's handled here (where ctx is available) rather than in
-                        // the frame-only `draw_canvas_cmd`.
-                        CanvasCmd::FillText { text, x, y, font_size, color, bold } => {
-                            // Shaping is most of a label's cost, and a canvas draws
-                            // the same few strings (a chart's axis labels) every
-                            // frame — so share the Text-node label cache. Same
-                            // inputs as `TextSystem::label`/`bold_label` (single
-                            // line, no wrapping), so the layout is identical.
-                            let key = LabelKey::new(text, *font_size, f32::MAX, *bold, false, None);
-                            if ctx.label_cache.peek(&key).is_none() {
-                                let lbl = CachedLabel::new(ctx.text_sys, text, *font_size, f32::MAX, *color, *bold, false, None);
-                                ctx.label_cache.put(LabelKey::new(text, *font_size, f32::MAX, *bold, false, None), lbl);
-                            }
-                            let label = ctx.label_cache.get(&key).unwrap();
-                            ctx.frame.draw_text(
-                                &label.layout, rx + *x as f64, ry + *y as f64,
-                                apply_opacity(rgba_to_vello(*color), child_opacity),
-                            );
+            // A partial repaint that misses the canvas skips its commands: turning a busy drawing into geometry
+            // (strokes, shadows, glyph outlines) costs far more than the few pixels the repaint touches.
+            let off_screen = ctx.frame.is_outside_damage(rx, ry, rw, rh);
+            let easing = ctx.canvas_anim.contains_key(&id);
+            if let Some(cmds) = ctx.canvas_anim.get(&id).or_else(|| ctx.canvas_cmds.get(&id)).filter(|_| !off_screen) {
+                // A canvas repainted unchanged next to something that moves is blitted from a bitmap (see `canvas_cache`).
+                // Only when the bitmap is exactly what drawing it would give: a partial repaint, a whole-pixel position, a
+                // fully opaque node, and no easing in progress.
+                let at = [rx.round() as i32, ry.round() as i32, rw.round() as i32, rh.round() as i32];
+                let whole = (rx - at[0] as f64).abs() < 0.01 && (ry - at[1] as f64).abs() < 0.01
+                    && (rw - at[2] as f64).abs() < 0.01 && (rh - at[3] as f64).abs() < 0.01;
+                let mut keep = false;
+                if whole && !easing && child_opacity >= 0.999 && ctx.frame.is_partial() {
+                    match ctx.canvas_pixels.plan(id, at, cmds) {
+                        crate::canvas_cache::Plan::Blit(px) => {
+                            ctx.frame.draw_premul_pixels(px, at[2] as u32, at[3] as u32, at[0], at[1]);
+                            ctx.frame.pop_layer();
+                            return;
                         }
-                        CanvasCmd::PushClip { x, y, w, h } => {
-                            ctx.frame.push_layer(rx + *x as f64, ry + *y as f64, *w as f64, *h as f64);
-                            clip_depth += 1;
-                        }
-                        CanvasCmd::PopClip => {
-                            if clip_depth > 0 {
-                                ctx.frame.pop_layer();
-                                clip_depth -= 1;
-                            }
-                        }
-                        _ => draw_canvas_cmd(ctx.frame, cmd, rx, ry, child_opacity),
+                        crate::canvas_cache::Plan::PaintAndCache => keep = true,
+                        crate::canvas_cache::Plan::Paint => {}
                     }
                 }
-                for _ in 0..clip_depth { ctx.frame.pop_layer(); }
+                if keep {
+                    // Drawn once on its own, then blitted: the same pixels, kept for the next repaint.
+                    let px = crate::canvas_export::render_premul(
+                        cmds, ctx.images, &mut *ctx.text_sys, &mut *ctx.label_cache,
+                        at[2] as u32, at[3] as u32, peniko::kurbo::Affine::IDENTITY, None,
+                    );
+                    ctx.frame.draw_premul_pixels(&px, at[2] as u32, at[3] as u32, at[0], at[1]);
+                    ctx.canvas_pixels.store(id, px);
+                } else {
+                // The painter keeps the canvas's drawing state (transform, alpha, line style, ...) and closes
+                // any clip or blend the list leaves open, so an unbalanced list cannot leak into the frame.
+                crate::canvas_paint::Painter::new(
+                    &mut *ctx.frame, &mut *ctx.text_sys, &mut *ctx.label_cache, ctx.images, (rx, ry), child_opacity,
+                ).erasing_to(eff_bg).paint_all(cmds);
+                }
             }
             ctx.frame.pop_layer();
         }
@@ -626,7 +793,6 @@ pub(crate) fn render_subtree(id: u32, scroll_y: f64, opacity: f32, ctx: &mut Ren
             }
         }
         NodeType::Camera => {
-            #[cfg(feature = "camera")]
             if let Some(handle_id) = node.props.camera_handle {
                 if let Some(stream) = ctx.camera_streams.get(&handle_id) {
                     if let Some(img) = &stream.latest_image {
@@ -655,6 +821,8 @@ pub(crate) fn render_subtree(id: u32, scroll_y: f64, opacity: f32, ctx: &mut Ren
             // at the video's natural FPS via the glyx-media DLL decoder.
             if let Some(handle_id) = node.props.video_handle {
                 if let Some(stream) = ctx.video_streams.get(&handle_id) {
+                    // Tell the decoder what size this is shown at, so it hands over frames of that size (see `OpenVideo`).
+                    stream.target_size.store((u64::from(rw.round().max(1.0) as u32) << 32) | u64::from(rh.round().max(1.0) as u32), std::sync::atomic::Ordering::Relaxed);
                     if let Some(img) = &stream.latest_image {
                         let iw = img.width  as f64;
                         let ih = img.height as f64;
@@ -700,14 +868,14 @@ pub(crate) fn render_subtree(id: u32, scroll_y: f64, opacity: f32, ctx: &mut Ren
                 // append it to the main scene, and store for next-frame replay.
                 let parent_scene = ctx.frame.replace_scene(Scene::new());
                 for child_id in children {
-                    render_subtree(child_id, scroll_y, child_opacity, ctx);
+                    render_subtree(child_id, scroll_x, scroll_y, child_opacity, ctx);
                 }
                 let sub = ctx.frame.replace_scene(parent_scene);
                 ctx.frame.append_scene(&sub, None);
                 ctx.boundary_cache_new.insert(id, sub);
             } else {
                 for child_id in children {
-                    render_subtree(child_id, scroll_y, child_opacity, ctx);
+                    render_subtree(child_id, scroll_x, scroll_y, child_opacity, ctx);
                 }
             }
         }
@@ -730,66 +898,6 @@ pub(crate) fn render_subtree(id: u32, scroll_y: f64, opacity: f32, ctx: &mut Ren
         ctx.frame.append_scene(&captured, None);
         ctx.scene_cache_new.insert(id, captured);
     }
-}
-
-pub(crate) fn draw_canvas_cmd(frame: &mut AnyFrame, cmd: &CanvasCmd, ox: f64, oy: f64, opacity: f32) {
-    use CanvasCmd::*;
-    match cmd {
-        Clear => {
-            // Clear is a no-op here — background is drawn by the Canvas node itself.
-        }
-        FillRect { x, y, w, h, color } => {
-            frame.fill_rect(ox + *x as f64, oy + *y as f64, *w as f64, *h as f64, rgba_to_vello(*color));
-        }
-        StrokeRect { x, y, w, h, color, line_width } => {
-            frame.stroke_rounded_rect(ox + *x as f64, oy + *y as f64, *w as f64, *h as f64, 0.0, *line_width as f64, rgba_to_vello(*color));
-        }
-        FillCircle { cx, cy, r, color } => {
-            frame.fill_circle(ox + *cx as f64, oy + *cy as f64, *r as f64, rgba_to_vello(*color));
-        }
-        StrokeCircle { cx, cy, r, color, line_width } => {
-            frame.stroke_circle(ox + *cx as f64, oy + *cy as f64, *r as f64, *line_width as f64, rgba_to_vello(*color));
-        }
-        StrokeLine { x0, y0, x1, y1, color, line_width } => {
-            frame.stroke_line(ox + *x0 as f64, oy + *y0 as f64, ox + *x1 as f64, oy + *y1 as f64, *line_width as f64, rgba_to_vello(*color));
-        }
-        FillText { text, x, y, font_size, color, .. } => {
-            // Canvas text: draw a filled placeholder rect sized to the text.
-            // Full Parley shaping requires a mutable TextSystem not available here.
-            frame.fill_rect(ox + *x as f64, oy + *y as f64, *font_size as f64 * text.len() as f64 * 0.6, *font_size as f64 * 1.2, rgba_to_vello(*color));
-        }
-        FillPath { points, color } => {
-            let pts = offset_points(points, ox, oy);
-            frame.fill_path(&pts, rgba_to_vello(*color));
-        }
-        StrokePath { points, color, line_width, closed } => {
-            let pts = offset_points(points, ox, oy);
-            frame.stroke_path(&pts, *line_width as f64, *closed, rgba_to_vello(*color));
-        }
-        FillPathGradient { points, x0, y0, x1, y1, stops } => {
-            let pts = offset_points(points, ox, oy);
-            let gradient = peniko::Gradient::new_linear(
-                peniko::kurbo::Point::new(ox + *x0 as f64, oy + *y0 as f64),
-                peniko::kurbo::Point::new(ox + *x1 as f64, oy + *y1 as f64),
-            ).with_stops(
-                stops.iter()
-                    .map(|(o, c)| (o.clamp(0.0, 1.0), apply_opacity(rgba_to_vello(*c), opacity)))
-                    .collect::<Vec<_>>()
-                    .as_slice(),
-            );
-            frame.fill_path_with_brush(&pts, &peniko::Brush::Gradient(gradient));
-        }
-        // Handled by the Canvas node's loop (they need clip bookkeeping).
-        PushClip { .. } | PopClip => {}
-    }
-}
-
-/// Translate a flat `[x0,y0,…]` point list by the canvas node's screen origin.
-fn offset_points(points: &[f32], ox: f64, oy: f64) -> Vec<f32> {
-    let (ox, oy) = (ox as f32, oy as f32);
-    points.iter().enumerate()
-        .map(|(i, &v)| if i % 2 == 0 { v + ox } else { v + oy })
-        .collect()
 }
 
 /// Compute the scrollbar thumb rectangle for a node.
@@ -825,6 +933,40 @@ pub(crate) fn compute_scrollbar_thumb(
     Some((track_x, thumb_y, bar_width, thumb_h))
 }
 
+/// The horizontal twin of [`compute_scrollbar_thumb`]: the thumb along the bottom edge, as
+/// `(thumb_x, thumb_y, thumb_width, thumb_height)`, or `None` when the content fits.
+pub(crate) fn compute_hscrollbar_thumb(
+    rx: f64, ry: f64, rw: f64, rh: f64,
+    // Current horizontal scroll offset in logical pixels.
+    scroll_x: f64,
+    // Total content width (furthest child right edge - the node's unshifted x).
+    content_width: f64,
+    bar_width: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    if content_width <= rw || rw <= 0.0 {
+        return None;
+    }
+    let track_y = ry + rh - bar_width;
+    let thumb_w = (rw * (rw / content_width)).clamp((bar_width * 0.6).min(rw), rw);
+    let pos_ratio = (scroll_x / (content_width - rw)).clamp(0.0, 1.0);
+    Some((rx + (rw - thumb_w) * pos_ratio, track_y, thumb_w, bar_width))
+}
+
+/// Draw a horizontal scrollbar along the bottom of a clipped node.
+fn draw_hscrollbar(
+    rx: f64, ry: f64, rw: f64, rh: f64,
+    scroll_x: f64,
+    content_width: f64,
+    bar_width: f64,
+    bar_color: peniko::Color,
+    frame: &mut AnyFrame,
+) {
+    let Some((tx, ty, tw, th)) = compute_hscrollbar_thumb(rx, ry, rw, rh, scroll_x, content_width, bar_width)
+    else { return };
+    frame.fill_rounded_rect(rx, ty, rw, th, bar_width * 0.5, bar_color.multiply_alpha(0.3));
+    frame.fill_rounded_rect(tx, ty, tw, th, bar_width * 0.5, bar_color);
+}
+
 /// Draw a vertical scrollbar for a clipped node.
 fn draw_scrollbar(
     rx: f64, ry: f64, rw: f64, rh: f64,
@@ -837,9 +979,10 @@ fn draw_scrollbar(
     let Some((tx, ty, tw, th)) = compute_scrollbar_thumb(rx, ry, rw, rh, scroll_y, content_height, bar_width)
     else { return };
 
-    // Track background
+    // Track background: the viewport's full height, so it stays put while the thumb moves (it was drawn from the thumb's top, so it slid
+    // with it and was clipped by the viewport; `scroll_blit` relies on it not moving).
     let track_color = bar_color.multiply_alpha(0.3);
-    frame.fill_rounded_rect(tx, ty, tw, rh, bar_width * 0.5, track_color);
+    frame.fill_rounded_rect(tx, ry, tw, rh, bar_width * 0.5, track_color);
 
     // Thumb
     frame.fill_rounded_rect(tx, ty, tw, th, bar_width * 0.5, bar_color);
@@ -864,6 +1007,19 @@ mod tests {
     fn compute_scrollbar_thumb_does_not_panic_on_a_negative_height_viewport() {
         let result = compute_scrollbar_thumb(0.0, 0.0, 440.0, -5.0, 0.0, 100.0, 8.0);
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn the_horizontal_thumb_tracks_the_offset_along_the_bottom_edge() {
+        // 200 wide viewport over 800 of content: a quarter-width thumb that starts flush left...
+        let (x, y, w, h) = compute_hscrollbar_thumb(10.0, 20.0, 200.0, 100.0, 0.0, 800.0, 8.0).unwrap();
+        assert_eq!((x, y, w, h), (10.0, 112.0, 50.0, 8.0));
+        // ...and ends flush right at the maximum offset (800 - 200).
+        let (x, _, w, _) = compute_hscrollbar_thumb(10.0, 20.0, 200.0, 100.0, 600.0, 800.0, 8.0).unwrap();
+        assert_eq!(x + w, 210.0);
+        // Content that fits, or an empty viewport, draws nothing.
+        assert_eq!(compute_hscrollbar_thumb(0.0, 0.0, 200.0, 100.0, 0.0, 200.0, 8.0), None);
+        assert_eq!(compute_hscrollbar_thumb(0.0, 0.0, 0.0, 100.0, 0.0, 200.0, 8.0), None);
     }
 
     #[test]

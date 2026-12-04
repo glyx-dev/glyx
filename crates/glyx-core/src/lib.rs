@@ -19,15 +19,15 @@
 //! `apply_scene_commands` tracks whether any *layout-affecting* prop changed
 //! in an UpdateNode command.  Layout props are: width, height, flex,
 //! flex_direction, justify_content, align_items, padding, gap, text, font_size.
-//! Visual-only props (color, background, border, clip, scroll_offset_y) skip
+//! Visual-only props (color, background, border, clip, scroll_offset_x/y) skip
 //! the Taffy rebuild entirely, saving ~1 ms per hover/scroll frame.
 //!
 //! ## Recursive renderer (Week 14)
 //!
 //! The flat `build_render_order` loop has been replaced by `render_subtree`,
-//! a depth-first recursive function that carries a cumulative `scroll_y`
-//! offset.  ScrollView nodes push a Vello clip layer, apply their
-//! `scroll_offset_y` to all descendants, then pop the layer.
+//! a depth-first recursive function that carries cumulative `scroll_x` /
+//! `scroll_y` offsets.  ScrollView nodes push a Vello clip layer, apply their
+//! `scroll_offset_x` / `scroll_offset_y` to all descendants, then pop the layer.
 //!
 //! ## Multi-line text / measure function (Week 15A)
 //!
@@ -97,6 +97,16 @@ pub use glyx_shell::ShellConfig as WindowConfig;
 pub use glyx_shell::StartupMode;
 pub use glyx_shell::RenderMode;
 mod config;
+mod label_cache;
+mod canvas_paint;
+mod canvas_export;
+mod canvas_cache;
+mod gpu_probe;
+mod scroll_blit;
+#[cfg(feature = "dev")]
+mod error_overlay;
+#[cfg(feature = "dev")]
+mod source_map;
 mod state;
 mod dev_mode;
 #[cfg(feature = "dev")]
@@ -112,10 +122,13 @@ mod devtools_net;
 #[cfg(feature = "dev")]
 mod devtools_caps;
 mod av_clock;
+mod camera_record;
+mod camera_feed;
 mod scene;
 mod canvas_damage;
 mod damage_rects;
 mod layout;
+mod border;
 mod render;
 mod render_props;
 mod motion;
@@ -266,6 +279,8 @@ struct LabelKey {
     bold:            bool,
     italic:          bool,
     line_height_bits: Option<u32>,
+    /// `glyx_text::family_id` of the node's `fontFamily` (`0` = the default stack).
+    family:          u16,
     // Color is intentionally NOT part of the key: CachedLabel stores only the
     // shaped layout, not color.  Color is applied at draw time via frame.draw_text,
     // so the same shaped result can be reused across all color variants of a string.
@@ -283,11 +298,63 @@ impl LabelKey {
             bold,
             italic,
             line_height_bits: line_height.map(f32::to_bits),
+            family: 0,
         }
+    }
+
+    /// The same key for text in a font family from `glyx_text::family_id`.
+    fn in_family(mut self, family: u16) -> Self {
+        self.family = family;
+        self
     }
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────
+
+pub use glyx_shell::startup_mark;
+/// Register the keys an app trusts for its own updates (`updater.publicKeys`); see `config::trust_update_keys_from_config`.
+pub use config::trust_update_keys_from_config;
+/// The update safety net (an update that does not start is rolled back): see `glyx_runtime::update_guard`.
+pub use glyx_runtime::update_guard;
+
+/// At the very start of a launch: if this executable is an update that has not started in `update_guard::MAX_ATTEMPTS` launches, put the
+/// previous executable back and start it. Answers `true` when it did (the caller must exit at once); anything else, including every
+/// launch of an app that is not mid-update, answers `false` after one file check. `config_json` is the app's config (its `version` says
+/// which release this is).
+pub fn guard_update_on_start(config_json: Option<&str>) -> bool {
+    let Some(dir) = update_guard::updates_dir() else { return false };
+    if !dir.join("state.json").is_file() {
+        return false;
+    }
+    let json = match config_json {
+        Some(j) => j.to_string(),
+        None => config::read_config_json().unwrap_or_default(),
+    };
+    let Some(version) = serde_json::from_str::<serde_json::Value>(&json).ok().and_then(|v| v.get("version").and_then(|x| x.as_str()).map(str::to_string)) else {
+        return false;
+    };
+    let update_guard::BinaryLaunch::Restore { previous, version } = update_guard::binary_launch(&dir, &version) else { return false };
+    let Ok(exe) = std::env::current_exe() else { return false };
+    log::error!("[updater] version {version} did not start in {} launches: putting the previous version back", update_guard::MAX_ATTEMPTS);
+    match update_guard::restore_binary(&exe, &previous) {
+        Ok(()) => match std::process::Command::new(&exe).args(std::env::args_os().skip(1)).spawn() {
+            Ok(_) => true,
+            Err(e) => { log::error!("[updater] the previous version is back but did not start: {e}"); false }
+        },
+        Err(e) => { log::error!("[updater] could not put the previous version back: {e}"); false }
+    }
+}
+
+/// Compiles an app's JS into the form this runner's engine can run without parsing it: QuickJS bytecode, or V8's code cache. `glyx build`
+/// calls this through the runner it is about to embed the app in (`glyx-runner --glyx-compile-js`), so the result matches the engine exactly.
+pub fn compile_app_js(source: &str, snapshot: Option<&[u8]>) -> Option<Result<Vec<u8>, String>> {
+    #[cfg(feature = "quickjs")]
+    { let _ = snapshot; return Some(glyx_runtime::quickjs_runtime::compile_script_to_bytecode(source, "app.js")); }
+    #[cfg(all(feature = "v8", not(feature = "quickjs")))]
+    { return Some(glyx_runtime::V8Runtime::compile_to_code_cache(source, snapshot)); }
+    #[cfg(not(any(feature = "quickjs", feature = "v8")))]
+    { let _ = (source, snapshot); None }
+}
 
 /// Top-level configuration passed to [`run`].
 pub struct AppConfig {
@@ -310,6 +377,9 @@ pub struct AppConfig {
     /// });
     /// ```
     pub js_src: Option<String>,
+    /// `js_src` already compiled (QuickJS bytecode, or a V8 code cache) by the runner this app ships in, from the build's trailer.
+    /// Used instead of parsing the source; if the runtime rejects it the source is evaluated as before.
+    pub js_precompiled: Option<Vec<u8>>,
     /// Pre-executed V8 snapshot blob (from glyx-snapshot tool).
     ///
     /// When provided, the isolate is restored from the snapshot (fast startup ~50ms).
@@ -349,6 +419,7 @@ impl AppConfig {
         AppConfig {
             window,
             js_src,
+            js_precompiled: None,
             snapshot_blob,
             dev_mode:      build_dev_mode_config(),
             extensions:    vec![],
@@ -362,7 +433,7 @@ impl AppConfig {
     /// Called by glyx-runner when it detects embedded payload in its own bytes.
     /// The trailer is written by `glyx build --mode snapshot` for JS-only projects
     /// without invoking cargo.
-    pub fn from_trailer(snapshot_blob: Vec<u8>, js_src: String, config_json: &str) -> Self {
+    pub fn from_trailer(snapshot_blob: Vec<u8>, js_src: String, js_precompiled: Option<Vec<u8>>, config_json: &str) -> Self {
         let mut window = WindowConfig::default();
         let (caps, js_plugins) = apply_config_json(config_json, &mut window);
         glyx_security::init(caps);
@@ -370,6 +441,7 @@ impl AppConfig {
         AppConfig {
             window,
             js_src: Some(js_src),
+            js_precompiled,
             snapshot_blob: Some(snapshot_blob),
             dev_mode: None,
             extensions: vec![],
@@ -402,6 +474,7 @@ impl DevModeConfig {
 }
 
 // ── Cached label ──────────────────────────────────────────────────────────────
+// The cache that holds these, and sizes itself, is in `label_cache.rs`.
 
 /// A shaped text label — holds the Parley layout plus pre-computed metrics
 /// for centering inside a box without re-querying the layout object.
@@ -426,7 +499,13 @@ struct CachedLabel {
 
 impl CachedLabel {
     fn new(ts: &mut TextSystem, text: &str, font_size: f32, max_width: f32, color: [u8; 4], bold: bool, italic: bool, line_height: Option<f32>) -> Self {
-        let layout      = ts.styled_label(text, font_size, max_width, bold, italic, line_height);
+        Self::new_in(ts, text, font_size, max_width, color, bold, italic, line_height, 0)
+    }
+
+    /// `new` in a font family from `glyx_text::family_id`.
+    #[allow(clippy::too_many_arguments)]
+    fn new_in(ts: &mut TextSystem, text: &str, font_size: f32, max_width: f32, color: [u8; 4], bold: bool, italic: bool, line_height: Option<f32>, family: u16) -> Self {
+        let layout      = ts.styled_label_in(text, font_size, max_width, bold, italic, line_height, family);
         let width       = layout.width() as f64;
         let full_width  = layout.full_width() as f64;
         let text_height = layout.height() as f64;
@@ -567,15 +646,21 @@ fn has_pressable_descendant_at(
 
 /// After focus moves to `id` (Tab/Shift+Tab, AT-driven focus, or focus
 /// survival on node removal), scroll it into view if it's outside its
-/// nearest scrollable ancestor's viewport. Shared by all three call sites
+/// nearest scrollable ancestor's viewport, on each axis. Shared by all three call sites
 /// so the behavior — and any future fix to it — stays in exactly one place.
 fn reveal_focus_if_needed(s: &PerWindowState, id: u32) {
     if let Some((scroll_id, new_scroll_y)) = scroll_reveal_target(s, id) {
         s.runtime.push_event(InputEvent::ScrollIntoView { node_id: scroll_id, scroll_y: new_scroll_y });
     }
+    // The nearest ancestor that scrolls sideways is not always the one that scrolls up and down (a list
+    // inside a horizontal pane), so the two axes are revealed separately.
+    if let Some((scroll_id, new_scroll_x)) = layout::scroll_reveal_target_x(s, id) {
+        s.runtime.push_event(InputEvent::ScrollIntoViewX { node_id: scroll_id, scroll_x: new_scroll_x });
+    }
 }
 
-/// Try to start a scrollbar interaction at the current cursor position.
+/// Try to start a scrollbar interaction at the current cursor position, on the vertical bar along a
+/// scroller's right edge or the horizontal one along the bottom of a node that scrolls sideways.
 /// Thumb hit → drag from the current scroll position.  Track hit → JUMP the
 /// scroll so the thumb centers on the click, then drag from there (standard
 /// scrollbar behavior).  Pushes the jump event itself; returns the drag state.
@@ -632,21 +717,68 @@ fn try_start_scrollbar_drag(s: &mut PerWindowState) -> Option<ScrollbarDragState
             if smaller {
                 result = Some((ScrollbarDragState {
                     node_id: id,
-                    track_h: rh,
-                    thumb_h: th,
+                    horizontal: false,
+                    track_len: rh,
+                    thumb_len: th,
                     scroll_range,
-                    start_scroll_y: jump.unwrap_or(scroll_y),
-                    start_mouse_y: cy,
+                    start_scroll: jump.unwrap_or(scroll_y),
+                    start_mouse: cy,
+                }, jump, area));
+            }
+        }
+        // The horizontal bars, along the bottom edge of nodes that scroll sideways.
+        for (&id, node) in &s.js_nodes {
+            let Some(scroll_x) = node.props.scroll_offset_x.map(|x| x as f64) else { continue };
+            let overflows = matches!(node.props.overflow.as_deref(), Some("hidden" | "scroll"));
+            if !(node.props.clip.unwrap_or(false) || overflows) { continue; }
+            if !node.props.show_scrollbar.unwrap_or(true) { continue; }
+            let Some(&[nx, ny, nw, nh]) = cache.get(&id) else { continue };
+            let (rx, ry, rw, rh) = (nx as f64, ny as f64, nw as f64, nh as f64);
+            let bar_w = node.props.scrollbar_width.unwrap_or(8.0) as f64;
+            if cy < ry + rh - bar_w || cy > ry + rh { continue; }
+            if cx < rx || cx > rx + rw { continue; }
+            let Some(lid) = node.layout_id else { continue };
+            let Some(rl) = s.resolved_rect(lid) else { continue };
+            let max_child_right: f64 = node.children.iter()
+                .filter_map(|&cid| {
+                    let cn   = s.js_nodes.get(&cid)?;
+                    let clid = cn.layout_id?;
+                    s.resolved_rect(clid).map(|crl| (crl.x + crl.width) as f64)
+                })
+                .fold(f64::NEG_INFINITY, f64::max);
+            if !max_child_right.is_finite() { continue; }
+            let content_w = max_child_right - rl.x as f64;
+            let Some((tx, _ty, tw, _th)) = render::compute_hscrollbar_thumb(
+                rx, ry, rw, rh, scroll_x, content_w, bar_w,
+            ) else { continue };
+            let scroll_range = (content_w - rw).max(0.0);
+            let on_thumb = cx >= tx && cx <= tx + tw;
+            let jump = if on_thumb { None } else {
+                let drag_range = (rw - tw).max(1.0);
+                Some(((cx - rx - tw / 2.0) / drag_range).clamp(0.0, 1.0) * scroll_range)
+            };
+            let area = rw * rh;
+            let smaller = result.as_ref().map_or(true, |(_, _, prev_area)| area < *prev_area);
+            if smaller {
+                result = Some((ScrollbarDragState {
+                    node_id: id,
+                    horizontal: true,
+                    track_len: rw,
+                    thumb_len: tw,
+                    scroll_range,
+                    start_scroll: jump.unwrap_or(scroll_x),
+                    start_mouse: cx,
                 }, jump, area));
             }
         }
     }
     let (drag, jump, _) = result?;
     if let Some(target) = jump {
-        s.runtime.push_event(InputEvent::ScrollbarDrag {
-            node_id: drag.node_id,
-            scroll_y: target as f32,
-        });
+        if drag.horizontal {
+            s.runtime.push_event(InputEvent::ScrollbarDragX { node_id: drag.node_id, scroll_x: target as f32 });
+        } else {
+            s.runtime.push_event(InputEvent::ScrollbarDrag { node_id: drag.node_id, scroll_y: target as f32 });
+        }
         (s.request_redraw)();
     }
     Some(drag)
@@ -708,7 +840,7 @@ fn build_window_controller(
 ) -> WindowController {
     use winit::window::Fullscreen;
 
-    // Extract the raw platform HWND (Windows) so dialogs can be parented to
+    // Extract the raw platform handle (Windows HWND, macOS NSView) so dialogs can be parented to
     // the Glyx window and appear in front of it rather than behind it.
     let hwnd: Option<isize> = {
         #[cfg(target_os = "windows")]
@@ -721,7 +853,18 @@ fn build_window_controller(
                 }
             })
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            // The window's NSView: what a native popup menu is shown on (dialogs ignore this handle off Windows).
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            window.window_handle().ok().and_then(|h| {
+                match h.as_raw() {
+                    RawWindowHandle::AppKit(w) => Some(w.ns_view.as_ptr() as isize),
+                    _ => None,
+                }
+            })
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         { None }
     };
 
@@ -805,6 +948,7 @@ fn build_window_controller(
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 pub fn run(mut config: AppConfig) -> bool {
+    startup_mark("core: run() entered");
     // On Windows, Ctrl+C causes STATUS_CONTROL_C_EXIT (0xc000013a) by default,
     // which cargo treats as a failure even though the user intentionally quit.
     // Install a console ctrl handler that exits cleanly with code 0.
@@ -989,7 +1133,8 @@ pub fn run(mut config: AppConfig) -> bool {
         glyx_runtime::icu::set_default_locale(locale);
     }
 
-    let AppConfig { mut window, js_src, snapshot_blob, dev_mode: _dev_mode, extensions, js_plugins, locales: _locales } = config;
+    let AppConfig { mut window, js_src, js_precompiled, snapshot_blob, dev_mode: _dev_mode, extensions, js_plugins, locales: _locales } = config;
+    let js_precompiled_arc = Arc::new(js_precompiled);
     // Capture before `window` is moved into glyx_shell::run().
     let window_decorations = window.decorations;
 
@@ -1019,19 +1164,46 @@ pub fn run(mut config: AppConfig) -> bool {
 
     // Save background color and render mode before `window` (ShellConfig) is moved into run().
     let window_bg = window.background_color;
-    // Capture configured mode; Auto is resolved after GPU adapter is known.
-    let render_mode_config = window.render_mode;
-    let max_fps = window.max_fps;
+    // The settings registry: the `window` config values that replace a setting go in (a bad one is logged and the next source decides),
+    // and every reader below takes the value in force (environment, then config, then the default).
+    let settings = glyx_settings::global();
+    // `renderMode` is a word in the config and an enum by now (an unknown word already became `gpu`); it goes in as a word, and the
+    // value in force (the GLYX_RENDER_MODE variable wins over the config) is what picks the backend. Auto is resolved after the GPU
+    // adapter is known.
+    let configured_mode = match window.render_mode {
+        RenderMode::Auto => "auto",
+        RenderMode::Cpu => "cpu",
+        RenderMode::Gpu => "gpu",
+        RenderMode::TinySkia => "skia",
+        RenderMode::Direct2D => "direct2d",
+    };
+    if let Err(e) = settings.apply_config("renderMode", glyx_settings::Value::Str(configured_mode.into())) {
+        log::warn!("[glyx] config renderMode: {e}");
+    }
+    let render_mode_config = parse_render_mode(&settings.string("render.mode"));
+    for (key, value) in [
+        ("labelCacheEntries", window.label_cache_entries),
+        ("canvasCacheMb", window.canvas_cache_mb),
+        ("maxFps", window.max_fps),
+        ("maxJsHeapMb", window.max_js_heap_mb),
+        ("canvas.bufferKB", window.canvas_buffer_kb),
+    ] {
+        if let Some(n) = value {
+            if let Err(e) = settings.apply_config(key, glyx_settings::Value::Int(n as i64)) {
+                log::warn!("[glyx] config {key}: {e}");
+            }
+        }
+    }
     // Canvas2D transport config — applied to each runtime after construction.
     let canvas_protocol  = window.canvas_protocol.clone();
-    let canvas_buffer_kb = window.canvas_buffer_kb.unwrap_or(256) as usize;
+    let canvas_buffer_kb = settings.int("canvas.bufferKB") as usize;
     // Compute V8 heap cap: explicit config wins; otherwise auto-calculate from
     // bundle size. V8-only — QuickJS has no isolate-heap-limit equivalent
     // wired up yet (its `new_with_ipc` takes no heap-cap argument), a known gap.
     #[cfg(feature = "v8")]
-    let heap_cap_mb: usize = match window.max_js_heap_mb {
-        Some(mb) => mb as usize,
-        None => {
+    let heap_cap_mb: usize = match settings.int("js.heapMb") {
+        mb if mb > 0 => mb as usize,
+        _ => {
             let bundle_bytes = (*js_src_arc).as_ref().map(|s| s.len()).unwrap_or(0);
             let is_dev = cfg!(feature = "dev");
             let cap = calc_heap_mb(bundle_bytes, is_dev);
@@ -1039,6 +1211,11 @@ pub fn run(mut config: AppConfig) -> bool {
             cap
         }
     };
+
+    // The shaped-label cache: pinned when the setting says so, otherwise it sizes itself (see `label_cache.rs`).
+    let label_cache_pinned = label_cache::pinned_entries(settings.int("render.labelCache"));
+    // The pixel cache for canvases repainted unchanged (see `canvas_cache.rs`): a byte budget, 0 = off.
+    let canvas_cache_budget = canvas_cache::CanvasPixelCache::budget_from_mb(settings.int("render.canvasCacheMb"));
 
     // Pre-init splash window sizing: mirror the main window's own configured
     // dimensions so the handoff feels seamless (same size, no visible
@@ -1066,19 +1243,24 @@ pub fn run(mut config: AppConfig) -> bool {
     #[cfg(feature = "dev")]
     let mut devtools_started = false;
 
+    startup_mark("core: entering the shell (window and event loop)");
     let restart = glyx_shell::run(window, move |event| {
+        {
+            static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !FIRST.swap(true, std::sync::atomic::Ordering::Relaxed) { startup_mark("core: first shell event"); }
+        }
         match event {
             // ── Pre-init splash window — paint it immediately, before any
             // GPU/JS setup for the real main window even starts. ──────────
             ShellEvent::SplashWindowReady { window } => {
-                match soft_present::SoftPresent::new(Arc::clone(&window), max_fps) {
+                match soft_present::SoftPresent::new(Arc::clone(&window)) {
                     Ok(mut sp) => {
                         let (w, h) = (sp.width(), sp.height());
                         if let Some(splash) = &mut main_splash_state {
                             let bg    = splash.background;
                             let scale = splash.image_scale;
                             let rgba  = composite_splash_frame(bg, splash.current_image(), scale, w, h);
-                            sp.present_rgba(&rgba, w, h, None);
+                            sp.present_rgba(&rgba, w, h, None, None);
                         }
                         pending_splash = Some((window, sp));
                     }
@@ -1087,23 +1269,22 @@ pub fn run(mut config: AppConfig) -> bool {
             }
             // ── Window ready — initialise per-window subsystems ──────────
             ShellEvent::WindowReady { window_handle, window, proxy: ev_proxy, #[cfg(feature = "a11y")] a11y_update } => {
+                startup_mark("core: window ready");
                 #[cfg(feature = "dev")]
                 if !devtools_started {
                     devtools_started = true;
                     devtools = devtools::Devtools::start_from_env(&tokio_handle, ev_proxy.clone());
                 }
                 // Resolve RenderMode → BackendKind.
-                // GLYX_CPU_RENDER=1 forces the cheapest CPU path (TinySkia) for
+                // The `render.cpuRender` setting (GLYX_CPU_RENDER=1) forces the cheapest CPU path (TinySkia) for
                 // CI, headless testing, or machines without a supported GPU.
-                let force_cpu = std::env::var("GLYX_CPU_RENDER")
-                    .map(|v| v.trim() == "1").unwrap_or(false);
+                let force_cpu = glyx_settings::global().bool("render.cpuRender");
                 // Probe the adapter tier WITHOUT creating a device/swapchain —
                 // if the backend resolves to TinySkia, we present via softbuffer
                 // and never initialise wgpu at all (saves ~20 MB private +
                 // ~47 MB GPU-shared on iGPUs where GPU memory is system RAM).
-                let (probe_tier, probe_name) =
-                    pollster::block_on(glyx_gpu::probe_adapter_info())
-                        .unwrap_or((glyx_gpu::GpuTier::None, "no adapter".into()));
+                let (probe_tier, probe_name) = gpu_probe::probe();
+                startup_mark("core: GPU adapter probe done");
                 let backend_kind = resolve_backend(render_mode_config, probe_tier, force_cpu);
                 // renderMode:'gpu' forced on a tier the 'auto' heuristic would have
                 // routed to TinySkia (integrated/virtual GPU, or no adapter) puts
@@ -1135,13 +1316,12 @@ pub fn run(mut config: AppConfig) -> bool {
                         probe_name,
                     );
                 }
-                // GLYX_NO_SOFT_PRESENT=1 keeps TinySkia on the wgpu present
+                // `render.softPresent` off (GLYX_NO_SOFT_PRESENT=1) keeps TinySkia on the wgpu present
                 // path (escape hatch while the software path is new).
-                let no_soft = std::env::var("GLYX_NO_SOFT_PRESENT")
-                    .map(|v| v.trim() == "1").unwrap_or(false);
+                let no_soft = !glyx_settings::global().bool("render.softPresent");
                 let (present, mut renderer) =
                     if matches!(backend_kind, BackendKind::TinySkia) && !no_soft {
-                        match soft_present::SoftPresent::new(Arc::clone(&window), max_fps) {
+                        match soft_present::SoftPresent::new(Arc::clone(&window)) {
                             Ok(sp) => {
                                 let size = window.inner_size();
                                 let r = AnyRenderer::TinySkia(
@@ -1263,6 +1443,7 @@ pub fn run(mut config: AppConfig) -> bool {
                     });
                 }
 
+                startup_mark("core: renderer and present ready");
                 // Construct the selected JsRuntime backend. Compile-time choice
                 // (see memory/backend-droppability-goals.md — picking one drops
                 // the other's dependency entirely, not a runtime toggle).
@@ -1344,6 +1525,7 @@ pub fn run(mut config: AppConfig) -> bool {
 
                 // Set up the Canvas2D binary command buffer (or mark json mode).
                 // No-op under quickjs (canvas bindings aren't ported yet).
+                startup_mark("core: JS runtime object created");
                 rt.init_canvas_buffers(&canvas_protocol, canvas_buffer_kb);
 
                 rt.register_extensions(&*extensions_arc);
@@ -1458,25 +1640,49 @@ pub fn run(mut config: AppConfig) -> bool {
                 // `dev`-only — write-only (and warns) otherwise.
                 #[cfg(feature = "dev")]
                 let mut initial_eval_error: Option<String> = None;
+                // Whether the app's first evaluation threw: an update on trial is not confirmed then (see update_guard).
+                let mut eval_failed = false;
                 // Lets the React host config keep what devtools needs (node →
                 // component names) only when a devtools server is running.
                 #[cfg(feature = "dev")]
                 if std::env::var_os("GLYX_DEVTOOLS_PORT").is_some() {
                     let _ = rt.eval("globalThis.__glyx_devtools = true;");
                 }
-                if let Some(ref js) = *js_src_arc {
+                startup_mark("core: JS runtime ready");
+                // A release build carries the app already compiled by this very runner (QuickJS bytecode, a V8 code cache): run
+                // that and skip the parse. If the runtime rejects it, the source is evaluated as before.
+                let mut ran_precompiled = false;
+                if let (Some(compiled), Some(js)) = ((*js_precompiled_arc).as_deref(), (*js_src_arc).as_deref()) {
+                    match rt.eval_precompiled(compiled, js) {
+                        Some(Ok(())) => {
+                            log::info!("Window {}: JS eval complete (precompiled).", window_handle);
+                            ran_precompiled = true;
+                        }
+                        Some(Err(e)) => log::warn!("Window {}: precompiled app rejected ({}); evaluating the source.", window_handle, e),
+                        None => {}
+                    }
+                }
+                if let (Some(js), false) = ((*js_src_arc).as_ref(), ran_precompiled) {
                     #[cfg(feature = "dev")]
                     let js = &*devtools::prepare_bundle(js);
                     match rt.eval(js) {
                         Ok(_)  => log::info!("Window {}: JS eval complete.", window_handle),
                         Err(e) => {
                             log::error!("Window {}: JS eval error: {}", window_handle, e);
+                            eval_failed = true;
                             #[cfg(feature = "dev")]
                             { initial_eval_error = Some(format!("Eval error: {}", e)); }
                         }
                     }
                 }
 
+                startup_mark("core: app evaluated");
+                // An update on trial (a staged bundle, a replaced executable) counts as good once the app has run clean for a while.
+                if !eval_failed {
+                    update_guard::confirm_healthy_soon();
+                }
+                // Startup is over: from here a startup-only setting refuses a runtime change (the settings read at startup have been read).
+                glyx_settings::global().finish_startup();
                 let win = window.clone();
                 let request_redraw: Arc<dyn Fn() + Send + Sync> =
                     Arc::new(move || win.request_redraw());
@@ -1514,6 +1720,7 @@ pub fn run(mut config: AppConfig) -> bool {
                     runtime:      rt,
                     layout_dirty:           true,
                     layout_structure_dirty: true,
+                    layout_removed:         Vec::new(),
                     resolved:               Vec::new(),
                     resolved_by_id:         std::collections::HashMap::new(),
                     z_order:                std::collections::HashMap::new(),
@@ -1533,7 +1740,10 @@ pub fn run(mut config: AppConfig) -> bool {
                     images_by_path: ByteBudgetImageCache::new(256 * 1024 * 1024),
                     image_cache_hits: 0,
                     image_cache_misses: 0,
-                    label_cache:  lru::LruCache::new(std::num::NonZeroUsize::new(256).unwrap()),
+                    canvas_pixels: canvas_cache::CanvasPixelCache::new(canvas_cache_budget),
+                    scroll_drawn: std::collections::HashMap::new(),
+                    frame_serial: 0,
+                    label_cache:  label_cache::LabelCache::new(label_cache_pinned),
                     cursor_x:     0.0,
                     cursor_y:     0.0,
                     drag_active:  false,
@@ -1592,7 +1802,6 @@ pub fn run(mut config: AppConfig) -> bool {
                     canvas3d_dirty:  std::collections::HashSet::new(),
                     #[cfg(feature = "canvas3d")]
                     renderer_3d:     None,
-                    #[cfg(feature = "camera")]
                     camera_streams:  std::collections::HashMap::new(),
                     video_streams:   std::collections::HashMap::new(),
                     #[cfg(feature = "webview")]
@@ -1618,6 +1827,7 @@ pub fn run(mut config: AppConfig) -> bool {
                     scrollbar_drag:  None,
                     dirty_nodes:              std::collections::HashSet::new(),
                     descendant_cascade_nodes: std::collections::HashSet::new(),
+                    layout_only_dirty:        std::collections::HashSet::new(),
                     dirty_subtrees:           std::collections::HashSet::new(),
                     prev_resolved:   std::collections::HashMap::new(),
                     prev_visual:     std::collections::HashMap::new(),
@@ -1646,6 +1856,10 @@ pub fn run(mut config: AppConfig) -> bool {
                     #[cfg(feature = "dev")]
                     overlay_was_drawn: false,
                     #[cfg(feature = "dev")]
+                    overlay_renderer: None,
+                    #[cfg(feature = "dev")]
+                    overlay_bbox: None,
+                    #[cfg(feature = "dev")]
                     frame_details: None,
                     #[cfg(feature = "dev")]
                     gpu_screenshot: None,
@@ -1669,6 +1883,9 @@ pub fn run(mut config: AppConfig) -> bool {
                             overlay_next_refresh:  Instant::now(),
                             overlay_next_redraw:    Instant::now(),
                             last_js_error:          initial_eval_error,
+                            error_dismissed:        None,
+                            error_view:             None,
+                            error_panel:            None,
                             startup_rss_bytes:      0,
                             startup_v8_total_bytes: 0,
                         })
@@ -1742,16 +1959,17 @@ pub fn run(mut config: AppConfig) -> bool {
 
                     // Scrollbar thumb drag
                     if let Some(ref drag) = s.scrollbar_drag {
-                        let cursor_y = y as f64;
-                        let mouse_delta = cursor_y - drag.start_mouse_y;
-                        let drag_range = drag.track_h - drag.thumb_h;
+                        let along = if drag.horizontal { x as f64 } else { y as f64 };
+                        let mouse_delta = along - drag.start_mouse;
+                        let drag_range = drag.track_len - drag.thumb_len;
                         if drag_range > 0.0 && drag.scroll_range > 0.0 {
                             let ratio = drag.scroll_range / drag_range;
-                            let new_scroll_y =
-                                (drag.start_scroll_y + mouse_delta * ratio).clamp(0.0, drag.scroll_range);
-                            s.runtime.push_event(InputEvent::ScrollbarDrag {
-                                node_id: drag.node_id,
-                                scroll_y: new_scroll_y as f32,
+                            let new_scroll =
+                                (drag.start_scroll + mouse_delta * ratio).clamp(0.0, drag.scroll_range) as f32;
+                            s.runtime.push_event(if drag.horizontal {
+                                InputEvent::ScrollbarDragX { node_id: drag.node_id, scroll_x: new_scroll }
+                            } else {
+                                InputEvent::ScrollbarDrag { node_id: drag.node_id, scroll_y: new_scroll }
                             });
                         }
                     }
@@ -1783,8 +2001,21 @@ pub fn run(mut config: AppConfig) -> bool {
                         }
                         return;
                     }
-                    // Matches JS clearing the ring on any click (events.js).
+                    // Matches JS clearing the ring on any click (events.ts).
                     if pressed { s.focus_visible = false; }
+                    // A click on the error overlay's panel opens the place the error names in the editor (the app does not see it).
+                    #[cfg(feature = "dev")]
+                    if button == 0 && pressed {
+                        if let Some(dev) = s.dev_mode.as_ref() {
+                            if let (Some(_), Some([px, py, pw, ph])) = (dev_mode::visible_error(dev), dev.error_panel) {
+                                let (cx, cy) = (s.cursor_x as f64, s.cursor_y as f64);
+                                if cx >= px && cx <= px + pw && cy >= py && cy <= py + ph {
+                                    dev_mode::open_error_in_editor(dev);
+                                    return;
+                                }
+                            }
+                        }
+                    }
                     // Native fallback close control (see CLOSE_BTN_SIZE doc)
                     // — only live when JS has never rendered anything, so it
                     // can never intercept a real app's own clicks.
@@ -1916,7 +2147,7 @@ pub fn run(mut config: AppConfig) -> bool {
                                     s.focused_node = target;
                                     s.window.set_ime_allowed(target.is_some());
                                     // Reuses the same event JS already handles for
-                                    // AT-driven focus moves (see events.js's
+                                    // AT-driven focus moves (see events.ts's
                                     // 'accessibilityFocus' case, which calls the JS
                                     // focus tracker's `setFocus` so onFocus/styling
                                     // fire) — Tab navigation needs identical JS-side
@@ -1936,9 +2167,22 @@ pub fn run(mut config: AppConfig) -> bool {
                         _ => {}
                     }
 
+                    // The error overlay takes Escape (dismiss) and Enter (open the place in the editor) while it is up, and the app
+                    // does not see them.
+                    #[cfg(feature = "dev")]
+                    let mut consumed_by_error_overlay = false;
                     #[cfg(feature = "dev")]
                     if let Some(dev) = s.dev_mode.as_mut() {
                         match key.as_str() {
+                            "Escape" if pressed && dev_mode::visible_error(dev).is_some() => {
+                                dev.error_dismissed = dev.last_js_error.clone();
+                                consumed_by_error_overlay = true;
+                                (s.request_redraw)();
+                            }
+                            "Enter" | "NumpadEnter" if pressed && dev_mode::visible_error(dev).is_some() => {
+                                dev_mode::open_error_in_editor(dev);
+                                consumed_by_error_overlay = true;
+                            }
                             "ControlLeft" | "ControlRight" => dev.ctrl_down = pressed,
                             "ShiftLeft" | "ShiftRight"     => dev.shift_down = pressed,
                             "KeyD" if pressed && dev.ctrl_down && dev.shift_down => {
@@ -1961,6 +2205,8 @@ pub fn run(mut config: AppConfig) -> bool {
                             _ => {}
                         }
                     }
+                    #[cfg(feature = "dev")]
+                    if consumed_by_error_overlay { return; }
                     s.runtime.push_event(InputEvent::KeyInput { key, text, pressed });
                 }
             }
@@ -2062,12 +2308,12 @@ pub fn run(mut config: AppConfig) -> bool {
             }
 
             // ── Scroll ────────────────────────────────────────────────────
-            ShellEvent::Scroll { window_handle, delta_y, precise } => {
+            ShellEvent::Scroll { window_handle, delta_x, delta_y, precise } => {
                 if let Some(s) = windows.get_mut(&window_handle) {
                     // The JS handler runs on the next frame, and React may commit
                     // the new offset a frame after that: hold across a few frames.
                     s.precise_scroll_frames = if precise { scene::PRECISE_SCROLL_FRAMES } else { 0 };
-                    s.runtime.push_event(InputEvent::Scroll { delta_y });
+                    s.runtime.push_event(InputEvent::Scroll { delta_x, delta_y });
                 }
             }
 
@@ -2077,12 +2323,16 @@ pub fn run(mut config: AppConfig) -> bool {
                 if let Some(d) = devtools.as_mut() { d.pump(&mut windows); }
             }
             ShellEvent::RedrawRequested { window_handle } => {
+                {
+                    static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !FIRST.swap(true, std::sync::atomic::Ordering::Relaxed) { startup_mark("core: first redraw requested"); }
+                }
                 #[cfg(feature = "dev")]
                 if let Some(d) = devtools.as_mut() { d.pump(&mut windows); }
                 let Some(s) = windows.get_mut(&window_handle) else { return };
 
                 #[cfg(feature = "dev")]
-                handle_dev_build_events(s);
+                handle_dev_build_events(s, window_handle);
 
                 // ── Perf: wall-clock frame time ───────────────────────────
                 let frame_start = Instant::now();
@@ -2196,13 +2446,12 @@ pub fn run(mut config: AppConfig) -> bool {
                 }
 
                 // 5a. Pull latest camera frames and dirty only the nodes displaying them.
-                #[cfg(feature = "camera")]
                 let mut updated_camera_handles: Vec<u32> = Vec::new();
-                #[cfg(feature = "camera")]
                 for (handle_id, stream) in s.camera_streams.iter_mut() {
                     if let Some((w, h, data)) = stream.frame_buf.lock().take() {
+                        // Shared with the camera thread's pool, which reuses the bytes once this image is replaced.
                         stream.latest_image = Some(peniko::ImageData {
-                            data: peniko::Blob::from(data),
+                            data: peniko::Blob::new(data),
                             format: peniko::ImageFormat::Rgba8,
                             alpha_type: peniko::ImageAlphaType::Alpha,
                             width: w, height: h,
@@ -2210,15 +2459,14 @@ pub fn run(mut config: AppConfig) -> bool {
                         updated_camera_handles.push(*handle_id);
                     }
                 }
-                #[cfg(not(feature = "camera"))]
-                let updated_camera_handles: Vec<u32> = Vec::new();
                 // 5b. Pull latest video frames and dirty only the nodes displaying them.
                 // Also drain video events into the runtime's video_events queue.
                 let mut updated_video_handles: Vec<u32> = Vec::new();
                 for (handle_id, stream) in s.video_streams.iter_mut() {
                     if let Some((w, h, data)) = stream.frame_buf.lock().take() {
+                        // The bytes are shared with the decode thread's pool, which reuses them once this image is replaced.
                         stream.latest_image = Some(peniko::ImageData {
-                            data: peniko::Blob::from(data),
+                            data: peniko::Blob::new(data),
                             format: peniko::ImageFormat::Rgba8,
                             alpha_type: peniko::ImageAlphaType::Alpha,
                             width: w, height: h,
@@ -2251,6 +2499,10 @@ pub fn run(mut config: AppConfig) -> bool {
                 // 5. Single layout pass.
                 let layout_start = Instant::now();
                 recompute_layout(s);
+                {
+                    static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !FIRST.swap(true, std::sync::atomic::Ordering::Relaxed) { startup_mark("core: first frame: layout done"); }
+                }
                 // Detect any position/size changes that cascaded out of layout and
                 // add them to dirty_nodes before building the dirty subtree set.
                 update_dirty_from_layout(s);
@@ -2339,18 +2591,32 @@ pub fn run(mut config: AppConfig) -> bool {
                 #[cfg(not(feature = "dev"))]
                 { s.idle_gate_frames = 0; }
 
+                // Dev overlays on the CPU renderer are drawn into their own layer and composited when the frame is presented, so
+                // they never decide whether the app is rendered; on the other renderers they are drawn into the app's frame.
+                #[cfg(feature = "dev")]
+                let overlay_layer = matches!(s.gpu, Present::Soft(_)) && matches!(s.renderer, glyx_renderer::AnyRenderer::TinySkia(_));
+                #[cfg(not(feature = "dev"))]
+                #[allow(unused_variables)]
+                let overlay_layer = false;
+
                 // Dev: compute whether a full render is actually required.
                 #[cfg(feature = "dev")]
                 let needs_full_render = {
+                    // The overlay's text only exists while the overlay is up (`draw_dev_overlay` returns
+                    // first otherwise), so a hidden overlay has no text to refresh: without this check its
+                    // empty line list read as "first draw" and every timer wake-up repainted the whole window.
                     let overlay_refresh_due = s.dev_mode.as_ref().map(|d| {
-                        d.overlay_lines.is_empty()                   // first overlay draw
-                        || Instant::now() >= d.overlay_next_refresh  // 250ms text refresh
-                        || d.last_js_error.is_some()                 // error banner active
+                        (d.overlay_visible
+                            && (d.overlay_lines.is_empty()               // first overlay draw
+                                || Instant::now() >= d.overlay_next_refresh)) // 250ms text refresh
+                        || dev_mode::visible_error(d).is_some()      // error banner active
                     }).unwrap_or(false);
-                    scene_needs_gpu || overlay_refresh_due
+                    scene_needs_gpu
                         // Devtools overlays draw on top of the scene: render
                         // while one is up, and once more after (to clear it).
-                        || s.devtools_highlight.is_some() || !s.flashes.is_empty() || s.overlay_was_drawn
+                        || (!overlay_layer
+                            && (overlay_refresh_due
+                                || s.devtools_highlight.is_some() || !s.flashes.is_empty() || s.overlay_was_drawn))
                 };
                 #[cfg(not(feature = "dev"))]
                 let _needs_full_render = true;
@@ -2414,12 +2680,20 @@ pub fn run(mut config: AppConfig) -> bool {
                 #[cfg(all(feature = "dev", not(target_os = "windows")))]
                 let direct2d_active = false;
 
+                // A 3D canvas is drawn onto the swapchain image after the scene, and the cached frame has none of it: re-blitting
+                // that frame on an overlay-timer tick made the 3D view vanish for that frame (it flickered in `glyx dev`).
+                #[cfg(all(feature = "dev", feature = "canvas3d"))]
+                let has_3d = !s.canvas3d_scenes.is_empty();
+                #[cfg(all(feature = "dev", not(feature = "canvas3d")))]
+                let has_3d = false;
                 #[cfg(feature = "dev")]
-                if !needs_full_render && !direct2d_active
+                if !needs_full_render && !direct2d_active && !has_3d
                     && (s.pipeline_cache_saved || !s.scene_cache.is_empty()) {
                     // Stamp last_frame_at so FPS reflects the visual refresh rate
                     // (~20fps from the overlay timer), not the full-render rate (~4fps).
                     s.perf.lock().last_frame_at = Some(frame_start);
+                    if overlay_layer { dev_mode::render_overlay_layer(s); }
+                    let overlay = dev_mode::overlay_pixels(&s.overlay_renderer, s.overlay_bbox);
                     match &mut s.gpu {
                         Present::Gpu(gpu) => {
                             let texture = texture.expect("wgpu path always acquires a texture");
@@ -2432,7 +2706,7 @@ pub fn run(mut config: AppConfig) -> bool {
                                 gpu.poll();
                             }
                         }
-                        Present::Soft(sp) => sp.re_present(),
+                        Present::Soft(sp) => sp.re_present(overlay),
                         #[cfg(target_os = "windows")]
                         Present::Direct2D(_) => unreachable!("excluded via direct2d_active guard above"),
                     }
@@ -2511,15 +2785,29 @@ pub fn run(mut config: AppConfig) -> bool {
                         (None, None)
                     };
 
-                let frame_damage: Option<Vec<damage_rects::Rect>> = {
+                // A frame that is only a scroll of one scroller is done by moving the last frame's rows and drawing just the exposed ones
+                // (see `scroll_blit`); anything it is not sure about falls through to the usual damage below.
+                let scroll_blit = if matches!(s.gpu, Present::Soft(_))
+                    && matches!(s.renderer, glyx_renderer::AnyRenderer::TinySkia(_))
+                    && !s.splash_state.as_ref().map_or(false, |sp| sp.is_visible())
+                {
+                    scroll_blit::detect(s, blink_changed)
+                } else {
+                    None
+                };
+
+                let frame_damage: Option<Vec<damage_rects::Rect>> = if let Some(b) = &scroll_blit {
+                    Some(b.damage.clone())
+                } else {
                     let soft = matches!(s.gpu, Present::Soft(_));
                     let splash_up = s.splash_state.as_ref().map_or(false, |sp| sp.is_visible());
                     #[cfg(feature = "dev")]
-                    let overlay_up = s.dev_mode.as_ref()
-                        .map_or(false, |d| d.overlay_visible || d.last_js_error.is_some())
-                        || s.devtools_highlight.is_some()
-                        || !s.flashes.is_empty()
-                        || s.overlay_was_drawn;
+                    let overlay_up = !overlay_layer
+                        && (s.dev_mode.as_ref()
+                            .map_or(false, |d| d.overlay_visible || dev_mode::visible_error(d).is_some())
+                            || s.devtools_highlight.is_some()
+                            || !s.flashes.is_empty()
+                            || s.overlay_was_drawn);
                     #[cfg(not(feature = "dev"))]
                     let overlay_up = false;
 
@@ -2579,11 +2867,17 @@ pub fn run(mut config: AppConfig) -> bool {
                 let mut present_ms = 0.0_f64;
                 let mut pace_ms = 0.0_f64;
 
+                {
+                    static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !FIRST.swap(true, std::sync::atomic::Ordering::Relaxed) { startup_mark("core: first frame: before drawing"); }
+                }
                 let mut frame = match (&s.renderer, &frame_damage) {
                     (glyx_renderer::AnyRenderer::TinySkia(_), Some(_)) => {
                         match &mut s.renderer {
-                            glyx_renderer::AnyRenderer::TinySkia(r) =>
-                                glyx_renderer::AnyFrame::TinySkia(r.begin_frame_damaged(frame_damage.as_deref())),
+                            glyx_renderer::AnyRenderer::TinySkia(r) => match (&scroll_blit, frame_damage.as_deref()) {
+                                (Some(b), Some(damage)) => glyx_renderer::AnyFrame::TinySkia(r.begin_frame_scrolled(damage, b.region, b.dy)),
+                                _ => glyx_renderer::AnyFrame::TinySkia(r.begin_frame_damaged(frame_damage.as_deref())),
+                            },
                             _ => unreachable!(),
                         }
                     }
@@ -2596,6 +2890,7 @@ pub fn run(mut config: AppConfig) -> bool {
                 let mut webview_overlays: Vec<(u32, f32, f32, f32, f32)> = Vec::new();
 
                 if let Some(root_id) = s.js_root {
+                    s.frame_serial += 1;
                     let mut render_ctx = RenderCtx {
                         nodes:             &s.js_nodes,
                         overrides:         &motion_overrides,
@@ -2605,13 +2900,16 @@ pub fn run(mut config: AppConfig) -> bool {
                         frame:             &mut frame,
                         text_sys:          &mut s.text_sys,
                         label_cache:       &mut s.label_cache,
+                        clips:             Vec::new(),
                         canvas_cmds:       &s.canvas_cmds,
                         canvas_anim:       &canvas_anim,
+                        canvas_pixels:     &mut s.canvas_pixels,
+                        scroll_drawn:      &mut s.scroll_drawn,
+                        frame_serial:      s.frame_serial,
                         #[cfg(feature = "canvas3d")]
                         canvas3d_overlays: &mut canvas3d_overlays,
                         #[cfg(feature = "webview")]
                         webview_overlays: &mut webview_overlays,
-                        #[cfg(feature = "camera")]
                         camera_streams:    &s.camera_streams,
                         video_streams:     &s.video_streams,
                         cursor_blink_on:   s.cursor_blink_on,
@@ -2625,7 +2923,7 @@ pub fn run(mut config: AppConfig) -> bool {
                         win_w: s.gpu.width()  as f64,
                         win_h: s.gpu.height() as f64,
                     };
-                    render_subtree(root_id, 0.0, 1.0, &mut render_ctx);
+                    render_subtree(root_id, 0.0, 0.0, 1.0, &mut render_ctx);
                 } else if !s.decorations {
                     // JS never produced a scene (crashed / failed to eval)
                     // and there's no OS titlebar to fall back on — the
@@ -2786,16 +3084,16 @@ pub fn run(mut config: AppConfig) -> bool {
                     }
                 }
 
+                // The other renderers draw the overlays into the app's own frame; the CPU renderer's are in a layer of their
+                // own, rendered just before the frame is presented (`render_overlay_layer`).
                 #[cfg(feature = "dev")]
-                draw_dev_overlay(s, &mut frame);
-
-                #[cfg(feature = "dev")]
-                draw_error_overlay(s, &mut frame);
-
-                #[cfg(feature = "dev")]
-                {
+                if !overlay_layer {
+                    draw_dev_overlay(s, &mut frame);
+                    draw_error_overlay(s, &mut frame);
                     dev_mode::draw_devtools_highlight(s, &mut frame);
                     s.overlay_was_drawn = s.devtools_highlight.is_some() || !s.flashes.is_empty();
+                } else {
+                    s.overlay_was_drawn = false;
                 }
 
                 // (overlay timer reschedule moved to before the blit-only fast path above)
@@ -2815,7 +3113,7 @@ pub fn run(mut config: AppConfig) -> bool {
                     } else if s.gpu_was_upgraded && matches!(s.gpu, Present::Gpu(_)) {
                         let last = s.canvas3d_last_used.unwrap_or(frame_start);
                         if last.elapsed() >= IDLE_3D {
-                            match soft_present::SoftPresent::new(Arc::clone(&s.window), max_fps) {
+                            match soft_present::SoftPresent::new(Arc::clone(&s.window)) {
                                 Ok(sp) => {
                                     log::info!(
                                         "Canvas3D idle for 60 s — releasing wgpu, \
@@ -2960,7 +3258,17 @@ pub fn run(mut config: AppConfig) -> bool {
                     s.canvas3d_last_used = Some(Instant::now());
                 }
 
+                {
+                    static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !FIRST.swap(true, std::sync::atomic::Ordering::Relaxed) { startup_mark("core: first frame: drawn, presenting"); }
+                }
                 let gpu_start = Instant::now();
+                #[cfg(feature = "dev")]
+                if overlay_layer { dev_mode::render_overlay_layer(s); }
+                #[cfg(feature = "dev")]
+                let overlay = dev_mode::overlay_pixels(&s.overlay_renderer, s.overlay_bbox);
+                #[cfg(not(feature = "dev"))]
+                let overlay: Option<soft_present::OverlayPixels> = None;
                 match &mut s.gpu {
                     Present::Gpu(gpu) => {
                         let texture = texture.expect("wgpu path always acquires a texture");
@@ -3062,7 +3370,7 @@ pub fn run(mut config: AppConfig) -> bool {
                              glyx_renderer::AnyFrame::TinySkia(f)) => {
                                 r.finish_frame_soft(f, |rgba, w, h, damage| {
                                     let t = Instant::now();
-                                    sp.present_rgba(rgba, w, h, damage);
+                                    sp.present_rgba(rgba, w, h, damage, overlay);
                                     pace_ms = sp.last_pace_ms();
                                     present_ms = (t.elapsed().as_secs_f64() * 1000.0 - pace_ms).max(0.0);
                                 });
@@ -3180,7 +3488,9 @@ pub fn run(mut config: AppConfig) -> bool {
                 // Update prev_resolved/prev_visual snapshots and clear per-frame dirty sets.
                 scene::record_visual_bounds(s, &motion_overrides);
                 snapshot_resolved(s);
+                s.label_cache.end_frame();
                 s.dirty_nodes.clear();
+                s.layout_only_dirty.clear();
                 s.dirty_subtrees.clear();
 
                 // Rotate scene cache: scene_cache_new becomes the cache for the
@@ -3193,6 +3503,10 @@ pub fn run(mut config: AppConfig) -> bool {
                 s.boundary_scene_cache_new.clear();
 
                 let gpu_time_ms = gpu_start.elapsed().as_secs_f64() * 1000.0;
+                {
+                    static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !FIRST.swap(true, std::sync::atomic::Ordering::Relaxed) { startup_mark("core: first frame rendered and presented"); }
+                }
 
                 // Record perf sample (skips the first frame where frame_time_ms = 0).
                 let (frame_time_ms, js_time_ms, layout_time_ms) = perf_snapshot_pre;
@@ -3314,6 +3628,7 @@ pub fn run(mut config: AppConfig) -> bool {
                     // from disk on restore (fast; atlas re-upload is the slow part,
                     // and that cost is paid anyway after trim_resources clears GPU buffers).
                     s.images_by_path.clear();
+                    s.canvas_pixels.clear();
                     log::debug!("Window {window_handle} occluded — GPU buffer pool + image CPU cache released.");
                 }
             }
@@ -3330,6 +3645,7 @@ pub fn run(mut config: AppConfig) -> bool {
                 for s in windows.values_mut() {
                     s.runtime.gc_hint();
                     s.renderer.trim_resources();
+                    s.canvas_pixels.clear();
                     shrink_oversized_collections(s);
                 }
                 extern "C" { fn mi_collect(force: bool); }
@@ -3345,6 +3661,8 @@ pub fn run(mut config: AppConfig) -> bool {
                 if let Some(s) = windows.get(&window_handle) {
                     s.runtime.shutdown_db_pools();
                 }
+                // File streams the window opened and left open: release the files (a writer still writes what it had queued).
+                glyx_runtime::close_window_streams(window_handle);
                 // Free the dedupe slot so the window can be reopened.
                 glyx_runtime::window_registry_remove(window_handle);
                 windows.remove(&window_handle);
@@ -3361,6 +3679,33 @@ mod tests {
     use super::*;
     use glyx_gpu::GpuTier;
     use glyx_security::Capabilities;
+
+    /// What one cached label costs in memory, measured as the growth of the process's private working set
+    /// while holding many shaped labels (the allocator keeps freed pages, so only growth is meaningful).
+    /// Sets the byte budget of the automatic label-cache size. Run by hand:
+    ///   cargo test -p glyx-core --release -- --ignored --nocapture bench_label_memory
+    #[test]
+    #[ignore]
+    #[cfg(feature = "dev")]
+    fn bench_label_memory() {
+        let mut ts = TextSystem::new();
+        // Warm the font system and the allocator so the first label's one-off costs are not counted.
+        let mut warm = Vec::new();
+        for i in 0..2000 { warm.push(CachedLabel::new(&mut ts, &format!("warm {i}"), 13.0, f32::MAX, [0; 4], false, false, None)); }
+        drop(warm);
+        for (name, make) in [
+            ("short (about 13 chars)", (|i: usize| format!("user{i}@x.com")) as fn(usize) -> String),
+            ("medium (about 45 chars)", |i: usize| format!("The quick brown fox {i} jumps over the lazy dog")),
+        ] {
+            let n = 20_000;
+            let before = crate::devtools::private_working_set().unwrap_or(0);
+            let mut held = Vec::with_capacity(n);
+            for i in 0..n { held.push(CachedLabel::new(&mut ts, &make(i), 13.0, f32::MAX, [0; 4], false, false, None)); }
+            let after = crate::devtools::private_working_set().unwrap_or(0);
+            println!("label memory, {name}: {:.0} bytes per label ({n} labels held, {} KB growth)", (after.saturating_sub(before)) as f64 / n as f64, after.saturating_sub(before) / 1024);
+            drop(held);
+        }
+    }
 
     // ── Backend selection (renderMode + GPU tier → concrete backend) ──────────
 
@@ -3484,6 +3829,32 @@ mod tests {
     }
 
     #[test]
+    fn the_settings_block_decides_what_javascript_may_change() {
+        use glyx_settings::{Caller, SetError, Settings, Value};
+        let on = |json: &str| {
+            let settings = Settings::new(glyx_settings::defs::DEFS, &|_| None);
+            if let Some(block) = serde_json::from_str::<config::GlyxConfigFile>(json).unwrap().settings {
+                config::apply_settings_config(&block, &settings);
+            }
+            settings
+        };
+        let reduce = || Value::Str("on".into());
+        // No block, or one that does not allow it: JavaScript is locked out.
+        for json in ["{}", r#"{ "settings": {} }"#, r#"{ "settings": { "allowJsChanges": false } }"#] {
+            assert_eq!(on(json).set("motion.reduce", reduce(), Caller::App), Err(SetError::AppLocked), "{json}");
+        }
+        // Allowed: the one setting marked for apps changes; a developer setting still does not.
+        let s = on(r#"{ "settings": { "allowJsChanges": true } }"#);
+        assert!(s.set("motion.reduce", reduce(), Caller::App).is_ok());
+        assert_eq!(s.set("render.labelCache", Value::Int(4096), Caller::App), Err(SetError::NotAllowed));
+        // A lock beats the allowance and holds against DevTools too; an unknown name is ignored.
+        let s = on(r#"{ "settings": { "allowJsChanges": true, "lock": ["motion.reduce", "no.such.setting"] } }"#);
+        assert_eq!(s.set("motion.reduce", reduce(), Caller::App), Err(SetError::Locked));
+        assert_eq!(s.set("motion.reduce", reduce(), Caller::DevTools), Err(SetError::Locked));
+        assert!(s.set("render.labelCache", Value::Int(4096), Caller::DevTools).is_ok());
+    }
+
+    #[test]
     fn config_max_fps_is_optional_and_clamped() {
         let (cfg, _) = apply(r#"{ "window": { "maxFps": 60 } }"#);
         assert_eq!(cfg.max_fps, Some(60));
@@ -3491,6 +3862,21 @@ mod tests {
         assert_eq!(cfg.max_fps, Some(15));
         let (cfg, _) = apply(r#"{ "window": {} }"#);
         assert_eq!(cfg.max_fps, None);
+    }
+
+    #[test]
+    #[cfg(feature = "v8")]
+    fn dev_heap_cap_leaves_room_for_a_hot_reload_to_double_the_live_heap() {
+        use crate::config::calc_heap_mb;
+        const MB: usize = 1024 * 1024;
+        // A small bundle: the production cap stays tight, dev gets the 128 MB floor.
+        assert_eq!(calc_heap_mb(MB, false), 24);
+        assert_eq!(calc_heap_mb(MB, true), 128);
+        // The 3.24 MB big-table bundle that overflowed at 38 MB on reload.
+        assert_eq!(calc_heap_mb(3 * MB + MB / 4, false), 39);
+        assert_eq!(calc_heap_mb(3 * MB + MB / 4, true), 128);
+        // Large bundles scale, and nothing passes the 512 MB ceiling.
+        assert_eq!(calc_heap_mb(20 * MB, true), 512);
     }
 
     #[test]

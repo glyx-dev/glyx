@@ -18,7 +18,7 @@
 //! Every vtable starts with a `version: u32` field. Loaders reject modules
 //! whose version is outside the supported range (`ABI_VERSION_MIN..=ABI_VERSION`).
 
-pub const ABI_VERSION:     u32 = 1;
+pub const ABI_VERSION:     u32 = 3;
 pub const ABI_VERSION_MIN: u32 = 1;
 
 // ── Audio ─────────────────────────────────────────────────────────────────────
@@ -142,6 +142,40 @@ pub struct AiCap {
     pub unload: unsafe extern "C" fn(kind: u8),
 
     pub shutdown: unsafe extern "C" fn(),
+
+    // ── Added in ABI 3 ── a module built against ABI 2 has no memory behind these two fields: read them only when `version >= 3`
+    // (see `AiCap::has_streaming`).
+
+    /// Generate text and hand it over piece by piece: `on_text(user, ptr, len)` is called with each piece (valid UTF-8, never half a
+    /// character) as soon as it is complete, and returns non-zero to stop the generation. `opts_json` is as for `generate`. Returns 0
+    /// on success (including a stop requested by `on_text`); on failure writes the reason to `err_buf` and returns non-zero.
+    pub generate_stream: unsafe extern "C" fn(
+        prompt:        *const u8,
+        prompt_len:    usize,
+        opts_json:     *const u8,
+        opts_json_len: usize,
+        on_text:       unsafe extern "C" fn(user: *mut core::ffi::c_void, text: *const u8, len: usize) -> i32,
+        user:          *mut core::ffi::c_void,
+        err_buf:       *mut u8,
+        err_len:       *mut usize,
+        err_cap:       usize,
+    ) -> i32,
+
+    /// Like `transcribe`, with `opts_json` (`{ language? }`: an ISO 639-1 code, empty or absent to detect it).
+    pub transcribe_opts: unsafe extern "C" fn(
+        audio_path:     *const u8,
+        audio_path_len: usize,
+        opts_json:      *const u8,
+        opts_json_len:  usize,
+        out_buf:        *mut u8,
+        out_len:        *mut usize,
+        buf_cap:        usize,
+    ) -> i32,
+}
+
+impl AiCap {
+    /// Whether this module has `generate_stream` and `transcribe_opts` (ABI 3 and later).
+    pub fn has_streaming(&self) -> bool { self.version >= 3 }
 }
 
 // ── Camera ────────────────────────────────────────────────────────────────────
@@ -185,6 +219,25 @@ pub struct CameraCap {
     ) -> i32,
 
     pub shutdown: unsafe extern "C" fn(),
+
+    // ── Added in ABI version 2 (a vtable whose `version` is 1 ends at `shutdown`: do not read these) ──
+
+    /// Like `open`, with a hint of the size (in pixels) the preview will be shown at, so the camera can be asked for a stream that
+    /// size instead of its largest (`0, 0`: no hint). Returns a non-zero handle, or 0 on error.
+    pub open_sized: unsafe extern "C" fn(index: u32, hint_w: u32, hint_h: u32) -> u32,
+
+    /// Copy the newest frame of `handle` as top-down RGBA into `out_buf` when it is newer than `*seq`, and set `*seq` to its number.
+    /// Returns the bytes written (`w * h * 4`), or 0 when there is no newer frame, or `out_buf` (`buf_cap` bytes) is too small for it:
+    /// `*out_w` and `*out_h` are set to the newest frame's size in either case once there is one, so the caller can size a buffer and ask
+    /// again. The frame is a copy: the camera keeps nothing of the caller's.
+    pub frame: unsafe extern "C" fn(
+        handle:  u32,
+        out_buf: *mut u8,
+        buf_cap: usize,
+        out_w:   *mut u32,
+        out_h:   *mut u32,
+        seq:     *mut u64,
+    ) -> usize,
 }
 
 // ── Gamepad ───────────────────────────────────────────────────────────────────

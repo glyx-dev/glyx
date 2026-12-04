@@ -129,6 +129,228 @@ impl TextAlign {
     }
 }
 
+/// The font stack text uses when a node names no family: the first of these that exists on the platform, then the emoji and symbol fonts
+/// as fallbacks, then the platform's own sans-serif.
+///   Windows → Segoe UI, macOS → Helvetica Neue (SF), Linux → DejaVu Sans.
+pub const DEFAULT_FONT_STACK: &str = "Segoe UI, Helvetica Neue, DejaVu Sans, Segoe UI Emoji, Segoe UI Symbol, sans-serif";
+
+/// The fonts that draw an emoji sequence whose cluster carries U+FE0F (emoji presentation): Windows, macOS, then Linux.
+const EMOJI_FONT_STACK: &str = "Segoe UI Emoji, Apple Color Emoji, Noto Color Emoji, Segoe UI Symbol, sans-serif";
+
+/// Byte ranges of the clusters in `text` that ask for emoji presentation: a character followed by U+FE0F, and a keycap's closing U+20E3.
+///
+/// Parley chooses one font for a whole cluster, and the first font of the stack (Segoe UI and its kind) has no glyph for U+FE0F, so a red
+/// heart typed the usual way (U+2764 U+FE0F) came out as a missing-glyph box. The cluster is given the emoji fonts first instead. A range
+/// is a style on the same bytes, so the text, its byte offsets and the caret positions that JavaScript computes are not touched.
+fn emoji_presentation_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    const VS16: char = '\u{FE0F}';
+    const KEYCAP: char = '\u{20E3}';
+    if !text.contains(VS16) { return Vec::new(); }
+    let mut out = Vec::new();
+    let mut prev: Option<(usize, char)> = None;
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if c == VS16 {
+            if let Some((start, _)) = prev {
+                let mut end = i + c.len_utf8();
+                if let Some(&(j, k)) = chars.peek() {
+                    if k == KEYCAP { end = j + k.len_utf8(); chars.next(); }
+                }
+                out.push(start..end);
+            }
+            prev = None;
+        } else {
+            prev = Some((i, c));
+        }
+    }
+    out
+}
+
+/// Apply [`emoji_presentation_ranges`] to a layout builder.
+fn push_emoji_presentation(builder: &mut parley::RangedBuilder<'_, ()>, text: &str) {
+    for range in emoji_presentation_ranges(text) {
+        builder.push(StyleProperty::FontFamily(FontFamily::Source(std::borrow::Cow::Borrowed(EMOJI_FONT_STACK))), range);
+    }
+}
+
+/// A font file the app ships and the family name it asked for, if it gave one.
+type AppFont = (std::path::PathBuf, Option<String>);
+
+fn app_fonts() -> &'static std::sync::Mutex<Vec<AppFont>> {
+    static F: std::sync::OnceLock<std::sync::Mutex<Vec<AppFont>>> = std::sync::OnceLock::new();
+    F.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// The font files the app ships, from the `fonts` list in its config, each with an optional family name to register it under (instead of
+/// the name inside the file, so `fontFamily: 'Brand'` can name `Inter-Regular.ttf`). Call it before the first [`TextSystem`] is made
+/// (every one made after it registers them). A file that cannot be read is logged and skipped.
+pub fn set_app_fonts(fonts: Vec<(std::path::PathBuf, Option<String>)>) {
+    *app_fonts().lock().unwrap() = fonts;
+}
+
+/// The font a node asked for with `fontFamily`, `fontVariationSettings`, `fontFeatureSettings` and a numeric `fontWeight`, as one small
+/// number a text style can carry and a cache key can hash. `0` is the default stack with nothing else asked. See [`font_id`] and
+/// [`family_id`].
+pub type FamilyId = u16;
+
+/// The most distinct fonts (family, variation settings, feature settings and weight together) an app can use; the rest fall back to the default stack
+/// (and a warning is logged once). Each costs a few short strings, about 300 bytes, so the bound is a guard against an app that builds them from
+/// data. It was 64, which family x axes x features x weight can reach by combination in an app with a font menu and feature presets.
+const MAX_FAMILIES: usize = 256;
+
+/// What one id stands for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FontSpec {
+    /// The full family stack: what was asked for, then the default stack. Leaked once each (bounded by `MAX_FAMILIES`) so shaping can
+    /// hold them without copying.
+    stack:      &'static str,
+    /// `font-variation-settings` source (`"'wght' 650, 'wdth' 80"`), when asked for.
+    variations: Option<&'static str>,
+    /// `font-feature-settings` source (`"'liga' 0, 'tnum' 1"`), when asked for.
+    features:   Option<&'static str>,
+    /// A weight other than regular and bold (those keep the `bold` flag): 100 to 1000.
+    weight:     Option<f32>,
+    /// The variable-font axes this font asks for as `'tag' value` pairs, later ones overriding earlier: the weight (as `'wght'`) then the
+    /// variation settings. For a backend that sets axes itself (Direct2D) rather than from the layout's normalized coordinates.
+    axes:       Option<&'static str>,
+}
+
+type FontKey = (String, String, u16, String);
+
+struct Families {
+    /// (family css, variation css, weight, feature css) → id.
+    by_key: std::collections::HashMap<FontKey, FamilyId>,
+    /// The same answers by a hash of the request, checked against the stored key: a repeat is found without building the key (four
+    /// strings) first. Text nodes ask on every frame, so the repeat is the case that has to be free.
+    hot: std::collections::HashMap<u64, (FamilyId, Box<FontKey>)>,
+    /// id - 1 → the spec.
+    specs: Vec<FontSpec>,
+}
+
+fn families() -> &'static std::sync::Mutex<Families> {
+    static F: std::sync::OnceLock<std::sync::Mutex<Families>> = std::sync::OnceLock::new();
+    F.get_or_init(|| std::sync::Mutex::new(Families { by_key: std::collections::HashMap::new(), hot: std::collections::HashMap::new(), specs: Vec::new() }))
+}
+
+fn key_hash(family: &str, variations: &str, weight: u16, features: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    family.hash(&mut h);
+    variations.hash(&mut h);
+    weight.hash(&mut h);
+    features.hash(&mut h);
+    h.finish()
+}
+
+/// The names a CSS-like `fontFamily` list asks for, with the generic names turned into the fonts each platform has for them.
+fn expand_family_list(css: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for raw in css.split(',') {
+        let name = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+        if name.is_empty() { continue; }
+        match name.to_ascii_lowercase().as_str() {
+            "monospace" | "ui-monospace" => out.push("Cascadia Mono, Consolas, SF Mono, Menlo, DejaVu Sans Mono, Liberation Mono, monospace".into()),
+            "serif" | "ui-serif" => out.push("Georgia, Times New Roman, Cambria, Liberation Serif, serif".into()),
+            // The default stack is already sans-serif: nothing to add before it.
+            "sans-serif" | "system-ui" | "ui-sans-serif" | "-apple-system" => {}
+            _ => out.push(name.to_string()),
+        }
+    }
+    out.join(", ")
+}
+
+/// The id for a `fontFamily` value (`"Inter"`, `"Cascadia Mono, monospace"`, `"serif"`), `0` for none or for the default sans. The same text
+/// always gives the same id. Cheap enough to call when a node's props are set; not meant for every frame.
+pub fn family_id(css: &str) -> FamilyId {
+    font_id(Some(css), None, None)
+}
+
+/// A numeric `fontWeight` that is neither regular nor bold (which the `bold` flag already says): `300`, `"500"`, `"850"`. `None` for the rest.
+pub fn weight_override(weight: Option<&str>) -> Option<u16> {
+    let n: f32 = weight?.trim().parse().ok()?;
+    let n = n.round();
+    if !(1.0..=1000.0).contains(&n) || n == 400.0 || n == 700.0 { return None; }
+    Some(n as u16)
+}
+
+/// The id for a font: a `fontFamily` list, `fontVariationSettings` (CSS source, such as `"'wght' 650, 'wdth' 80"`: the axes of a variable
+/// font) and a numeric `fontWeight` (see [`weight_override`]). `0` when none of them asks for anything. The same inputs always give the same
+/// id. Cheap enough to call when a node's props are set; not meant for every frame.
+pub fn font_id(family: Option<&str>, variations: Option<&str>, weight: Option<&str>) -> FamilyId {
+    font_id_with_features(family, variations, weight, None)
+}
+
+/// [`font_id`] with `fontFeatureSettings` too: CSS source such as `"'liga' 0, 'tnum' 1, 'smcp' 1, 'ss01' 1"` (ligatures, tabular
+/// figures, small caps, stylistic sets). Features are applied by the shaper, so they must be part of the id: measure, draw and hit-test
+/// then shape with the same font, as they already do for the family, the axes and the weight.
+pub fn font_id_with_features(
+    family: Option<&str>,
+    variations: Option<&str>,
+    weight: Option<&str>,
+    features: Option<&str>,
+) -> FamilyId {
+    let family = family.map(str::trim).unwrap_or("");
+    let variations = variations.map(str::trim).filter(|v| !v.is_empty() && *v != "normal").unwrap_or("");
+    let features = features.map(str::trim).filter(|v| !v.is_empty() && *v != "normal").unwrap_or("");
+    let weight = weight_override(weight);
+    if family.is_empty() && variations.is_empty() && features.is_empty() && weight.is_none() { return 0; }
+    let w = weight.unwrap_or(0);
+    let hash = key_hash(family, variations, w, features);
+    let mut f = families().lock().unwrap();
+    if let Some((id, k)) = f.hot.get(&hash) {
+        if k.0 == family && k.1 == variations && k.2 == w && k.3 == features { return *id; }
+    }
+    let key = (family.to_string(), variations.to_string(), w, features.to_string());
+    if let Some(&id) = f.by_key.get(&key) {
+        f.hot.entry(hash).or_insert_with(|| (id, Box::new(key)));
+        return id;
+    }
+    if f.specs.len() >= MAX_FAMILIES {
+        // Not silent: a text node that gets the default font here would otherwise look like a font that failed to load.
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::warn!("glyx-text: more than {MAX_FAMILIES} different fonts (family, axes, features and weight together) are in use; the rest draw in the default font");
+        }
+        return 0;
+    }
+    let asked = expand_family_list(family);
+    let stack: &'static str = if asked.is_empty() { DEFAULT_FONT_STACK } else { Box::leak(format!("{asked}, {DEFAULT_FONT_STACK}").into_boxed_str()) };
+    let axes = match (weight, variations.is_empty()) {
+        (None, true) => None,
+        (None, false) => Some(variations.to_string()),
+        (Some(w), true) => Some(format!("'wght' {w}")),
+        (Some(w), false) => Some(format!("'wght' {w}, {variations}")),
+    };
+    let spec = FontSpec {
+        stack,
+        variations: (!variations.is_empty()).then(|| &*Box::leak(variations.to_string().into_boxed_str())),
+        features: (!features.is_empty()).then(|| &*Box::leak(features.to_string().into_boxed_str())),
+        weight: weight.map(f32::from),
+        axes: axes.map(|a| &*Box::leak(a.into_boxed_str())),
+    };
+    // Only a plain default-sans request is the default font; anything else gets its own id.
+    if asked.is_empty() && spec.variations.is_none() && spec.features.is_none() && spec.weight.is_none() {
+        f.hot.entry(hash).or_insert_with(|| (0, Box::new(key.clone())));
+        f.by_key.insert(key, 0);
+        return 0;
+    }
+    f.specs.push(spec);
+    let id = f.specs.len() as FamilyId;
+    f.hot.entry(hash).or_insert_with(|| (id, Box::new(key.clone())));
+    f.by_key.insert(key, id);
+    id
+}
+
+fn font_spec(id: FamilyId) -> Option<FontSpec> {
+    if id == 0 { return None; }
+    families().lock().unwrap().specs.get(id as usize - 1).copied()
+}
+
+/// The font stack for an id from [`font_id`] (the default stack for `0` or an unknown id).
+pub fn family_stack(id: FamilyId) -> &'static str {
+    font_spec(id).map_or(DEFAULT_FONT_STACK, |s| s.stack)
+}
+
 /// Everything that affects how a string is SHAPED (glyph widths, wraps,
 /// line spacing). Two layouts shaped with equal `TextStyle` and wrap width
 /// are identical.
@@ -139,11 +361,13 @@ pub struct TextStyle {
     pub italic:      bool,
     /// Absolute line height in px; `None` = the font's own metrics.
     pub line_height: Option<f32>,
+    /// The `fontFamily` the node asked for ([`family_id`]); `0` = the default stack.
+    pub family:      FamilyId,
 }
 
 impl TextStyle {
     pub fn new(font_size: f32) -> Self {
-        Self { font_size, bold: false, italic: false, line_height: None }
+        Self { font_size, bold: false, italic: false, line_height: None, family: 0 }
     }
 }
 
@@ -223,11 +447,20 @@ pub struct TextSystem {
     layout_cx: LayoutContext<()>,
     /// `ellipsize` results by (text hash, size, width, bold, italic): the
     /// renderer asks every frame, the answer only changes with the inputs.
-    ellipsis_cache: std::collections::HashMap<(u64, u32, u32, bool, bool), Option<String>>,
+    ellipsis_cache: std::collections::HashMap<(u64, u32, u32, bool, bool, FamilyId), Option<String>>,
 }
 
 impl TextSystem {
     pub fn new() -> Self {
+        let t0 = std::time::Instant::now();
+        let ts = Self::new_untimed();
+        if std::env::var_os("GLYX_STARTUP_TRACE").is_some() {
+            eprintln!("[startup]           TextSystem::new took {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        ts
+    }
+
+    fn new_untimed() -> Self {
         let mut font_cx = FontContext::new();
 
         // ── Platform font registration ─────────────────────────────────────
@@ -259,9 +492,9 @@ impl TextSystem {
                         // observed to silently no-op (StyleProperty::FontStyle
                         // request had no visible effect) — a registered italic
                         // face is the reliable path. seguiemj/seguisym cost
-                        // ~40 MB of RAM; set GLYX_NO_EMOJI_FONT=1 to skip them
-                        // in memory-critical apps.
-                        let no_emoji = std::env::var("GLYX_NO_EMOJI_FONT").ok().as_deref() == Some("1");
+                        // ~40 MB of RAM; turn the `text.emojiFont` setting off
+                        // (GLYX_NO_EMOJI_FONT=1) to skip them in memory-critical apps.
+                        let no_emoji = !glyx_settings::global().bool("text.emojiFont");
                         let wanted = matches!(name.as_str(),
                             "segoeui.ttf" | "segoeuib.ttf" | "seguisb.ttf" |
                             "segoeuii.ttf" | "segoeuiz.ttf"
@@ -323,6 +556,14 @@ impl TextSystem {
             log::info!("glyx-text: registered {} fonts from Linux font dirs", count);
         }
 
+        // The fonts the app ships (`fonts` in glyx.config): registered after the platform's, under the family names inside the files, so
+        // `fontFamily: 'Inter'` finds them. Mapped from the file, so only the pages that are drawn are read.
+        for (path, alias) in app_fonts().lock().unwrap().iter() {
+            if !register_font_file_as(&mut font_cx, path, alias.as_deref()) {
+                log::warn!("glyx-text: could not load the font file {}", path.display());
+            }
+        }
+
         Self {
             font_cx,
             layout_cx: LayoutContext::new(),
@@ -354,14 +595,15 @@ impl TextSystem {
         // The trailing "sans-serif" is a Parley generic that triggers its own
         // platform font-selection heuristic if none of the named fonts match.
         builder.push_default(StyleProperty::FontFamily(FontFamily::Source(
-            std::borrow::Cow::Borrowed("Segoe UI, Helvetica Neue, DejaVu Sans, Segoe UI Emoji, Segoe UI Symbol, sans-serif"),
+            std::borrow::Cow::Borrowed(DEFAULT_FONT_STACK),
         )));
+        push_emoji_presentation(&mut builder, text);
 
         let mut layout = builder.build(text);
         layout.break_all_lines(Some(max_width));
         layout.align(alignment, AlignmentOptions::default());
 
-        TextLayout { inner: layout }
+        TextLayout { inner: layout, variations: None }
     }
 
     /// Shape a single-line label at the given size.  No wrapping.
@@ -393,11 +635,39 @@ impl TextSystem {
         italic:      bool,
         line_height: Option<f32>,
     ) -> TextLayout {
+        self.styled_label_in(text, font_size, max_width, bold, italic, line_height, 0)
+    }
+
+    /// [`styled_label`](Self::styled_label) in a font family from [`family_id`] (`0` = the default stack).
+    #[allow(clippy::too_many_arguments)]
+    pub fn styled_label_in(
+        &mut self,
+        text:        &str,
+        font_size:   f32,
+        max_width:   f32,
+        bold:        bool,
+        italic:      bool,
+        line_height: Option<f32>,
+        family:      FamilyId,
+    ) -> TextLayout {
         use parley::style::{FontStyle, LineHeight};
-        let weight = if bold { FontWeight::BOLD } else { FontWeight::NORMAL };
+        let spec = font_spec(family);
+        let weight = match spec.and_then(|s| s.weight) {
+            Some(w) => FontWeight::new(w),
+            None if bold => FontWeight::BOLD,
+            None => FontWeight::NORMAL,
+        };
         let mut builder = self.layout_cx.ranged_builder(&mut self.font_cx, text, 1.0, false);
         builder.push_default(StyleProperty::FontSize(font_size));
         builder.push_default(StyleProperty::FontWeight(weight));
+        // The axes of a variable font, as asked (a font without such an axis ignores it).
+        if let Some(v) = spec.and_then(|s| s.variations) {
+            builder.push_default(StyleProperty::FontVariations(parley::style::FontVariations::Source(std::borrow::Cow::Borrowed(v))));
+        }
+        // OpenType features (ligatures, figures, caps, stylistic sets), as asked. A font without a feature ignores it.
+        if let Some(v) = spec.and_then(|s| s.features) {
+            builder.push_default(StyleProperty::FontFeatures(parley::style::FontFeatures::Source(std::borrow::Cow::Borrowed(v))));
+        }
         if italic {
             builder.push_default(StyleProperty::FontStyle(FontStyle::Italic));
         }
@@ -405,12 +675,13 @@ impl TextSystem {
             builder.push_default(StyleProperty::LineHeight(LineHeight::Absolute(lh)));
         }
         builder.push_default(StyleProperty::FontFamily(FontFamily::Source(
-            std::borrow::Cow::Borrowed("Segoe UI, Helvetica Neue, DejaVu Sans, Segoe UI Emoji, Segoe UI Symbol, sans-serif"),
+            std::borrow::Cow::Borrowed(family_stack(family)),
         )));
+        push_emoji_presentation(&mut builder, text);
         let mut layout = builder.build(text);
         layout.break_all_lines(Some(max_width));
         layout.align(Alignment::Start, AlignmentOptions::default());
-        TextLayout { inner: layout }
+        TextLayout { inner: layout, variations: spec.and_then(|s| s.axes) }
     }
 
     /// Deprecated alias kept for back-compat with early call sites.
@@ -424,6 +695,13 @@ impl TextSystem {
     /// Used to position the blinking cursor and selection highlight at the correct
     /// pixel offset for a given character index.  Handles multi-byte Unicode correctly.
     pub fn measure_to_cursor(&mut self, text: &str, font_size: f32, max_width: f32, cursor_char: usize) -> f32 {
+        self.measure_to_cursor_styled(text, font_size, max_width, cursor_char, false, false, 0)
+    }
+
+    /// [`measure_to_cursor`](Self::measure_to_cursor) shaped as the text is drawn: bold, italic and the font family from [`font_id`]. The
+    /// caret, the selection and the IME underline sit at these positions, so they must come from the layout that is on screen.
+    #[allow(clippy::too_many_arguments)]
+    pub fn measure_to_cursor_styled(&mut self, text: &str, font_size: f32, max_width: f32, cursor_char: usize, bold: bool, italic: bool, family: FamilyId) -> f32 {
         let byte_idx = text
             .char_indices()
             .nth(cursor_char)
@@ -435,11 +713,11 @@ impl TextSystem {
         // placed after a space would render at the same X as before the space.
         // Fix: append a non-whitespace sentinel, measure both strings, subtract.
         if slice.ends_with(|c: char| c.is_whitespace()) {
-            let (w_with, _) = self.measure(&format!("{slice}x"), font_size, max_width);
-            let (w_x,    _) = self.measure("x",                  font_size, max_width);
+            let (w_with, _) = self.measure_styled_in(&format!("{slice}x"), font_size, max_width, bold, italic, family);
+            let (w_x,    _) = self.measure_styled_in("x",                  font_size, max_width, bold, italic, family);
             (w_with - w_x).max(0.0)
         } else {
-            let (w, _) = self.measure(slice, font_size, max_width);
+            let (w, _) = self.measure_styled_in(slice, font_size, max_width, bold, italic, family);
             w
         }
     }
@@ -447,7 +725,7 @@ impl TextSystem {
     /// Shape `text` exactly as the renderer does for a node with this style
     /// in this box (same wrap width, weight, style, line height).
     pub fn shape_in_box(&mut self, text: &str, style: &TextStyle, bx: &TextBox) -> TextLayout {
-        self.styled_label(text, style.font_size, bx.wrap_width(), style.bold, style.italic, style.line_height)
+        self.styled_label_in(text, style.font_size, bx.wrap_width(), style.bold, style.italic, style.line_height, style.family)
     }
 
     /// Character position nearest to point `(x, y)`, where the point is
@@ -504,8 +782,14 @@ impl TextSystem {
     /// styled span (rich-text bold/italic runs) shapes with the same
     /// weight/style as what was actually rendered for it.
     pub fn char_at_x_styled(&mut self, text: &str, font_size: f32, max_width: f32, target_x: f32, bold: bool, italic: bool) -> usize {
+        self.char_at_x_styled_in(text, font_size, max_width, target_x, bold, italic, 0)
+    }
+
+    /// [`char_at_x_styled`](Self::char_at_x_styled) in a font family from [`family_id`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn char_at_x_styled_in(&mut self, text: &str, font_size: f32, max_width: f32, target_x: f32, bold: bool, italic: bool, family: FamilyId) -> usize {
         if text.is_empty() { return 0; }
-        let layout = self.styled_label(text, font_size, max_width, bold, italic, None);
+        let layout = self.styled_label_in(text, font_size, max_width, bold, italic, None, family);
         // Same boundary rule as `hit_test` — see `position_at_point`.
         position_at_point(&layout.inner, text, target_x, 0.0).offset
     }
@@ -523,8 +807,14 @@ impl TextSystem {
 
     /// Bold/italic-aware variant of `cursor_x_at` — see `char_at_x_styled`.
     pub fn cursor_x_at_styled(&mut self, text: &str, font_size: f32, max_width: f32, char_idx: usize, bold: bool, italic: bool) -> f32 {
+        self.cursor_x_at_styled_in(text, font_size, max_width, char_idx, bold, italic, 0)
+    }
+
+    /// [`cursor_x_at_styled`](Self::cursor_x_at_styled) in a font family from [`family_id`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn cursor_x_at_styled_in(&mut self, text: &str, font_size: f32, max_width: f32, char_idx: usize, bold: bool, italic: bool, family: FamilyId) -> f32 {
         if text.is_empty() { return 0.0; }
-        let layout = self.styled_label(text, font_size, max_width, bold, italic, None);
+        let layout = self.styled_label_in(text, font_size, max_width, bold, italic, None, family);
         let byte = text.char_indices().nth(char_idx).map(|(i, _)| i).unwrap_or(text.len());
         let cursor = Cursor::from_byte_index(&layout.inner, byte, Affinity::Downstream);
         cursor.geometry(&layout.inner, 0.0).x0 as f32
@@ -545,7 +835,12 @@ impl TextSystem {
     /// bold glyphs are wider than `measure`'s NORMAL-weight assumption, so
     /// layout must account for it or siblings laid out beside this node overlap.
     pub fn measure_styled(&mut self, text: &str, font_size: f32, max_width: f32, bold: bool, italic: bool) -> (f32, f32) {
-        let layout = self.styled_label(text, font_size, max_width.max(1.0), bold, italic, None);
+        self.measure_styled_in(text, font_size, max_width, bold, italic, 0)
+    }
+
+    /// [`measure_styled`](Self::measure_styled) in a font family from [`family_id`].
+    pub fn measure_styled_in(&mut self, text: &str, font_size: f32, max_width: f32, bold: bool, italic: bool, family: FamilyId) -> (f32, f32) {
+        let layout = self.styled_label_in(text, font_size, max_width.max(1.0), bold, italic, None, family);
         (layout.inner.width(), layout.inner.height())
     }
 
@@ -556,24 +851,29 @@ impl TextSystem {
     /// character boundary whose x leaves room for the ellipsis, so kerning
     /// and ligatures match what the untruncated text would draw.
     pub fn ellipsize(&mut self, text: &str, font_size: f32, bold: bool, italic: bool, max_width: f32) -> Option<String> {
+        self.ellipsize_in(text, font_size, bold, italic, max_width, 0)
+    }
+
+    /// [`ellipsize`](Self::ellipsize) in a font family from [`family_id`].
+    pub fn ellipsize_in(&mut self, text: &str, font_size: f32, bold: bool, italic: bool, max_width: f32, family: FamilyId) -> Option<String> {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         text.hash(&mut h);
-        let key = (h.finish(), font_size.to_bits(), max_width.round() as u32, bold, italic);
+        let key = (h.finish(), font_size.to_bits(), max_width.round() as u32, bold, italic, family);
         if let Some(hit) = self.ellipsis_cache.get(&key) { return hit.clone(); }
-        let out = self.ellipsize_uncached(text, font_size, bold, italic, max_width.round());
+        let out = self.ellipsize_uncached(text, font_size, bold, italic, max_width.round(), family);
         if self.ellipsis_cache.len() >= 1024 { self.ellipsis_cache.clear(); }
         self.ellipsis_cache.insert(key, out.clone());
         out
     }
 
-    fn ellipsize_uncached(&mut self, text: &str, font_size: f32, bold: bool, italic: bool, max_width: f32) -> Option<String> {
+    fn ellipsize_uncached(&mut self, text: &str, font_size: f32, bold: bool, italic: bool, max_width: f32, family: FamilyId) -> Option<String> {
         let line = text.split('\n').next().unwrap_or("");
         let multi = line.len() < text.len();
         if line.is_empty() && !multi { return None; }
-        let layout = self.styled_label(line, font_size, 1.0e6, bold, italic, None);
+        let layout = self.styled_label_in(line, font_size, 1.0e6, bold, italic, None, family);
         if !multi && layout.inner.width() <= max_width + 0.5 { return None; }
-        let (dots, _) = self.measure_styled("\u{2026}", font_size, 1.0e6, bold, italic);
+        let (dots, _) = self.measure_styled_in("\u{2026}", font_size, 1.0e6, bold, italic, family);
         let target = (max_width - dots).max(0.0);
         let mut cut = 0;
         for b in line.char_indices().map(|(i, _)| i).skip(1).chain(std::iter::once(line.len())) {
@@ -681,6 +981,31 @@ fn byte_to_char(text: &str, byte: usize) -> usize {
 
 pub struct TextLayout {
     pub inner: parley::Layout<()>,
+    /// The variable-font axes the text was shaped with (`"'wght' 650, 'wdth' 80"`), for a renderer that has to set them itself;
+    /// `None` for a font used as it is. The other renderers read the runs' normalized coordinates.
+    pub variations: Option<&'static str>,
+}
+
+/// The axes in a layout's variation source, `'tag' value` pairs separated by commas, as four-byte tags and values; a later pair for the same
+/// tag replaces the earlier one. Anything that does not parse is skipped.
+pub fn parse_axes(source: &str) -> Vec<([u8; 4], f32)> {
+    let mut out: Vec<([u8; 4], f32)> = Vec::new();
+    for part in source.split(',') {
+        let part = part.trim();
+        let Some(q) = part.find(|c| c == '\'' || c == '"') else { continue };
+        let quote = part.as_bytes()[q] as char;
+        let rest = &part[q + 1..];
+        let Some(end) = rest.find(quote) else { continue };
+        let tag = rest[..end].as_bytes();
+        let Ok(value) = rest[end + 1..].trim().parse::<f32>() else { continue };
+        if tag.len() != 4 { continue; }
+        let tag = [tag[0], tag[1], tag[2], tag[3]];
+        match out.iter_mut().find(|(t, _)| *t == tag) {
+            Some(slot) => slot.1 = value,
+            None => out.push((tag, value)),
+        }
+    }
+    out
 }
 
 impl TextLayout {
@@ -821,6 +1146,12 @@ impl TextLayout {
 /// ~25 MB emoji font costs near-zero committed memory (only the glyph tables
 /// actually shaped get touched).
 fn register_font_file(font_cx: &mut FontContext, path: &std::path::Path) -> bool {
+    register_font_file_as(font_cx, path, None)
+}
+
+/// Register a font file, under `family` instead of the name inside the file when one is given.
+fn register_font_file_as(font_cx: &mut FontContext, path: &std::path::Path, family: Option<&str>) -> bool {
+    let over = family.map(|f| parley::fontique::FontInfoOverride { family_name: Some(f), ..Default::default() });
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -832,13 +1163,13 @@ fn register_font_file(font_cx: &mut FontContext, path: &std::path::Path) -> bool
             // them registered; a torn read would at worst fail font parsing.
             if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
                 let blob = parley::fontique::Blob::new(std::sync::Arc::new(mmap));
-                font_cx.collection.register_fonts(blob, None);
+                font_cx.collection.register_fonts(blob, over);
                 return true;
             }
         }
         // Fallback: plain read (e.g. mmap refused on a network drive).
         if let Ok(data) = std::fs::read(path) {
-            font_cx.collection.register_fonts(parley::fontique::Blob::from(data), None);
+            font_cx.collection.register_fonts(parley::fontique::Blob::from(data), over);
             return true;
         }
     }
@@ -881,6 +1212,42 @@ fn register_dir_filtered(font_cx: &mut FontContext, dir: &std::path::Path) -> us
 mod tests {
     use super::*;
 
+    /// How long shaping takes for the strings of a big grid, cold (every string new) and warm (the same
+    /// strings again: what a cache hit would save). Run by hand:
+    ///   cargo test -p glyx-text --release -- --ignored --nocapture bench_grid_cell_shaping
+    #[test]
+    #[ignore]
+    fn bench_grid_cell_shaping() {
+        let mut ts = TextSystem::new();
+        let cells: Vec<String> = (0..1200)
+            .map(|i| match i % 4 {
+                0 => format!("Item {}", i * 7),
+                1 => format!("{:.2}", i as f64 * 1.37),
+                2 => ["Open", "Closed", "Pending", "In review"][i % 3].to_string(),
+                _ => format!("user{}@example.com", i),
+            })
+            .collect();
+        for (label, size) in [("13 px", 13.0f32), ("16 px", 16.0f32)] {
+            // Cold: each string seen for the first time.
+            let start = std::time::Instant::now();
+            for c in &cells { std::hint::black_box(ts.label(c, size)); }
+            let cold = start.elapsed().as_secs_f64();
+            // Warm: shaping the same strings again (font data and glyph lookups are warm now).
+            let start = std::time::Instant::now();
+            for c in &cells { std::hint::black_box(ts.label(c, size)); }
+            let warm = start.elapsed().as_secs_f64();
+            // Measure only (no layout object kept).
+            let start = std::time::Instant::now();
+            for c in &cells { std::hint::black_box(ts.measure(c, size, f32::MAX)); }
+            let measure = start.elapsed().as_secs_f64();
+            println!(
+                "text at {label}: {} strings: label cold {:.2} ms ({:.1} us each), again {:.2} ms ({:.1} us each), measure {:.2} ms ({:.1} us each)",
+                cells.len(), cold * 1e3, cold * 1e6 / cells.len() as f64, warm * 1e3, warm * 1e6 / cells.len() as f64,
+                measure * 1e3, measure * 1e6 / cells.len() as f64,
+            );
+        }
+    }
+
     #[test]
     fn full_width_counts_trailing_spaces_that_width_drops() {
         // Rich-text lays out each styled span as its own single-line box:
@@ -911,6 +1278,93 @@ mod tests {
 
     fn sys() -> TextSystem {
         TextSystem::new()
+    }
+
+    #[test]
+    fn family_ids_are_stable_and_generics_expand() {
+        assert_eq!(family_id(""), 0);
+        assert_eq!(family_id("  "), 0);
+        assert_eq!(family_id("sans-serif"), 0);          // the default is already sans-serif
+        let inter = family_id("Inter");
+        assert!(inter > 0);
+        assert_eq!(family_id("Inter"), inter);            // the same text is the same id
+        assert_ne!(family_id("Inter, serif"), inter);
+        assert!(family_stack(inter).starts_with("Inter, "));
+        assert!(family_stack(inter).ends_with(DEFAULT_FONT_STACK));
+        let mono = family_id("monospace");
+        assert!(family_stack(mono).contains("Consolas"), "monospace expands to the platform's mono fonts");
+        assert_eq!(family_stack(0), DEFAULT_FONT_STACK);
+        assert_eq!(family_stack(60000), DEFAULT_FONT_STACK, "an unknown id is the default");
+
+        // Variable-font axes and numeric weights give their own ids, the same inputs the same id.
+        assert_eq!(font_id(None, None, None), 0);
+        assert_eq!(font_id(None, None, Some("400")), 0, "regular and bold keep the flag");
+        assert_eq!(font_id(None, None, Some("700")), 0);
+        assert_eq!(font_id(None, None, Some("bold")), 0);
+        let w300 = font_id(None, None, Some("300"));
+        assert!(w300 > 0);
+        assert_eq!(font_id(None, None, Some("300")), w300);
+        assert_ne!(font_id(None, None, Some("500")), w300);
+        let wide = font_id(Some("Inter"), Some("'wght' 650, 'wdth' 80"), None);
+        assert!(wide > 0 && wide != inter);
+        assert_eq!(font_id(Some("Inter"), Some("'wght' 650, 'wdth' 80"), None), wide);
+        assert_eq!(font_id(None, Some("normal"), None), 0);
+        assert_eq!(weight_override(Some("1200")), None);
+        assert_eq!(weight_override(Some("abc")), None);
+        // A quoted name is the name.
+        assert_eq!(family_stack(family_id("\"Segoe UI\"")).split(',').next().unwrap(), "Segoe UI");
+    }
+
+    #[test]
+    fn font_features_are_part_of_the_font_id() {
+        assert_eq!(font_id_with_features(None, None, None, None), 0);
+        assert_eq!(font_id_with_features(None, None, None, Some("normal")), 0);
+        let tnum = font_id_with_features(None, None, None, Some("'tnum' 1"));
+        assert!(tnum > 0, "features alone still name a font");
+        assert_eq!(tnum, font_id_with_features(None, None, None, Some("'tnum' 1")));
+        assert_ne!(tnum, font_id_with_features(None, None, None, Some("'smcp' 1")));
+        assert_ne!(tnum, font_id(None, None, None));
+        // Features join the family, the axes and the weight, not replace them.
+        let both = font_id_with_features(Some("Inter"), Some("'wght' 650"), None, Some("'tnum' 1"));
+        assert_ne!(both, family_id("Inter"));
+        assert_eq!(font_spec(tnum).and_then(|s| s.features), Some("'tnum' 1"));
+        assert_eq!(family_stack(tnum), DEFAULT_FONT_STACK);
+        // Feature-only text shapes as one font (the id is in the style), not silently as the default.
+        let mut ts = TextSystem::new();
+        let plain = ts.styled_label_in("0000", 20.0, f32::MAX, false, false, None, 0);
+        let tabular = ts.styled_label_in("0000", 20.0, f32::MAX, false, false, None, tnum);
+        assert!(plain.width() > 0.0 && tabular.width() > 0.0);
+    }
+
+    #[test]
+    fn axes_parse_and_later_pairs_win() {
+        assert_eq!(parse_axes("'wght' 650, 'wdth' 80"), vec![(*b"wght", 650.0), (*b"wdth", 80.0)]);
+        assert_eq!(parse_axes("'wght' 300, \"wght\" 700"), vec![(*b"wght", 700.0)]);
+        assert!(parse_axes("'toolong' 1, 'wght' abc, nonsense").is_empty());
+        // The weight a numeric fontWeight asks for comes first, so a variation setting overrides it.
+        let id = font_id(None, Some("'wght' 900"), Some("300"));
+        let axes = font_spec(id).and_then(|s| s.axes).unwrap();
+        assert_eq!(parse_axes(axes), vec![(*b"wght", 900.0)]);
+    }
+
+    #[test]
+    fn the_number_of_families_is_bounded() {
+        let mut zero_after = false;
+        for i in 0..(MAX_FAMILIES + 10) {
+            if family_id(&format!("Bounded Test Family {i}")) == 0 { zero_after = true; }
+        }
+        assert!(zero_after, "past the bound, a new family is the default stack, not a new allocation");
+    }
+
+    #[test]
+    fn a_requested_family_changes_the_shape_when_the_font_exists() {
+        let mut ts = TextSystem::new();
+        let plain = ts.styled_label_in("Hello world", 20.0, f32::MAX, false, false, None, 0);
+        let mono = ts.styled_label_in("Hello world", 20.0, f32::MAX, false, false, None, family_id("monospace"));
+        // A monospace face is a different width from Segoe UI / the default sans; if this machine has none the layouts may match.
+        let has_mono = ["C:/Windows/Fonts/consola.ttf", "/System/Library/Fonts/Menlo.ttc", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"]
+            .iter().any(|p| std::path::Path::new(p).exists());
+        if has_mono { assert_ne!(plain.width().round(), mono.width().round()); }
     }
 
     fn style(font_size: f32) -> TextStyle {
@@ -1208,6 +1662,32 @@ mod tests {
         let sel = TextSelection::collapsed();
         let ak = access.to_access_selection("", &layout, sel).expect("caret maps");
         assert_eq!(access.from_access_selection("", &layout, &ak), Some(sel));
+    }
+
+    /// How many glyphs of a layout are the font's "missing glyph" (id 0), the box a user sees.
+    fn missing_glyphs(layout: &TextLayout) -> usize {
+        let mut n = 0;
+        for line in layout.inner.lines() {
+            for item in line.items() {
+                if let parley::layout::PositionedLayoutItem::GlyphRun(gr) = item {
+                    n += gr.glyphs().filter(|g| g.id == 0).count();
+                }
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn emoji_with_a_variation_selector_has_no_missing_glyph() {
+        // A red heart is U+2764 U+FE0F, a keycap is "1" U+FE0F U+20E3: the first font of the default stack has no glyph for U+FE0F, and
+        // the cluster used to show a box. They are drawn with the emoji font now.
+        let mut s = sys();
+        // A machine with no emoji font at all (a bare CI image) cannot draw these; there is nothing to check there.
+        if missing_glyphs(&s.label("\u{1F600}", 32.0)) > 0 { return; }
+        for text in ["\u{2764}\u{FE0F}", "a\u{2764}\u{FE0F}b", "1\u{FE0F}\u{20E3}", "\u{263A}\u{FE0F} \u{2764}\u{FE0F}"] {
+            assert_eq!(missing_glyphs(&s.label(text, 32.0)), 0, "{text:?} (label)");
+            assert_eq!(missing_glyphs(&s.styled_label(text, 32.0, 400.0, true, true, None)), 0, "{text:?} (styled)");
+        }
     }
 
     #[test]

@@ -128,9 +128,24 @@ fn validate_children(path: &str, items: &[MenuBarItem], seen: &mut HashSet<Strin
     Ok(())
 }
 
+/// The ids of the native popup menu that is open right now, and what was chosen in it. A popup is modal (the call that shows it returns when
+/// the menu closes), and `muda` reports the choice through the shared event handler while it is still inside that call, so the handler
+/// leaves the answer here for it to pick up.
+static POPUP_IDS: LazyLock<Mutex<HashMap<String, Option<bool>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static POPUP_CHOSEN: LazyLock<Mutex<Option<MenuBarEvent>>> = LazyLock::new(|| Mutex::new(None));
+
 /// Called by the shared `muda` event handler. True when the click belonged to
-/// a menu bar (and was queued), false when it is the tray's.
+/// a menu bar or to the open popup (and was queued), false when it is the tray's.
 pub(crate) fn dispatch(id: &str) -> bool {
+    {
+        let mut popup = POPUP_IDS.lock().unwrap();
+        if let Some(state) = popup.get_mut(id) {
+            // As with the menu bar, `muda` has flipped a check item already; mirror it.
+            let checked = state.as_mut().map(|c| { *c = !*c; *c });
+            *POPUP_CHOSEN.lock().unwrap() = Some(MenuBarEvent { id: id.to_string(), checked });
+            return true;
+        }
+    }
     if !IDS.lock().unwrap().contains(id) { return false; }
     // The click on a check item already flipped it inside `muda`; mirror that.
     let checked = CHECKED.lock().unwrap().get_mut(id).map(|state| { *state = !*state; *state });
@@ -197,6 +212,36 @@ mod imp {
             }
         }
         Ok(())
+    }
+
+    /// Show `items` as a native popup menu on the window `hwnd` (Windows: the HWND; macOS: the window's NSView), at `at` or the cursor, and
+    /// wait for it to close. `None` when it was dismissed.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    pub(super) fn popup(hwnd: isize, items: &[MenuBarItem], at: Option<(f64, f64)>) -> Result<Option<MenuBarEvent>, String> {
+        use muda::ContextMenu;
+        crate::ensure_event_handler();
+        let root = Submenu::new("", true);
+        let mut entries = HashMap::new();
+        append(&root, items, &mut entries)?;
+        let mut checks = HashMap::new();
+        collect_checked(items, &mut checks);
+        {
+            let mut popup = POPUP_IDS.lock().unwrap();
+            popup.clear();
+            for id in entries.keys() { popup.insert(id.clone(), checks.get(id).copied()); }
+        }
+        *POPUP_CHOSEN.lock().unwrap() = None;
+        // At the given place in the window's client area (physical pixels, which is what the app's pointer events carry), else at the
+        // cursor. Placing it is what lets an injected click, a touch, a pen or the keyboard open it where the app means it to be.
+        let position = at.map(|(x, y)| muda::dpi::Position::Physical(muda::dpi::PhysicalPosition::new(x.round() as i32, y.round() as i32)));
+        // SAFETY: `hwnd` is this window's own handle (on macOS its NSView), and this runs on the window's thread.
+        #[cfg(target_os = "windows")]
+        let _ = unsafe { root.show_context_menu_for_hwnd(hwnd, position) };
+        // `muda` turns a physical position into points with the window's backing scale and flips it to AppKit's bottom-left origin itself.
+        #[cfg(target_os = "macos")]
+        let _ = unsafe { root.show_context_menu_for_nsview(hwnd as *const std::ffi::c_void, position) };
+        POPUP_IDS.lock().unwrap().clear();
+        Ok(POPUP_CHOSEN.lock().unwrap().take())
     }
 
     /// Windows: the menu belongs to one window. macOS: there is one app menu, so the key is always 0.
@@ -308,6 +353,9 @@ mod imp {
 mod imp {
     use super::*;
     const NOT_YET: &str = "a native menu bar is only available on Windows and macOS: use <MenuBar> here";
+    pub(super) fn popup(_hwnd: isize, _items: &[MenuBarItem], _at: Option<(f64, f64)>) -> Result<Option<MenuBarEvent>, String> {
+        Err("a native popup menu is only available on Windows and macOS: use the drawn menu".into())
+    }
     pub(super) fn install(_hwnd: isize, _items: &[MenuBarItem]) -> Result<(), String> { Err(NOT_YET.into()) }
     pub(super) fn remove(_hwnd: isize) -> bool { false }
     pub(super) fn set_enabled(_id: &str, _enabled: bool) -> bool { false }
@@ -319,6 +367,18 @@ pub fn set_menu_bar(hwnd: isize, items: &[MenuBarItem]) -> Result<(), String> {
     validate(items)?;
     imp::install(hwnd, items)
 }
+
+/// Show a native popup (context) menu over the window with this native handle (HWND), at `at` (x, y in the window's client area, physical
+/// pixels) or, with `None`, at the cursor, and wait for it to close: the item that was chosen, or `None` when it was dismissed. Unlike the menu bar the entries need not be submenus, and ids need only be unique
+/// inside this one menu. Windows and macOS (`context_menu_supported`); the macOS path is written against `muda` but has not been run on a Mac.
+pub fn show_context_menu(hwnd: isize, items: &[MenuBarItem], at: Option<(f64, f64)>) -> Result<Option<MenuBarEvent>, String> {
+    if items.is_empty() { return Err("a context menu needs at least one item".into()); }
+    validate_children("context menu", items, &mut HashSet::new())?;
+    imp::popup(hwnd, items, at)
+}
+
+/// Whether `show_context_menu` can show a native popup on this platform.
+pub fn context_menu_supported() -> bool { cfg!(any(target_os = "windows", target_os = "macos")) }
 
 /// Remove a window's menu bar. False when it had none.
 pub fn clear_menu_bar(hwnd: isize) -> bool { imp::remove(hwnd) }

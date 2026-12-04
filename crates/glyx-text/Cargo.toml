@@ -1,12 +1,13 @@
 [package]
 name    = "glyx-text"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 
 [dependencies]
 parley    = { workspace = true, features = ["system"] }
 peniko    = { workspace = true }
 log       = { workspace = true }
+glyx-settings = { path = "../glyx-settings" }
 thiserror = { workspace = true }
 memmap2   = "0.9"
 accesskit = { workspace = true, optional = true }

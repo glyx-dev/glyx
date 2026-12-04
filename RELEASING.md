@@ -51,12 +51,20 @@ git push origin v0.2.0 js-v0.2.0
 
 Check that `git log -1` shows the merge of the release PR before tagging.
 
-- `v0.2.0` builds and publishes the CLI, runners and signed capability
-  modules (`.github/workflows/release.yml`).
+- `v0.2.0` builds and publishes the CLI, runners, signed capability
+  modules and signed base V8 snapshots, for Windows, Linux, and macOS (Apple
+  silicon and Intel) (`.github/workflows/release.yml`).
 - `js-v0.2.0` publishes the npm packages (`.github/workflows/npm-publish.yml`).
 
 Both workflows start by checking that every version equals the tag, so a
 mismatched tag stops before anything is built or published.
+
+### A trial run without a tag
+
+Before cutting a release candidate, run the **Release** workflow by hand (Actions, Release, Run workflow). It builds and signs everything
+(runners, CLI, base snapshots, ICU data, capability modules, including the AVX2 build of `ai`) on every platform, including Intel macOS, and
+**publishes nothing**: the `publish` job only runs for a tag. The artifacts stay on the run's page for 90 days. The versions only have to agree
+with each other, and assets are named for the version in the tree. It uses the `release` environment's signing secret, as a tag run does.
 
 ## Checks
 

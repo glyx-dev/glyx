@@ -15,7 +15,7 @@ pub fn get_time(
     rv.set(v8::Number::new(scope, ms).into());
 }
 
-/// `__glyx_request_frame(ms)` â€” schedule a redraw after `ms` milliseconds.
+/// `__glyx_request_frame(ms)` — schedule a redraw after `ms` milliseconds.
 ///
 /// Called by the `setTimeout` polyfill so timer-driven animation loops
 /// (canvas, React scheduler) wake the winit event loop at the right time
@@ -154,10 +154,19 @@ pub fn poll_events_callback(
                 };
                 obj.set(scope, k.into(), v);
             }
-            InputEvent::CursorMoved { x, y, target } => {
+            InputEvent::CursorMoved { x, y, target, trail } => {
                 set_str!("type", "cursorMoved");
                 set_num!("x", x);
                 set_num!("y", y);
+                if !trail.is_empty() {
+                    let arr = v8::Array::new(scope, trail.len() as i32);
+                    for (k, v) in trail.iter().enumerate() {
+                        let n = v8::Number::new(scope, *v as f64);
+                        arr.set_index(scope, k as u32, n.into());
+                    }
+                    let k = v8::String::new(scope, "trail").unwrap();
+                    obj.set(scope, k.into(), arr.into());
+                }
                 let k = v8::String::new(scope, "target").unwrap();
                 let v: v8::Local<v8::Value> = match target {
                     Some(id) => v8::Number::new(scope, id as f64).into(),
@@ -173,14 +182,31 @@ pub fn poll_events_callback(
                     set_str!("text", &t);
                 }
             }
-            InputEvent::Scroll { delta_y } => {
+            InputEvent::Scroll { delta_x, delta_y } => {
                 set_str!("type", "scroll");
+                set_num!("deltaX", delta_x);
                 set_num!("deltaY", delta_y);
             }
             InputEvent::ScrollbarDrag { node_id, scroll_y } => {
                 set_str!("type", "scrollbarDrag");
                 set_num!("nodeId", node_id);
                 set_num!("scrollY", scroll_y);
+            }
+            InputEvent::CanvasExport { req_id, data, error } => {
+                set_str!("type", "canvasExport");
+                set_num!("reqId", req_id);
+                if !data.is_empty() { set_str!("data", &data); }
+                if !error.is_empty() { set_str!("error", &error); }
+            }
+            InputEvent::ScrollbarDragX { node_id, scroll_x } => {
+                set_str!("type", "scrollbarDragX");
+                set_num!("nodeId", node_id);
+                set_num!("scrollX", scroll_x);
+            }
+            InputEvent::ScrollIntoViewX { node_id, scroll_x } => {
+                set_str!("type", "scrollIntoViewX");
+                set_num!("nodeId", node_id);
+                set_num!("scrollX", scroll_x);
             }
             InputEvent::ScrollIntoView { node_id, scroll_y } => {
                 set_str!("type", "scrollIntoView");
@@ -314,14 +340,34 @@ pub fn get_layout_callback(
         set_num!("boxWidth",  bw);
         set_num!("boxHeight", bh);
         // Clip (scroll) nodes publish measured content height under the
-        // high-bit key (see glyx-core layout.rs CONTENT_HEIGHT_KEY).
-        if let Some(&[_, _, _, ch]) = cache.get(&(id | 0x8000_0000)) {
+        // high-bit key (see glyx-core layout.rs CONTENT_HEIGHT_KEY), and the
+        // content width too when they scroll sideways (0 otherwise).
+        if let Some(&[_, _, cw, ch]) = cache.get(&(id | 0x8000_0000)) {
             set_num!("contentHeight", ch);
+            if cw > 0.0 {
+                set_num!("contentWidth", cw);
+            }
         }
         rv.set(obj.into());
     } else {
         rv.set(v8::null(scope).into());
     }
+}
+
+/// The optional font argument at `index` as a `glyx_text::font_id`: a `fontFamily` string, or an object with `family`, `variations`
+/// (`fontVariationSettings`) and `features` (`fontFeatureSettings`); `0` (the default font) when it is absent or asks for nothing.
+fn family_arg(scope: &mut v8::ContextScope<'_, '_, v8::HandleScope<'_>>, args: &v8::FunctionCallbackArguments, index: i32) -> glyx_text::FamilyId {
+    let v = args.get(index);
+    if v.is_string() {
+        return v.to_string(scope).map_or(0, |s| glyx_text::family_id(&s.to_rust_string_lossy(scope.as_ref())));
+    }
+    if !v.is_object() { return 0; }
+    let Some(o) = v.to_object(scope) else { return 0 };
+    let family = get_str_prop(scope, o, "family").map(|s| s.to_string());
+    let variations = get_str_prop(scope, o, "variations").map(|s| s.to_string());
+    let features = get_str_prop(scope, o, "features").map(|s| s.to_string());
+    if family.is_none() && variations.is_none() && features.is_none() { return 0; }
+    glyx_text::font_id_with_features(family.as_deref(), variations.as_deref(), None, features.as_deref())
 }
 
 // __glyx_measure_text
@@ -352,9 +398,11 @@ pub fn measure_text_callback(
     // Optional 5th arg: absolute line height override (same units as fontSize).
     let lh = args.get(4).number_value(scope).unwrap_or(f64::NAN);
     let line_height = if lh.is_finite() && lh > 0.0 { Some(lh as f32) } else { None };
+    // Optional 6th arg: the font text is shaped in (a `fontFamily` string, or `{ family, variations, features }`).
+    let family = family_arg(scope, &args, 5);
 
-    let (w, h) = if bold || italic || line_height.is_some() {
-        let layout = state.text_measure.borrow_mut().styled_label(&text, font_size, max_width, bold, italic, line_height);
+    let (w, h) = if bold || italic || line_height.is_some() || family != 0 {
+        let layout = state.text_measure.borrow_mut().styled_label_in(&text, font_size, max_width, bold, italic, line_height, family);
         (layout.width(), layout.height())
     } else {
         state.text_measure.borrow_mut().measure(&text, font_size, max_width)
@@ -374,9 +422,9 @@ pub fn measure_text_callback(
 //
 // Returns the character index (0-based) nearest to `x` pixels from the left
 // edge of `text` shaped at `fontSize` / `maxWidth`. Used by SelectableText for
-// pointer hit-testing (mouse-down / drag â†’ selection range).
+// pointer hit-testing (mouse-down / drag → selection range).
 //
-// Signature: __glyx_text_char_at_x(text, fontSize, maxWidth, x) â†’ number
+// Signature: __glyx_text_char_at_x(text, fontSize, maxWidth, x) → number
 
 pub fn text_char_at_x_callback(
     scope: &mut v8::PinScope<'_, '_, v8::Context>,
@@ -398,7 +446,8 @@ pub fn text_char_at_x_callback(
     let bold   = style_str.contains("bold");
     let italic = style_str.contains("italic");
 
-    let idx = state.text_measure.borrow_mut().char_at_x_styled(&text, font_size, max_width, target_x, bold, italic);
+    let family = family_arg(scope, &args, 5);
+    let idx = state.text_measure.borrow_mut().char_at_x_styled_in(&text, font_size, max_width, target_x, bold, italic, family);
     rv.set(v8::Number::new(scope, idx as f64).into());
 }
 
@@ -434,7 +483,8 @@ pub fn text_cursor_x_callback(
     let bold   = style_str.contains("bold");
     let italic = style_str.contains("italic");
 
-    let x = state.text_measure.borrow_mut().cursor_x_at_styled(&text, font_size, max_width, char_idx, bold, italic);
+    let family = family_arg(scope, &args, 5);
+    let x = state.text_measure.borrow_mut().cursor_x_at_styled_in(&text, font_size, max_width, char_idx, bold, italic, family);
     rv.set(v8::Number::new(scope, x as f64).into());
 }
 
@@ -523,7 +573,7 @@ pub fn text_caret_at_callback(
 // Returns the value of an environment variable as a string, or JS `null` if
 // the variable is absent OR the name is not in the `env.allow` capability list.
 //
-// Returning null (rather than throwing) is intentional â€” a capability miss is
+// Returning null (rather than throwing) is intentional — a capability miss is
 // not a programmer error; the app should handle missing values gracefully.
 
 pub fn get_env_callback(
@@ -539,7 +589,7 @@ pub fn get_env_callback(
         .map(|s| s.to_rust_string_lossy(scope.as_ref()))
         .unwrap_or_default();
 
-    // Silent null for undeclared names â€” does not reveal that the var exists.
+    // Silent null for undeclared names — does not reveal that the var exists.
     if !glyx_security::get().can_get_env(&name) {
         rv.set(v8::null(scope).into());
         return;
@@ -566,7 +616,7 @@ pub fn read_file_callback(
         .map(|s| s.to_rust_string_lossy(scope.as_ref()))
         .unwrap_or_default();
 
-    // Capability gate â€” per-path glob check; throws a JS Error when denied.
+    // Capability gate — per-path glob check; throws a JS Error when denied.
     // M1: canonicalize then check -- TOCTOU-safe; open the returned canonical path.
     let path = match glyx_security::resolve_and_check_read(std::path::Path::new(&path)) {
         Ok(c)  => c.to_string_lossy().into_owned(),
@@ -787,7 +837,7 @@ pub fn set_root_callback(
 
 /// `__glyx_flushSceneOps(ops)` — sync. Batches append/insertBefore/update/
 /// remove/setRoot into ONE JS→native call per React commit instead of one
-/// call per op (`hostConfig.js`'s `resetAfterCommit` flush point).
+/// call per op (`hostConfig.ts`'s `resetAfterCommit` flush point).
 ///
 /// `createNode` is deliberately NOT part of this batch — it must stay a
 /// synchronous, immediate call because React needs the new node's id back

@@ -9,6 +9,7 @@ members = [
     "crates/glyx-layout",
     "crates/glyx-runtime",
     "crates/glyx-security",
+    "crates/glyx-settings",
     "crates/glyx-db",
     "crates/glyx-3d",
     "crates/glyx-ai",
@@ -28,6 +29,7 @@ members = [
     "examples/motion-demo",
     "crates/glyx-snapshot",
     "crates/glyx-media",
+    "crates/glyx-bundler",
     "crates/glyx-cap-abi",
     "crates/glyx-cap-audio",
     "crates/glyx-cap-ai",
@@ -85,7 +87,7 @@ image     = { version = "0.25", default-features = false, features = ["png", "jp
 notify    = "6.1"
 sqlx            = { version = "0.8", features = ["sqlite", "runtime-tokio"] }
 libsqlite3-sys  = { version = "0.30", features = ["bundled"] }
-rfd                 = { version = "0.14", default-features = false, features = ["xdg-portal", "tokio"] }
+rfd                 = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 arboard             = "3"
 keyring             = "3"
 clipboard-win       = "5"
@@ -112,9 +114,9 @@ gltf                = { version = "1" }
 nokhwa              = { version = "0.10", features = ["input-native", "output-threaded"] }
 ffmpeg-sidecar      = "2"
 hidapi              = "2"
-self_update         = { version = "0.41", default-features = false, features = ["archive-zip", "archive-tar", "compression-flate2", "compression-zip-deflate"] }
+self_update         = { version = "0.41", default-features = false, features = [] }
 ico                 = "0.3"
-zip                 = { version = "2", default-features = false, features = ["deflate"] }
+zip                 = { version = "9", default-features = false, features = ["deflate"] }
 flate2              = "1"
 tar                 = "0.4"
 libloading          = "0.8"
@@ -148,11 +150,15 @@ rquickjs            = { version = "0.12", features = ["full-async", "parallel"] 
 candle-core         = { version = "0.8", default-features = false }
 candle-nn           = { version = "0.8", default-features = false }
 candle-transformers = { version = "0.8", default-features = false }
-hf-hub              = "0.3"
+hf-hub              = { version = "0.4", default-features = false, features = ["ureq"] }
 tokenizers          = "0.19"
 
 [profile.dev]
 opt-level = 1          # faster compiles, decent perf in dev
+
+# Debug info for third-party crates is most of a debug build's size and nobody steps through them: keep it for Glyx's own crates only.
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 opt-level = 3

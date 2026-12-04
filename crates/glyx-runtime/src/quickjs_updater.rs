@@ -104,7 +104,7 @@ pub(crate) fn updater_update<'js>(
                     .map_err(|e| format!("sig download failed: {e}"))?;
             }
 
-            let verify_result = glyx_verify::verify_signed_file(&tmp_bin, &tmp_sig, &glyx_verify::UPDATE_PUBKEY);
+            let verify_result = glyx_verify::verify_update_file_bytes(&tmp_bin, &tmp_sig).map(|_| ());
             let _ = std::fs::remove_file(&tmp_sig);
             if let Err(e) = verify_result {
                 let _ = std::fs::remove_file(&tmp_bin);
@@ -113,6 +113,12 @@ pub(crate) fn updater_update<'js>(
             log::info!("[updater] signature verified for {}", bin_asset.name);
 
             let current_exe = std::env::current_exe().map_err(|e| format!("could not locate current exe: {e}"))?;
+            // Keep the executable that is about to be replaced, so an update that does not start can be undone (see update_guard).
+            if let Some(dir) = crate::update_guard::updates_dir() {
+                if let Err(e) = crate::update_guard::keep_previous_binary(&dir, &current_exe, &latest.version) {
+                    log::warn!("[updater] could not keep the current executable for a rollback ({e}); updating without one");
+                }
+            }
             self_update::Move::from_source(&tmp_bin)
                 .replace_using_temp(&tmp_dir.join("_glyx_replace_tmp"))
                 .to_dest(&current_exe).map_err(|e| format!("exe replace failed: {e}"))?;
@@ -163,9 +169,13 @@ pub(crate) fn updater_download_js<'js>(
         let resp = reqwest::get(&url).await.map_err(|e| e.to_string())?;
         if !resp.status().is_success() { return Err(format!("JS bundle fetch failed: HTTP {}", resp.status())); }
         let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-        glyx_verify::verify_ed25519(&glyx_verify::UPDATE_PUBKEY, &bytes, &sig_bytes)
+        glyx_verify::verify_update(&bytes, &sig_bytes)
             .map_err(|e| format!("JS bundle signature invalid - update rejected: {e}"))?;
         let js = String::from_utf8(bytes.to_vec()).map_err(|e| format!("JS bundle is not valid UTF-8: {e}"))?;
+        // A bundle that already failed here and was rolled back is not staged again.
+        if crate::update_guard::updates_dir().is_some_and(|d| crate::update_guard::js_is_known_bad(&d, js.as_bytes())) {
+            return Err("this JS update failed to start on this machine before and was rolled back; not applying it again".to_string());
+        }
         let staging = pending_js_staging_path().ok_or_else(|| "could not determine staging path".to_string())?;
         let sig_path = pending_js_sig_path().ok_or_else(|| "could not determine sig staging path".to_string())?;
         if let Some(parent) = staging.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }

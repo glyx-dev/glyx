@@ -74,6 +74,9 @@ pub struct TextMeasureCtx {
     /// shared shaping cache differently and never share a hit for any node
     /// that sets an explicit line height.
     pub line_height: Option<f32>,
+    /// The `fontFamily` as a `glyx_text::family_id` (`0` = the default stack): part of the shared shaping cache's key, for the same
+    /// reason as the line height.
+    pub font_family: u16,
     /// A never-wrapping single line (`textScrollX` set: inputs, rich-text
     /// spans). Its width counts trailing whitespace, so a span ending in a
     /// space keeps that space before the next span.
@@ -139,6 +142,30 @@ impl LayoutTree {
         let id = self.tree.new_with_children(style, children)?;
         self.meta.insert(id, NodeMeta { tag });
         Ok(id)
+    }
+
+    /// The children of `node`, in order.
+    pub fn children(&self, node: NodeId) -> Result<Vec<NodeId>, LayoutError> {
+        self.tree.children(node).map_err(LayoutError::Taffy)
+    }
+
+    /// Replace the children of `node` (marks it, and so its ancestors, for recomputing; the children keep what Taffy has cached for them).
+    pub fn set_children(&mut self, node: NodeId, children: &[NodeId]) -> Result<(), LayoutError> {
+        self.tree.set_children(node, children).map_err(LayoutError::Taffy)
+    }
+
+    /// Drop `node` from the tree and from the parent that held it, which is marked for recomputing. Its children are detached, not dropped.
+    pub fn remove(&mut self, node: NodeId) -> Result<(), LayoutError> {
+        let parent = self.tree.parent(node);
+        self.tree.remove(node).map_err(LayoutError::Taffy)?;
+        self.meta.remove(&node);
+        if let Some(p) = parent { self.tree.mark_dirty(p).map_err(LayoutError::Taffy)?; }
+        Ok(())
+    }
+
+    /// How many nodes the tree holds (including any detached ones).
+    pub fn node_count(&self) -> usize {
+        self.tree.total_node_count()
     }
 
     /// Set the root node.  The root is what `compute_with_measure()` runs from.
@@ -337,7 +364,7 @@ mod tests {
     }
 
     fn ctx(text: &str) -> TextMeasureCtx {
-        TextMeasureCtx { text: text.into(), font_size: 16.0, max_height: None, bold: false, italic: false, line_height: None, single_line: false }
+        TextMeasureCtx { text: text.into(), font_size: 16.0, max_height: None, bold: false, italic: false, line_height: None, font_family: 0, single_line: false }
     }
 
     /// Regression test for a real bug: `add_text_node` stores a Text node's

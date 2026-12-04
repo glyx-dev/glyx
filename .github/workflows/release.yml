@@ -4,6 +4,9 @@ on:
   push:
     tags:
       - 'v*'
+  # A trial run without a tag: builds and signs everything (the artifacts stay on the run's page) and publishes nothing. Use it to see the
+  # Intel macOS, snapshot, ICU and capability jobs pass before cutting a release candidate. Signing uses the same `release` environment secrets.
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -17,10 +20,25 @@ jobs:
   versions:
     name: Versions match the tag
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
-      - run: bun scripts/release/check.mjs "${{ github.ref_name }}"
+      - name: Check versions
+        id: v
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            # A tag: every package and crate must be on exactly that version.
+            bun scripts/release/check.mjs "${{ github.ref_name }}"
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            # A trial run: the versions must agree with each other; the assets are named for the version in the tree.
+            bun scripts/release/check.mjs
+            VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/glyx-cli/Cargo.toml | head -1)
+            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          fi
 
   # ── Lean glyx-runner binary ────────────────────────────────────────────────
   # One runner artifact pair (lean prod + dev) per (platform, engine) —
@@ -42,6 +60,11 @@ jobs:
             bin_suffix: .exe
           - os: macos-latest
             target: aarch64-apple-darwin
+            bin_suffix: ""
+          # Intel Macs: a native Intel runner (macos-13 is retired; macos-15-intel is
+          # available until August 2027, after which this leg moves to a cross build).
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
             bin_suffix: ""
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
@@ -120,6 +143,9 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             bin_suffix: ""
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            bin_suffix: ""
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             bin_suffix: ""
@@ -159,6 +185,110 @@ jobs:
           name: cli-${{ matrix.target }}
           path: glyx-${{ matrix.target }}${{ matrix.bin_suffix }}
 
+  # ── Base V8 snapshot ───────────────────────────────────────────────────────
+  # `glyx build --mode snapshot` needs a V8 snapshot, and making one needs the Rust workspace.
+  # The snapshot holds only the runtime's stub bindings (the app is evaluated at runtime), so it is
+  # the same for every app: build it once per platform here, sign it with the capability key, and
+  # let the CLI download and verify it (crates/glyx-cli/src/snapshot_blob.rs). A snapshot only
+  # loads in the exact V8 build that made it, so it is made from this tag's source, on the same
+  # kind of runner as the runner binary of the same platform.
+  snapshot:
+    name: V8 snapshot (${{ matrix.target }})
+    needs: versions
+    runs-on: ${{ matrix.os }}
+    environment: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+      # Signing needs OpenSSL 3 (`pkeyutl -sign -rawin`). The Intel macOS image's `openssl` is LibreSSL, which has no -rawin, so put
+      # Homebrew's OpenSSL 3 first on the PATH (the Apple silicon image already has one; this is harmless there).
+      - name: Use OpenSSL 3 for signing
+        if: runner.os == 'macOS'
+        run: |
+          P="$(brew --prefix openssl@3 2>/dev/null || true)"
+          [ -x "$P/bin/openssl" ] || { brew install openssl@3; P="$(brew --prefix openssl@3)"; }
+          echo "$P/bin" >> "$GITHUB_PATH"
+          "$P/bin/openssl" version
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}-snapshot
+      - name: Install system deps (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libv4l-dev libusb-1.0-0-dev libudev-dev libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libayatana-appindicator3-dev libxdo-dev libdbus-1-dev
+      - name: Build glyx-snapshot
+        run: cargo build --release -p glyx-snapshot
+      - name: Create the base snapshot
+        shell: bash
+        run: |
+          VERSION="${{ needs.versions.outputs.version }}"
+          ASSET="glyx-snapshot-${VERSION}-${{ matrix.target }}.snapshot"
+          BIN=target/release/glyx-snapshot
+          [ -f "$BIN.exe" ] && BIN="$BIN.exe"
+          "$BIN" --base "$ASSET"
+          test -s "$ASSET" || { echo "empty snapshot"; exit 1; }
+          echo "ASSET=$ASSET" >> "$GITHUB_ENV"
+          ls -l "$ASSET"
+      - name: Sign
+        shell: bash
+        env:
+          CAP_SIGNING_KEY: ${{ secrets.CAP_SIGNING_KEY }}
+        run: |
+          echo "$CAP_SIGNING_KEY" > cap-key.pem
+          openssl pkeyutl -sign -rawin -inkey cap-key.pem -in "$ASSET" -out "$ASSET.sig"
+          rm -f cap-key.pem
+      - uses: actions/upload-artifact@v4
+        with:
+          name: snapshot-${{ matrix.target }}
+          path: |
+            ${{ env.ASSET }}
+            ${{ env.ASSET }}.sig
+
+  # ── ICU data ───────────────────────────────────────────────────────────────
+  # The V8 runners are built without embedded ICU data, so `Intl` and `toLocaleString()` need an
+  # `icudtl.dat`. `glyx dev` / `glyx build` / `glyx package` trim one to the app's locales; in the source
+  # checkout they start from crates/glyx-runtime/icudtl.dat, and everywhere else from this asset, which
+  # the CLI downloads and verifies (crates/glyx-cli/src/icu_trim.rs). It is loaded straight into V8, so
+  # like the snapshot and the capability modules it is signed with the capability key. The data is the
+  # same on every platform (all targets are little-endian), so one asset serves all.
+  icu:
+    name: ICU data
+    needs: versions
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+      - name: Stage and sign
+        env:
+          CAP_SIGNING_KEY: ${{ secrets.CAP_SIGNING_KEY }}
+        run: |
+          VERSION="${{ needs.versions.outputs.version }}"
+          ASSET="glyx-icudtl-${VERSION}.dat"
+          cp crates/glyx-runtime/icudtl.dat "$ASSET"
+          test -s "$ASSET" || { echo "empty ICU data"; exit 1; }
+          echo "$CAP_SIGNING_KEY" > cap-key.pem
+          openssl pkeyutl -sign -rawin -inkey cap-key.pem -in "$ASSET" -out "$ASSET.sig"
+          rm -f cap-key.pem
+          echo "ASSET=$ASSET" >> "$GITHUB_ENV"
+          ls -l "$ASSET" "$ASSET.sig"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: icu-data
+          path: |
+            ${{ env.ASSET }}
+            ${{ env.ASSET }}.sig
+
   # ── Capability DLLs ────────────────────────────────────────────────────────
   cap-windows:
     name: Cap DLLs (windows)
@@ -190,47 +320,94 @@ jobs:
             -in "glyx_cap_${{ matrix.cap }}-windows.dll" \
             -out "glyx_cap_${{ matrix.cap }}-windows.dll.sig"
           rm -f cap-key.pem
+      # candle's 4-bit kernels (ai.generate) pick their SIMD when they are compiled: a second build with AVX2, FMA and F16C runs about 3x
+      # faster on a CPU that has them. The runtime chooses between the two at run time (cap_loader::load_ai), so both are shipped.
+      # RUSTFLAGS replaces the config's rustflags, so the MSVC one is repeated. Its own target dir keeps the plain build's cache valid.
+      - name: Build the AVX2 variant (ai)
+        if: matrix.cap == 'ai'
+        shell: bash
+        env:
+          RUSTFLAGS: "-C target-feature=+avx2,+fma,+f16c -C link-arg=/IGNORE:4098"
+          CAP_SIGNING_KEY: ${{ secrets.CAP_SIGNING_KEY }}
+        run: |
+          cargo build --release -p glyx-cap-ai --target-dir target-avx2
+          cp "target-avx2/release/glyx_cap_ai.dll" "glyx_cap_ai_avx2-windows.dll"
+          echo "$CAP_SIGNING_KEY" > cap-key.pem
+          openssl pkeyutl -sign -rawin -inkey cap-key.pem -in "glyx_cap_ai_avx2-windows.dll" -out "glyx_cap_ai_avx2-windows.dll.sig"
+          rm -f cap-key.pem
       - uses: actions/upload-artifact@v4
         with:
           name: cap-${{ matrix.cap }}-windows
           path: |
             glyx_cap_${{ matrix.cap }}-windows.dll
             glyx_cap_${{ matrix.cap }}-windows.dll.sig
+            glyx_cap_ai_avx2-windows.dll
+            glyx_cap_ai_avx2-windows.dll.sig
+          if-no-files-found: ignore
 
   cap-macos:
-    name: Cap DLLs (macos)
+    name: Cap DLLs (macos ${{ matrix.arch }})
     needs: versions
-    runs-on: macos-latest
+    # Apple silicon keeps the original asset names (glyx_cap_<cap>-macos.dylib); Intel adds a
+    # "-x64" suffix (glyx_cap_<cap>-macos-x64.dylib). See cap_release_asset in glyx-cli.
+    runs-on: ${{ matrix.arch == 'x64' && 'macos-15-intel' || 'macos-latest' }}
     environment: release
+    env:
+      PLATFORM: ${{ matrix.arch == 'x64' && 'macos-x64' || 'macos' }}
     strategy:
       fail-fast: false
       matrix:
         cap: [audio, camera, gamepad, hid, ai]
+        arch: [arm64, x64]
     steps:
       - uses: actions/checkout@v4
+      # Signing needs OpenSSL 3 (`pkeyutl -sign -rawin`). The Intel macOS image's `openssl` is LibreSSL, which has no -rawin, so put
+      # Homebrew's OpenSSL 3 first on the PATH (the Apple silicon image already has one; this is harmless there).
+      - name: Use OpenSSL 3 for signing
+        if: runner.os == 'macOS'
+        run: |
+          P="$(brew --prefix openssl@3 2>/dev/null || true)"
+          [ -x "$P/bin/openssl" ] || { brew install openssl@3; P="$(brew --prefix openssl@3)"; }
+          echo "$P/bin" >> "$GITHUB_PATH"
+          "$P/bin/openssl" version
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: macos-cap-${{ matrix.cap }}
+          key: macos-${{ matrix.arch }}-cap-${{ matrix.cap }}
       - name: Build
         run: cargo build --release -p glyx-cap-${{ matrix.cap }}
       - name: Stage
-        run: cp "target/release/libglyx_cap_${{ matrix.cap }}.dylib" "glyx_cap_${{ matrix.cap }}-macos.dylib"
+        run: cp "target/release/libglyx_cap_${{ matrix.cap }}.dylib" "glyx_cap_${{ matrix.cap }}-${PLATFORM}.dylib"
       - name: Sign
         env:
           CAP_SIGNING_KEY: ${{ secrets.CAP_SIGNING_KEY }}
         run: |
           echo "$CAP_SIGNING_KEY" > cap-key.pem
           openssl pkeyutl -sign -rawin -inkey cap-key.pem \
-            -in "glyx_cap_${{ matrix.cap }}-macos.dylib" \
-            -out "glyx_cap_${{ matrix.cap }}-macos.dylib.sig"
+            -in "glyx_cap_${{ matrix.cap }}-${PLATFORM}.dylib" \
+            -out "glyx_cap_${{ matrix.cap }}-${PLATFORM}.dylib.sig"
+          rm -f cap-key.pem
+      # The AVX2 build of ai for Intel Macs (see the Windows job); Apple silicon has no AVX2 and keeps the one build.
+      - name: Build the AVX2 variant (ai, Intel)
+        if: matrix.cap == 'ai' && matrix.arch == 'x64'
+        env:
+          RUSTFLAGS: "-C target-feature=+avx2,+fma,+f16c"
+          CAP_SIGNING_KEY: ${{ secrets.CAP_SIGNING_KEY }}
+        run: |
+          cargo build --release -p glyx-cap-ai --target-dir target-avx2
+          cp "target-avx2/release/libglyx_cap_ai.dylib" "glyx_cap_ai_avx2-macos-x64.dylib"
+          echo "$CAP_SIGNING_KEY" > cap-key.pem
+          openssl pkeyutl -sign -rawin -inkey cap-key.pem -in "glyx_cap_ai_avx2-macos-x64.dylib" -out "glyx_cap_ai_avx2-macos-x64.dylib.sig"
           rm -f cap-key.pem
       - uses: actions/upload-artifact@v4
         with:
-          name: cap-${{ matrix.cap }}-macos
+          name: cap-${{ matrix.cap }}-${{ env.PLATFORM }}
           path: |
-            glyx_cap_${{ matrix.cap }}-macos.dylib
-            glyx_cap_${{ matrix.cap }}-macos.dylib.sig
+            glyx_cap_${{ matrix.cap }}-${{ env.PLATFORM }}.dylib
+            glyx_cap_${{ matrix.cap }}-${{ env.PLATFORM }}.dylib.sig
+            glyx_cap_ai_avx2-macos-x64.dylib
+            glyx_cap_ai_avx2-macos-x64.dylib.sig
+          if-no-files-found: ignore
 
   cap-linux:
     name: Cap DLLs (linux)
@@ -265,17 +442,34 @@ jobs:
             -in "glyx_cap_${{ matrix.cap }}-linux.so" \
             -out "glyx_cap_${{ matrix.cap }}-linux.so.sig"
           rm -f cap-key.pem
+      # The AVX2 build of ai (see the Windows job).
+      - name: Build the AVX2 variant (ai)
+        if: matrix.cap == 'ai'
+        env:
+          RUSTFLAGS: "-C target-feature=+avx2,+fma,+f16c"
+          CAP_SIGNING_KEY: ${{ secrets.CAP_SIGNING_KEY }}
+        run: |
+          cargo build --release -p glyx-cap-ai --target-dir target-avx2
+          cp "target-avx2/release/libglyx_cap_ai.so" "glyx_cap_ai_avx2-linux.so"
+          echo "$CAP_SIGNING_KEY" > cap-key.pem
+          openssl pkeyutl -sign -rawin -inkey cap-key.pem -in "glyx_cap_ai_avx2-linux.so" -out "glyx_cap_ai_avx2-linux.so.sig"
+          rm -f cap-key.pem
       - uses: actions/upload-artifact@v4
         with:
           name: cap-${{ matrix.cap }}-linux
           path: |
             glyx_cap_${{ matrix.cap }}-linux.so
             glyx_cap_${{ matrix.cap }}-linux.so.sig
+            glyx_cap_ai_avx2-linux.so
+            glyx_cap_ai_avx2-linux.so.sig
+          if-no-files-found: ignore
 
   # ── Publish GitHub Release ─────────────────────────────────────────────────
   publish:
     name: Publish release
-    needs: [versions, runner, cli, cap-windows, cap-macos, cap-linux]
+    # Never on a trial run (workflow_dispatch): nothing is released without a tag.
+    if: github.event_name == 'push'
+    needs: [versions, runner, cli, snapshot, icu, cap-windows, cap-macos, cap-linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write

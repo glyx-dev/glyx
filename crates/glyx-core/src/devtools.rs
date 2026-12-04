@@ -105,13 +105,27 @@ pub(crate) const BUNDLE_URL: &str = "glyx://app/bundle.js";
 /// profile frames back to source files.
 static BUNDLE_SOURCE_MAP: Mutex<Option<Arc<str>>> = Mutex::new(None);
 
-/// With devtools on: remember `js`'s inline source map and name the script.
+/// The bundle's source map decoded (positions and the embedded sources), for `bundle_map`; dropped when a new bundle is loaded.
+static DECODED_MAP: Mutex<Option<Arc<crate::source_map::SourceMap>>> = Mutex::new(None);
+
+/// The current bundle's source map, decoded the first time it is asked for.
+pub(crate) fn bundle_map() -> Option<Arc<crate::source_map::SourceMap>> {
+    if let Some(m) = DECODED_MAP.lock().clone() { return Some(m); }
+    let b64 = BUNDLE_SOURCE_MAP.lock().clone()?;
+    let decoded = Arc::new(crate::source_map::SourceMap::from_base64(&b64)?);
+    *DECODED_MAP.lock() = Some(Arc::clone(&decoded));
+    Some(decoded)
+}
+
+/// Remember `js`'s inline source map (always) and, with devtools on, name the script.
 /// Otherwise `js` is evaluated as is.
 pub(crate) fn prepare_bundle(js: &str) -> std::borrow::Cow<'_, str> {
-    if std::env::var_os("GLYX_DEVTOOLS_PORT").is_none() { return js.into(); }
     const MARK: &str = "//# sourceMappingURL=data:application/json;base64,";
+    // Kept with or without DevTools: the error overlay maps stack frames in the bundle back to the app's own files with it.
     let map = js.rfind(MARK).map(|i| Arc::<str>::from(js[i + MARK.len()..].trim_end()));
     *BUNDLE_SOURCE_MAP.lock() = map;
+    *DECODED_MAP.lock() = None;
+    if std::env::var_os("GLYX_DEVTOOLS_PORT").is_none() { return js.into(); }
     format!("{js}
 //# sourceURL={BUNDLE_URL}
 ").into()
@@ -192,7 +206,7 @@ struct Profiling {
     sampling: Result<(), String>,
 }
 
-/// JS for the component-render recorder (see `@glyx/react`'s devProfile.js).
+/// JS for the component-render recorder (see `@glyx/react`'s devProfile.ts).
 const PROFILE_START_JS: &str = "(typeof __glyx_devProfileStart === 'function') ? __glyx_devProfileStart() : false";
 const PROFILE_STOP_JS: &str = "(typeof __glyx_devProfileStop === 'function') ? __glyx_devProfileStop() : null";
 
@@ -908,6 +922,60 @@ impl Devtools {
                 let s = window(req, windows)?;
                 Ok(perf::snapshot_json(&s.perf.lock()))
             })().into(),
+            // The shaped-text cache: its size, fill and hit rate; and pin it or let it size itself, live.
+            ("Performance", "getLabelCache") => (|| {
+                let win = target_window(req.window_id, windows)?;
+                let s = windows.get_mut(&win).expect("target_window checked it");
+                Ok(s.label_cache.stats_json())
+            })().into(),
+            // The pixel cache for canvases repainted unchanged: bitmaps held, bytes against the budget, blits so far.
+            ("Performance", "getCanvasCache") => (|| {
+                let win = target_window(req.window_id, windows)?;
+                let s = windows.get_mut(&win).expect("target_window checked it");
+                Ok(s.canvas_pixels.stats_json())
+            })().into(),
+            // The `render.labelCache` setting (see `Settings.set`), applied to every window; 0 sizes the cache itself.
+            ("Performance", "setLabelCache") => (|| {
+                let win = target_window(req.window_id, windows)?;
+                let entries = if p.get("auto").and_then(Value::as_bool) == Some(true) {
+                    0
+                } else if let Some(n) = p.get("entries").and_then(Value::as_u64).filter(|n| (16..=1_000_000).contains(n)) {
+                    n as i64
+                } else {
+                    return Err(ErrorBody::invalid_params("entries (a number, 16 to 1,000,000) or auto: true is required"));
+                };
+                let out = glyx_settings::json::set(glyx_settings::global(), "render.labelCache", &entries.to_string(), glyx_settings::Caller::DevTools);
+                if out["ok"] != true {
+                    return Err(ErrorBody::invalid_params(out["error"].as_str().unwrap_or("the setting was refused")));
+                }
+                apply_label_cache_setting(windows);
+                let s = windows.get_mut(&win).expect("target_window checked it");
+                Ok(s.label_cache.stats_json())
+            })().into(),
+            // The settings registry (`glyx-settings`): every tunable with its value, where the value came from, its range, when it can change
+            // and who may change it. `set` and `reset` act as DevTools, which may change settings marked developer or app.
+            ("Settings", "list") => Ok(json!({ "settings": glyx_settings::json::list(glyx_settings::global()) })).into(),
+            ("Settings", "set") | ("Settings", "reset") => (|| {
+                let name = p.get("name").and_then(Value::as_str).ok_or_else(|| ErrorBody::invalid_params("name (string) is required"))?;
+                let settings = glyx_settings::global();
+                let out = if req.method == "set" {
+                    let value = p.get("value").ok_or_else(|| ErrorBody::invalid_params("value (boolean, whole number or string) is required"))?;
+                    glyx_settings::json::set(settings, name, &value.to_string(), glyx_settings::Caller::DevTools)
+                } else {
+                    glyx_settings::json::reset(settings, name, glyx_settings::Caller::DevTools)
+                };
+                if out["ok"] != true {
+                    return Err(ErrorBody::invalid_params(out["error"].as_str().unwrap_or("the setting was refused")));
+                }
+                if name == "render.labelCache" {
+                    apply_label_cache_setting(windows);
+                }
+                // A live setting may change what is on screen.
+                for s in windows.values() {
+                    s.window.request_redraw();
+                }
+                Ok(out)
+            })().into(),
             ("Performance", "getBudget") => (|| {
                 let s = window(req, windows)?;
                 Ok(json!({ "budgetMs": s.perf.lock().budget_ms }))
@@ -1028,7 +1096,7 @@ impl Devtools {
                 for s in windows.values_mut() {
                     s.motion_clock.seek_by(by);
                     // Paused animations don't request frames: draw the new moment.
-                    for id in s.transitions.keys().chain(s.animations.keys()).chain(s.canvas_tweens.keys()).chain(s.scroll_springs.keys()).copied().collect::<Vec<_>>() { s.dirty_nodes.insert(id); }
+                    for id in s.transitions.keys().chain(s.animations.keys()).chain(s.canvas_tweens.keys()).chain(s.scroll_springs.keys().map(|(id, _)| id)).copied().collect::<Vec<_>>() { s.dirty_nodes.insert(id); }
                     s.window.request_redraw();
                 }
                 Ok(json!({ "byMs": by }))
@@ -1115,8 +1183,12 @@ impl Devtools {
             ("Automation", "scroll") => (|| {
                 let win = target_window(req.window_id, windows)?;
                 let s = &windows[&win];
-                let dy = p.get("deltaY").and_then(Value::as_f64)
-                    .ok_or_else(|| ErrorBody::invalid_params("deltaY (number, negative scrolls down) is required"))?;
+                // Like the web's WheelEvent: positive deltaY scrolls down, positive deltaX scrolls right.
+                let dx = p.get("deltaX").and_then(Value::as_f64);
+                let dy = p.get("deltaY").and_then(Value::as_f64);
+                if dx.is_none() && dy.is_none() {
+                    return Err(ErrorBody::invalid_params("deltaY and / or deltaX (numbers; positive scrolls down / right) is required"));
+                }
                 let mut events = Vec::new();
                 // Scroll goes to what's under the pointer: move there first.
                 if p.get("x").is_some() || p.get("nodeId").is_some() || p.get("testID").is_some() {
@@ -1130,7 +1202,7 @@ impl Devtools {
                 // unless the caller passes `smooth: true` to exercise the same
                 // eased path a real mouse wheel takes.
                 let smooth = p.get("smooth").and_then(Value::as_bool).unwrap_or(false);
-                events.push(ShellEvent::Scroll { window_handle: win, delta_y: dy as f32, precise: !smooth });
+                events.push(ShellEvent::Scroll { window_handle: win, delta_x: dx.unwrap_or(0.0) as f32, delta_y: dy.unwrap_or(0.0) as f32, precise: !smooth });
                 self.inject(events);
                 Ok(json!({}))
             })().into(),
@@ -1234,7 +1306,7 @@ fn memory_sample(s: &mut PerWindowState) -> Value {
 /// private working set, without shared DLL / font / mapped-file pages that
 /// `rss` (the full working set) includes. None where the OS can't say.
 #[cfg(windows)]
-fn private_working_set() -> Option<u64> {
+pub(crate) fn private_working_set() -> Option<u64> {
     use windows_sys::Win32::System::{ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS}, Threading::GetCurrentProcess};
     // PROCESS_MEMORY_COUNTERS_EX2 (Windows 10 1809+); not in windows-sys 0.59.
     #[repr(C)]
@@ -1253,7 +1325,7 @@ fn private_working_set() -> Option<u64> {
 }
 
 #[cfg(not(windows))]
-fn private_working_set() -> Option<u64> { None }
+pub(crate) fn private_working_set() -> Option<u64> { None }
 
 /// Select mode on or off in every window. Off also clears the hover
 /// outline, so the app looks normal again.
@@ -1342,7 +1414,7 @@ fn button_code(b: &str) -> Result<u8, ErrorBody> {
 
 /// `Automation.dispatchInput`: one low-level event.
 /// `{ type: "pointerMove", x, y }`, `{ type: "pointerDown" | "pointerUp", button? }`,
-/// `{ type: "scroll", deltaY }`, `{ type: "keyDown" | "keyUp", key, text? }`.
+/// `{ type: "scroll", deltaY?, deltaX? }`, `{ type: "keyDown" | "keyUp", key, text? }`.
 pub(crate) fn raw_input(win: u32, p: &Value) -> Result<ShellEvent, ErrorBody> {
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     let button = || s("button").map_or(Ok(0), button_code);
@@ -1351,8 +1423,12 @@ pub(crate) fn raw_input(win: u32, p: &Value) -> Result<ShellEvent, ErrorBody> {
         Some("pointerDown") => Ok(ShellEvent::MouseInput { window_handle: win, button: button()?, pressed: true }),
         Some("pointerUp") => Ok(ShellEvent::MouseInput { window_handle: win, button: button()?, pressed: false }),
         Some("scroll") => {
-            let dy = p.get("deltaY").and_then(Value::as_f64).ok_or_else(|| ErrorBody::invalid_params("deltaY is required"))?;
-            Ok(ShellEvent::Scroll { window_handle: win, delta_y: dy as f32, precise: true })
+            let dx = p.get("deltaX").and_then(Value::as_f64);
+            let dy = p.get("deltaY").and_then(Value::as_f64);
+            if dx.is_none() && dy.is_none() {
+                return Err(ErrorBody::invalid_params("deltaY and / or deltaX is required"));
+            }
+            Ok(ShellEvent::Scroll { window_handle: win, delta_x: dx.unwrap_or(0.0) as f32, delta_y: dy.unwrap_or(0.0) as f32, precise: true })
         }
         Some(t @ ("keyDown" | "keyUp")) => {
             let key = s("key").ok_or_else(|| ErrorBody::invalid_params("key is required"))?;
@@ -1385,6 +1461,17 @@ fn window_list(windows: &HashMap<u32, PerWindowState>) -> Vec<WindowInfo> {
 }
 
 /// The requested window, or the main (first-opened) one.
+/// Apply the `render.labelCache` setting in force to every window's label cache (pinned to a size, or sizing itself).
+fn apply_label_cache_setting(windows: &mut HashMap<u32, PerWindowState>) {
+    let pinned = crate::label_cache::pinned_entries(glyx_settings::global().int("render.labelCache"));
+    for s in windows.values_mut() {
+        match pinned {
+            Some(n) => s.label_cache.set_fixed(n),
+            None => s.label_cache.set_auto(),
+        }
+    }
+}
+
 fn target_window(requested: Option<u32>, windows: &HashMap<u32, PerWindowState>) -> Result<u32, ErrorBody> {
     pick_window(requested, windows.keys().copied())
 }

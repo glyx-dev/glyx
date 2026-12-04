@@ -189,11 +189,11 @@ impl QuickJsRuntime {
         #[cfg(feature = "audio")]
         let next_audio_id = Arc::new(std::sync::atomic::AtomicU32::new(1));
         #[cfg(feature = "ai")]
-        let ai_embed_model: crate::quickjs_ai::EmbedModelCache = Arc::new(parking_lot::Mutex::new(None));
+        let ai_embed_model: crate::quickjs_ai::EmbedModelCache = glyx_ai::shared_embed();
         #[cfg(feature = "ai")]
-        let ai_generate_model: crate::quickjs_ai::GenerateModelCache = Arc::new(parking_lot::Mutex::new(None));
+        let ai_generate_model: crate::quickjs_ai::GenerateModelCache = glyx_ai::shared_generate();
         #[cfg(feature = "ai")]
-        let ai_whisper_model: crate::quickjs_ai::WhisperModelCache = Arc::new(parking_lot::Mutex::new(None));
+        let ai_whisper_model: crate::quickjs_ai::WhisperModelCache = glyx_ai::shared_whisper();
         #[cfg(not(feature = "ai"))]
         let ai_cap: Option<&'static glyx_cap_abi::AiCap> = crate::cap_loader::load_caps().ai;
         let fs_watchers: crate::quickjs_fs::FsWatchers = Arc::new(std::cell::RefCell::new(std::collections::HashMap::new()));
@@ -387,11 +387,40 @@ impl QuickJsRuntime {
 
     /// Resolve or reject a promise created by `make_promise`, given its
     /// handle and a `Result<json_string, error_message>` — shared by both
-    /// the immediate (capability-denied) and queued (real async) paths.
+    /// the immediate (capability-denied) and queued (real async) paths. An error rejects with an
+    /// `Error` object (as V8 does); an `Ok` that carries `BINARY_RESULT_MARKER` resolves with an
+    /// `ArrayBuffer` of a binary command's bytes, and one that carries `PARSED_RESULT_MARKER` with the
+    /// value its JSON text parses to.
     pub(crate) fn settle(ctx: &Ctx, handle: PromiseHandle, result: Result<String, String>) {
         let boxed = unsafe { *Box::from_raw(handle.into_raw() as *mut ResolveReject) };
         let (resolve_p, reject_p) = boxed;
         match result {
+            // A binary command's answer: swap the marker for an ArrayBuffer of its bytes.
+            Ok(json) if json.starts_with(crate::BINARY_RESULT_MARKER) => match crate::take_binary_result(&json).flatten() {
+                Some(bytes) => {
+                    if let (Ok(resolve), Ok(buffer)) = (resolve_p.restore(ctx), rquickjs::ArrayBuffer::new(ctx.clone(), bytes)) {
+                        let _ = resolve.call::<_, ()>((buffer,));
+                    }
+                }
+                None => {
+                    if let Ok(reject) = reject_p.restore(ctx) {
+                        if let Ok(exc) = rquickjs::Exception::from_message(ctx.clone(), "binary result lost") {
+                            let _ = reject.call::<_, ()>((exc.into_value(),));
+                        }
+                    }
+                }
+            },
+            // A Rust command's object / array result for a raw promise: the value, parsed natively. Text
+            // the parser refuses goes on as text, for JavaScript's wrapper to deal with.
+            Ok(json) if json.starts_with(crate::quickjs_json::PARSED_RESULT_MARKER) => {
+                let text = &json[crate::quickjs_json::PARSED_RESULT_MARKER.len()..];
+                if let Ok(resolve) = resolve_p.restore(ctx) {
+                    match crate::quickjs_json::parse(ctx, text) {
+                        Ok(value) => { let _ = resolve.call::<_, ()>((value,)); }
+                        Err(_) => { let _ = ctx.catch(); let _ = resolve.call::<_, ()>((text.to_string(),)); }
+                    }
+                }
+            }
             Ok(json) => {
                 if let Ok(resolve) = resolve_p.restore(ctx) {
                     let _ = resolve.call::<_, ()>((json,));
@@ -399,7 +428,11 @@ impl QuickJsRuntime {
             }
             Err(msg) => {
                 if let Ok(reject) = reject_p.restore(ctx) {
-                    let _ = reject.call::<_, ()>((msg,));
+                    // An Error object, as V8 rejects with, so `e.message` works on both engines.
+                    match rquickjs::Exception::from_message(ctx.clone(), &msg) {
+                        Ok(exc) => { let _ = reject.call::<_, ()>((exc.into_value(),)); }
+                        Err(_)  => { let _ = reject.call::<_, ()>((msg,)); }
+                    }
                 }
             }
         }
@@ -414,6 +447,63 @@ impl QuickJsRuntime {
             .and_then(rquickjs::Exception::from_object)
             .and_then(|e| e.message())
             .unwrap_or_else(|| format!("{:?}", exc))
+    }
+}
+
+/// Compiles `source`, a classic script, to QuickJS bytecode without running it. The bytecode carries the engine's format version and
+/// only loads into the QuickJS build that wrote it, which is why `glyx build` makes it with the very runner it embeds it in
+/// (`glyx-runner --glyx-compile-js`). Compiled strict, as `Ctx::eval` does, so running it is the same as evaluating the source.
+/// The functions' source text is left out (QuickJS otherwise keeps a copy of each function's text in memory, for
+/// `Function.prototype.toString`, which then answers `[native code]`); line numbers for stack traces are kept.
+pub fn compile_script_to_bytecode(source: &str, name: &str) -> Result<Vec<u8>, String> {
+    use rquickjs::qjs;
+    let rt = rquickjs::Runtime::new().map_err(|e| format!("QuickJS runtime: {e}"))?;
+    let context = rquickjs::Context::full(&rt).map_err(|e| format!("QuickJS context: {e}"))?;
+    let c_name = std::ffi::CString::new(name).map_err(|e| e.to_string())?;
+    // QuickJS reads the source as a C string (and wants it NUL-terminated).
+    let c_src = std::ffi::CString::new(source).map_err(|_| "the script contains a NUL byte".to_string())?;
+    context.with(|ctx| {
+        // SAFETY: `raw` is this context's live pointer for the whole closure; the compiled function object is freed once its bytes
+        // are copied out, and the buffer QuickJS allocates for them is released with its own allocator.
+        unsafe {
+            let raw = ctx.as_raw().as_ptr();
+            let flags = (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_STRICT | qjs::JS_EVAL_FLAG_COMPILE_ONLY) as i32;
+            let func = qjs::JS_Eval(raw, c_src.as_ptr(), source.len() as _, c_name.as_ptr(), flags);
+            if qjs::JS_VALUE_GET_TAG(func) == qjs::JS_TAG_EXCEPTION {
+                return Err(format!("compile error: {}", QuickJsRuntime::catch_message(&ctx)));
+            }
+            let mut len = std::mem::MaybeUninit::uninit();
+            let buf = qjs::JS_WriteObject(raw, len.as_mut_ptr(), func, (qjs::JS_WRITE_OBJ_BYTECODE | qjs::JS_WRITE_OBJ_STRIP_SOURCE) as i32);
+            qjs::JS_FreeValue(raw, func);
+            if buf.is_null() {
+                return Err(format!("could not write the bytecode: {}", QuickJsRuntime::catch_message(&ctx)));
+            }
+            let bytes = std::slice::from_raw_parts(buf, len.assume_init() as usize).to_vec();
+            qjs::js_free(raw, buf as *mut _);
+            Ok(bytes)
+        }
+    })
+}
+
+/// Runs bytecode made by [`compile_script_to_bytecode`] as a global script. A format-version mismatch (another QuickJS build)
+/// or a damaged blob is a `CompileError`; an exception while the script runs is a `JsException`, as for `eval`.
+fn run_bytecode(ctx: &rquickjs::Ctx, bytes: &[u8]) -> Result<(), RuntimeError> {
+    use rquickjs::qjs;
+    // SAFETY: `raw` is this context's live pointer; `JS_ReadObject` validates the header and version before it reads further and
+    // reports an exception rather than reading past `bytes`; `JS_EvalFunction` takes ownership of the function object it is given,
+    // and the value it returns is freed here.
+    unsafe {
+        let raw = ctx.as_raw().as_ptr();
+        let func = qjs::JS_ReadObject(raw, bytes.as_ptr(), bytes.len() as _, qjs::JS_READ_OBJ_BYTECODE as i32);
+        if qjs::JS_VALUE_GET_TAG(func) == qjs::JS_TAG_EXCEPTION {
+            return Err(RuntimeError::CompileError(QuickJsRuntime::catch_message(ctx)));
+        }
+        let result = qjs::JS_EvalFunction(raw, func);
+        if qjs::JS_VALUE_GET_TAG(result) == qjs::JS_TAG_EXCEPTION {
+            return Err(RuntimeError::JsException(QuickJsRuntime::catch_message(ctx)));
+        }
+        qjs::JS_FreeValue(raw, result);
+        Ok(())
     }
 }
 
@@ -494,6 +584,17 @@ struct RegisterState {
 /// Registers every `__glyx_*` binding for this backend. A plain fn item
 /// with a named `'js` generic (not a closure — see `register_core_bindings`'s
 /// doc comment for why that distinction matters here).
+/// Ids for images made by `__glyx_createImage`, unique across windows (an id only needs to be unique within one).
+static NEXT_IMAGE_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// `{ width, height }` as a real object (no JSON text in between).
+fn size_object<'js>(ctx: &Ctx<'js>, width: u32, height: u32) -> rquickjs::Result<rquickjs::Value<'js>> {
+    let obj = rquickjs::Object::new(ctx.clone())?;
+    obj.set("width", width)?;
+    obj.set("height", height)?;
+    Ok(obj.into_value())
+}
+
 fn do_register<'js>(ctx: Ctx<'js>, reg: RegisterState) -> rquickjs::Result<()> {
     let globals = ctx.globals();
 
@@ -662,18 +763,32 @@ fn do_register<'js>(ctx: Ctx<'js>, reg: RegisterState) -> rquickjs::Result<()> {
         globals.set("__glyx_setFocus", set_focus_fn)?;
     }
     {
-        let create_image_fn = Function::new(ctx.clone(), move |_path: String, _w: Opt<Option<f64>>, _h: Opt<Option<f64>>| -> u32 {
-            // Image loading isn't ported yet (needs glyx_security path
-            // resolution + SceneCommand::CreateImage wiring) — returns an
-            // id so callers don't crash, but nothing will actually render.
-            log::warn!("QuickJsRuntime: __glyx_createImage is not yet implemented");
-            0
+        // `__glyx_createImage(path, width?, height?) -> id`, as on V8 (`create_image_callback`): a local path must be
+        // readable under the app's fs capability (a `data:` or http(s) URL is not a local read); the optional size is
+        // a hint for rasterizing an SVG at the size it is shown. The decode happens in glyx-core when it applies the
+        // command, so the id is usable at once (it draws nothing until the image has loaded).
+        let frame = Rc::clone(&reg.frame_scene);
+        let create_image_fn = Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String, w: Opt<Option<f64>>, h: Opt<Option<f64>>| -> rquickjs::Result<u32> {
+            let is_local = !path.starts_with("data:") && !path.starts_with("http://") && !path.starts_with("https://");
+            let path = if is_local {
+                match glyx_security::resolve_and_check_read(std::path::Path::new(&path)) {
+                    Ok(c) => c.to_string_lossy().into_owned(),
+                    Err(e) => return Err(rquickjs::Exception::throw_message(&ctx, &format!("createImage denied: {e}"))),
+                }
+            } else {
+                path
+            };
+            let width  = w.0.flatten().filter(|v| *v > 0.0).map(|v| v as f32);
+            let height = h.0.flatten().filter(|v| *v > 0.0).map(|v| v as f32);
+            let id = NEXT_IMAGE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            frame.borrow_mut().push(SceneCommand::CreateImage { id, path, width, height });
+            Ok(id)
         })?;
         globals.set("__glyx_createImage", create_image_fn)?;
     }
 
     // ── Event polling + layout (drives the JS-side event dispatcher and
-    //    hit-testing — see events.js's dispatchEvents/getLayout usage) ────
+    //    hit-testing — see events.ts's dispatchEvents/getLayout usage) ────
     {
         let events = reg.events.clone();
         let poll_events_fn = Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<rquickjs::Value<'js>> {
@@ -688,7 +803,7 @@ fn do_register<'js>(ctx: Ctx<'js>, reg: RegisterState) -> rquickjs::Result<()> {
         // — mirrors V8's `get_layout_callback` (`bind_core.rs`). Found alongside
         // `__glyx_measure_text` below: both were missed by the earlier JSON-removal
         // pass (Work Items 1-3), which covered props/input events but not every
-        // JSON-returning binding. `getLayout` is called from `events.js`'s hit-test
+        // JSON-returning binding. `getLayout` is called from `events.ts`'s hit-test
         // path (`findTopmostSolid` → `hitTest`), likely once per solid node per
         // click/hit-test pass — a real hot path, not a rare one.
         let get_layout_fn = Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: u32| -> rquickjs::Result<rquickjs::Value<'js>> {
@@ -707,8 +822,11 @@ fn do_register<'js>(ctx: Ctx<'js>, reg: RegisterState) -> rquickjs::Result<()> {
                     obj.set("boxY", by)?;
                     obj.set("boxWidth", bw)?;
                     obj.set("boxHeight", bh)?;
-                    if let Some(&[_, _, _, ch]) = cache.get(&(id | 0x8000_0000)) {
+                    if let Some(&[_, _, cw, ch]) = cache.get(&(id | 0x8000_0000)) {
                         obj.set("contentHeight", ch)?;
+                        if cw > 0.0 {
+                            obj.set("contentWidth", cw)?;
+                        }
                     }
                     Ok(obj.into_value())
                 }
@@ -721,16 +839,17 @@ fn do_register<'js>(ctx: Ctx<'js>, reg: RegisterState) -> rquickjs::Result<()> {
     // ── Text measurement (table auto-sizing, caret hit-testing) ────────
     {
         let text_measure = Arc::clone(&reg.text_measure);
-        let measure_text_fn = Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String, font_size: Opt<Option<f64>>, max_width: Opt<Option<f64>>, style: Opt<Option<String>>, line_height: Opt<Option<f64>>| -> rquickjs::Result<rquickjs::Value<'js>> {
+        let measure_text_fn = Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String, font_size: Opt<Option<f64>>, max_width: Opt<Option<f64>>, style: Opt<Option<String>>, line_height: Opt<Option<f64>>, font: Opt<rquickjs::Value<'js>>| -> rquickjs::Result<rquickjs::Value<'js>> {
             let font_size = font_size.0.flatten().unwrap_or(14.0) as f32;
             let mw = max_width.0.flatten().unwrap_or(0.0);
             let max_width = if mw.is_finite() && mw > 0.0 { mw as f32 } else { 1.0e6 };
             let style = style.0.flatten().unwrap_or_default();
             let (bold, italic) = (style.contains("bold"), style.contains("italic"));
             let line_height = line_height.0.flatten().map(|v| v as f32);
+            let family = font_id_of(font.0);
             let mut tm = text_measure.lock();
-            let (w, h) = if bold || italic || line_height.is_some() {
-                let layout = tm.styled_label(&text, font_size, max_width, bold, italic, line_height);
+            let (w, h) = if bold || italic || line_height.is_some() || family != 0 {
+                let layout = tm.styled_label_in(&text, font_size, max_width, bold, italic, line_height, family);
                 (layout.width(), layout.height())
             } else {
                 tm.measure(&text, font_size, max_width)
@@ -744,27 +863,29 @@ fn do_register<'js>(ctx: Ctx<'js>, reg: RegisterState) -> rquickjs::Result<()> {
     }
     {
         let text_measure = Arc::clone(&reg.text_measure);
-        let char_at_x_fn = Function::new(ctx.clone(), move |text: String, font_size: Opt<Option<f64>>, max_width: Opt<Option<f64>>, x: Opt<Option<f64>>, style: Opt<Option<String>>| -> u32 {
+        let char_at_x_fn = Function::new(ctx.clone(), move |text: String, font_size: Opt<Option<f64>>, max_width: Opt<Option<f64>>, x: Opt<Option<f64>>, style: Opt<Option<String>>, font: Opt<rquickjs::Value<'js>>| -> u32 {
             let font_size = font_size.0.flatten().unwrap_or(16.0) as f32;
             let mw = max_width.0.flatten().unwrap_or(0.0);
             let max_width = if mw.is_finite() && mw > 0.0 { mw as f32 } else { 1.0e6 };
             let x = x.0.flatten().unwrap_or(0.0) as f32;
             let style = style.0.flatten().unwrap_or_default();
             let (bold, italic) = (style.contains("bold"), style.contains("italic"));
-            text_measure.lock().char_at_x_styled(&text, font_size, max_width, x, bold, italic) as u32
+            let family = font_id_of(font.0);
+            text_measure.lock().char_at_x_styled_in(&text, font_size, max_width, x, bold, italic, family) as u32
         })?;
         globals.set("__glyx_text_char_at_x", char_at_x_fn)?;
     }
     {
         let text_measure = Arc::clone(&reg.text_measure);
-        let cursor_x_fn = Function::new(ctx.clone(), move |text: String, font_size: Opt<Option<f64>>, max_width: Opt<Option<f64>>, char_idx: Opt<Option<f64>>, style: Opt<Option<String>>| -> f64 {
+        let cursor_x_fn = Function::new(ctx.clone(), move |text: String, font_size: Opt<Option<f64>>, max_width: Opt<Option<f64>>, char_idx: Opt<Option<f64>>, style: Opt<Option<String>>, font: Opt<rquickjs::Value<'js>>| -> f64 {
             let font_size = font_size.0.flatten().unwrap_or(16.0) as f32;
             let mw = max_width.0.flatten().unwrap_or(0.0);
             let max_width = if mw.is_finite() && mw > 0.0 { mw as f32 } else { 1.0e6 };
             let char_idx = char_idx.0.flatten().unwrap_or(0.0).max(0.0) as usize;
             let style = style.0.flatten().unwrap_or_default();
             let (bold, italic) = (style.contains("bold"), style.contains("italic"));
-            text_measure.lock().cursor_x_at_styled(&text, font_size, max_width, char_idx, bold, italic) as f64
+            let family = font_id_of(font.0);
+            text_measure.lock().cursor_x_at_styled_in(&text, font_size, max_width, char_idx, bold, italic, family) as f64
         })?;
         globals.set("__glyx_text_cursor_x", cursor_x_fn)?;
     }
@@ -803,14 +924,14 @@ fn do_register<'js>(ctx: Ctx<'js>, reg: RegisterState) -> rquickjs::Result<()> {
         let getter = w.get_window_size.clone();
         let f = Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<rquickjs::Value<'js>> {
             let (width, height) = getter();
-            ctx.json_parse(format!("{{\"width\":{width},\"height\":{height}}}"))
+            size_object(&ctx, width, height)
         })?;
         globals.set("__glyx_getWindowSize", f)?;
 
         let getter = w.get_screen_size.clone();
         let f = Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<rquickjs::Value<'js>> {
             match getter() {
-                Some((width, height)) => ctx.json_parse(format!("{{\"width\":{width},\"height\":{height}}}")),
+                Some((width, height)) => size_object(&ctx, width, height),
                 None => Ok(rquickjs::Value::new_null(ctx.clone())),
             }
         })?;
@@ -840,6 +961,7 @@ fn do_register<'js>(ctx: Ctx<'js>, reg: RegisterState) -> rquickjs::Result<()> {
             crate::menubar_api::set(hwnd, &json, crate::menubar_api::sink(Arc::clone(&events), redraw.clone()))
         })?)?;
         globals.set("__glyx_menubar_clear", Function::new(ctx.clone(), move || crate::menubar_api::clear(hwnd))?)?;
+        globals.set("__glyx_contextmenu_show", Function::new(ctx.clone(), move |json: String, x: Option<f64>, y: Option<f64>| crate::menubar_api::popup(hwnd, &json, x.zip(y)))?)?;
     }
 
     // `__glyx_battery_getStatus() -> Promise<JSON | null>` — real
@@ -1043,8 +1165,12 @@ fn do_register<'js>(ctx: Ctx<'js>, reg: RegisterState) -> rquickjs::Result<()> {
         let f = Function::new(ctx.clone(), move |ctx: Ctx<'js>, handle: u32| -> rquickjs::Result<rquickjs::Value<'js>> {
             let msgs: Vec<String> = handles.lock().get(&handle)
                 .map(|h| h.inbox.lock().drain(..).collect()).unwrap_or_default();
-            let json = serde_json::to_string(&msgs).unwrap_or_else(|_| "[]".to_string());
-            ctx.json_parse(json)
+            // An array of the strings, built directly: no JSON text in between.
+            let arr = rquickjs::Array::new(ctx.clone())?;
+            for (i, m) in msgs.into_iter().enumerate() {
+                arr.set(i, m)?;
+            }
+            Ok(arr.into_value())
         })?;
         globals.set("__glyx_ws_poll", f)?;
 
@@ -1197,6 +1323,10 @@ fn do_register<'js>(ctx: Ctx<'js>, reg: RegisterState) -> rquickjs::Result<()> {
         globals.set("__glyx_restart", Function::new(ctx.clone(), move || crate::quickjs_sys::restart(&window))?)?;
     }
     globals.set("__glyx_platform", Function::new(ctx.clone(), crate::quickjs_sys::platform)?)?;
+    globals.set("__glyx_settings_list", Function::new(ctx.clone(), crate::quickjs_sys::settings_list)?)?;
+    globals.set("__glyx_settings_set", Function::new(ctx.clone(), crate::quickjs_sys::settings_set)?)?;
+    globals.set("__glyx_settings_reset", Function::new(ctx.clone(), crate::quickjs_sys::settings_reset)?)?;
+    globals.set("__glyx_settings_poll", Function::new(ctx.clone(), crate::quickjs_sys::settings_poll)?)?;
     globals.set("__glyx_getEnv", Function::new(ctx.clone(), crate::quickjs_sys::get_env)?)?;
     globals.set("__glyx_collect_memory", Function::new(ctx.clone(), crate::quickjs_sys::collect_memory)?)?;
     {
@@ -1232,7 +1362,7 @@ fn do_register<'js>(ctx: Ctx<'js>, reg: RegisterState) -> rquickjs::Result<()> {
         globals.set("__glyx_audio_play", f)?;
 
         // Audio handle IDs cross the JS boundary as strings (the SDK's
-        // `api.js` does `const id = String(JSON.parse(rawId))`, mirroring
+        // `api.ts` does `const id = String(JSON.parse(rawId))`, mirroring
         // V8's `uint32_value()` which auto-coerces numeric strings — rquickjs
         // does not, so every handle-taking binding here parses from `String`.
         let sinks = reg.audio_sinks.clone(); let trackers = reg.audio_trackers.clone();
@@ -1396,14 +1526,33 @@ fn do_register<'js>(ctx: Ctx<'js>, reg: RegisterState) -> rquickjs::Result<()> {
         let commands = reg.backend_commands.clone();
         let js_backend_commands = Rc::clone(&reg.js_backend_commands);
         let queue = reg.queue.clone(); let tokio = reg.tokio.clone(); let redraw = reg.redraw.clone();
+        let window_id = reg.my_handle;
         let f = Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String, args_json: Opt<Option<String>>| {
-            crate::quickjs_ipc::backend_call(
+            // The command's future is spawned inside this call; it runs as this window's work (see `crate::as_window`).
+            crate::with_caller_window(window_id, || crate::quickjs_ipc::backend_call(
                 ctx, name, args_json.0.flatten().unwrap_or_else(|| "{}".to_string()), commands.clone(),
                 Rc::clone(&js_backend_commands),
                 Arc::clone(&queue), tokio.clone(), redraw.clone(),
-            )
+            ))
         })?;
         globals.set("__glyx_backend_call", f)?;
+        // This engine's JSON is slow, so JavaScript should hand Rust commands to `__glyx_backend_call2`
+        // (native JSON) rather than stringify and parse in JS; V8's is fast, so it does not set this.
+        globals.set("__glyx_nativeJson", true)?;
+
+        // The JSON-free variant (see `quickjs_ipc::backend_call_value`); `@glyx-dev/react` uses it when present.
+        let commands = reg.backend_commands.clone();
+        let js_backend_commands = Rc::clone(&reg.js_backend_commands);
+        let queue = reg.queue.clone(); let tokio = reg.tokio.clone(); let redraw = reg.redraw.clone();
+        let window_id = reg.my_handle;
+        let f = Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String, args: Opt<Value<'js>>| {
+            crate::with_caller_window(window_id, || crate::quickjs_ipc::backend_call_value(
+                ctx, name, args.0, commands.clone(),
+                Rc::clone(&js_backend_commands),
+                Arc::clone(&queue), tokio.clone(), redraw.clone(),
+            ))
+        })?;
+        globals.set("__glyx_backend_call2", f)?;
     }
 
     // ── AI (crate::quickjs_ai) — static glyx-ai path when feature "ai" is
@@ -1447,7 +1596,8 @@ fn do_register<'js>(ctx: Ctx<'js>, reg: RegisterState) -> rquickjs::Result<()> {
             { let opts_raw = opts.0.flatten().unwrap_or_else(|| "{}".to_string());
               crate::quickjs_ai::ai_transcribe(ctx, audio_path, opts_raw, model_cache.clone(), Arc::clone(&queue), tokio.clone(), redraw.clone()) }
             #[cfg(not(feature = "ai"))]
-            { let _ = &opts; crate::quickjs_ai::ai_transcribe(ctx, audio_path, ai_cap, Arc::clone(&queue), tokio.clone(), redraw.clone()) }
+            { let opts_raw = opts.0.flatten().unwrap_or_else(|| "{}".to_string());
+              crate::quickjs_ai::ai_transcribe(ctx, audio_path, opts_raw, ai_cap, Arc::clone(&queue), tokio.clone(), redraw.clone()) }
         })?;
         globals.set("__glyx_ai_transcribe", f)?;
 
@@ -1553,6 +1703,7 @@ fn do_register<'js>(ctx: Ctx<'js>, reg: RegisterState) -> rquickjs::Result<()> {
         globals.set("__glyx_menubar_set_enabled", Function::new(ctx.clone(), |id: String, on: bool| crate::menubar_api::set_enabled(&id, on))?)?;
         globals.set("__glyx_menubar_set_checked", Function::new(ctx.clone(), |id: String, on: bool| crate::menubar_api::set_checked(&id, on))?)?;
         globals.set("__glyx_menubar_supported", Function::new(ctx.clone(), crate::menubar_api::supported)?)?;
+        globals.set("__glyx_contextmenu_supported", Function::new(ctx.clone(), crate::menubar_api::popup_supported)?)?;
     }
 
     // ── Canvas / webview messaging (crate::quickjs_canvas) ──────────────
@@ -1568,6 +1719,14 @@ fn do_register<'js>(ctx: Ctx<'js>, reg: RegisterState) -> rquickjs::Result<()> {
             crate::quickjs_canvas::canvas_flush(id, f32buf, float_count, u8buf, str_len, append, &frame)
         })?;
         globals.set("__glyx_canvas_flush", f)?;
+
+        let frame = Rc::clone(&reg.frame_scene);
+        let f = Function::new(ctx.clone(), move |id: u32, width: u32, height: u32, scale: f64, region: Opt<Vec<f64>>, raw: Opt<bool>| -> u32 {
+            let r = region.0.unwrap_or_default();
+            let at = |i: usize| r.get(i).copied().unwrap_or(0.0).max(0.0) as u32;
+            crate::quickjs_canvas::canvas_export(id, width, height, scale as f32, [at(0), at(1), at(2), at(3)], raw.0.unwrap_or(false), &frame)
+        })?;
+        globals.set("__glyx_canvas_export", f)?;
     }
     #[cfg(feature = "canvas3d")]
     {
@@ -1621,6 +1780,24 @@ fn props_from_value(v: rquickjs::Value) -> NodeProps {
     parse_props_value(v)
 }
 
+/// The `glyx_text::font_id` for the optional last argument of the measuring calls: a `fontFamily` string, or an object with `family`,
+/// `variations` (`fontVariationSettings`) and `features` (`fontFeatureSettings`); `0` (the default font) when it asks for nothing.
+fn font_id_of(font: Option<rquickjs::Value<'_>>) -> glyx_text::FamilyId {
+    let Some(v) = font else { return 0 };
+    if let Some(s) = v.as_string().and_then(|s| s.to_string().ok()) {
+        return glyx_text::font_id(Some(&s), None, None);
+    }
+    if let Some(o) = v.as_object() {
+        let family: Option<String> = o.get("family").ok().flatten();
+        let variations: Option<String> = o.get("variations").ok().flatten();
+        let features: Option<String> = o.get("features").ok().flatten();
+        if family.is_some() || variations.is_some() || features.is_some() {
+            return glyx_text::font_id_with_features(family.as_deref(), variations.as_deref(), None, features.as_deref());
+        }
+    }
+    0
+}
+
 /// `__glyx_text_pos_at` / `__glyx_text_caret_at` opts → shaping + placement,
 /// via the same `text_props` mapping render.rs uses (mirrors V8's
 /// `text_geometry_from_opts` in bind_core.rs).
@@ -1640,7 +1817,7 @@ fn text_geometry_from_opts(opts: Option<rquickjs::Value>) -> (glyx_text::TextSty
     (crate::text_props::text_style(&props), crate::text_props::text_box(&props, w, h))
 }
 
-/// Build the JS array of `{type, ...fields}` event objects that `events.js`'s
+/// Build the JS array of `{type, ...fields}` event objects that `events.ts`'s
 /// `dispatchEvents()` consumes — mirrors V8's `poll_events_callback`
 /// object-construction 1:1, but constructs `rquickjs::Object`s directly
 /// instead of round-tripping through a JSON string + `ctx.json_parse`.
@@ -1660,11 +1837,16 @@ fn input_events_to_array<'js>(
                 obj.set("pressed", *pressed)?;
                 obj.set("target", *target)?;
             }
-            InputEvent::CursorMoved { x, y, target } => {
+            InputEvent::CursorMoved { x, y, target, trail } => {
                 obj.set("type", "cursorMoved")?;
                 obj.set("x", *x as f64)?;
                 obj.set("y", *y as f64)?;
                 obj.set("target", *target)?;
+                if !trail.is_empty() {
+                    let arr = rquickjs::Array::new(ctx.clone())?;
+                    for (k, v) in trail.iter().enumerate() { arr.set(k, *v as f64)?; }
+                    obj.set("trail", arr)?;
+                }
             }
             InputEvent::DragStart { x, y } => {
                 obj.set("type", "dragStart")?;
@@ -1691,14 +1873,31 @@ fn input_events_to_array<'js>(
                     obj.set("text", t.as_str())?;
                 }
             }
-            InputEvent::Scroll { delta_y } => {
+            InputEvent::Scroll { delta_x, delta_y } => {
                 obj.set("type", "scroll")?;
+                obj.set("deltaX", *delta_x as f64)?;
                 obj.set("deltaY", *delta_y as f64)?;
             }
             InputEvent::ScrollbarDrag { node_id, scroll_y } => {
                 obj.set("type", "scrollbarDrag")?;
                 obj.set("nodeId", *node_id as f64)?;
                 obj.set("scrollY", *scroll_y as f64)?;
+            }
+            InputEvent::CanvasExport { req_id, data, error } => {
+                obj.set("type", "canvasExport")?;
+                obj.set("reqId", *req_id as f64)?;
+                if !data.is_empty() { obj.set("data", data.as_str())?; }
+                if !error.is_empty() { obj.set("error", error.as_str())?; }
+            }
+            InputEvent::ScrollbarDragX { node_id, scroll_x } => {
+                obj.set("type", "scrollbarDragX")?;
+                obj.set("nodeId", *node_id as f64)?;
+                obj.set("scrollX", *scroll_x as f64)?;
+            }
+            InputEvent::ScrollIntoViewX { node_id, scroll_x } => {
+                obj.set("type", "scrollIntoViewX")?;
+                obj.set("nodeId", *node_id as f64)?;
+                obj.set("scrollX", *scroll_x as f64)?;
             }
             InputEvent::ScrollIntoView { node_id, scroll_y } => {
                 obj.set("type", "scrollIntoView")?;
@@ -1823,6 +2022,10 @@ impl JsRuntime for QuickJsRuntime {
                 extensions.len()
             );
         }
+    }
+
+    fn eval_precompiled(&mut self, compiled: &[u8], _source: &str) -> Option<Result<(), RuntimeError>> {
+        Some(self.ctx.with(|ctx| run_bytecode(&ctx, compiled)))
     }
 
     fn eval(&mut self, source: &str) -> Result<String, RuntimeError> {
@@ -1963,11 +2166,24 @@ mod tests {
     /// Same as `new_runtime`, but with one JS plugin loaded — for exercising
     /// `eval_js_plugins`/`backend_call`'s JS-command path end to end.
     fn new_runtime_with_plugin(prefix: Option<&str>, bundled_js: &str, global_name: &str) -> (tokio::runtime::Runtime, QuickJsRuntime) {
+        new_runtime_with_registry(prefix, bundled_js, global_name, Arc::new(std::collections::HashMap::new()))
+    }
+
+    /// A runtime with one JS plugin and a registry of Rust commands.
+    fn new_runtime_with_registry(
+        prefix: Option<&str>, bundled_js: &str, global_name: &str, backend_commands: crate::BackendRegistry,
+    ) -> (tokio::runtime::Runtime, QuickJsRuntime) {
+        new_runtime_for_window(0, prefix, bundled_js, global_name, backend_commands)
+    }
+
+    /// The same, as the runtime of window `window` (what backend commands are told about their caller).
+    fn new_runtime_for_window(
+        window: u32, prefix: Option<&str>, bundled_js: &str, global_name: &str, backend_commands: crate::BackendRegistry,
+    ) -> (tokio::runtime::Runtime, QuickJsRuntime) {
         let tokio_rt = tokio::runtime::Runtime::new().expect("tokio runtime should build");
         let perf = Arc::new(parking_lot::Mutex::new(glyx_perf::PerfState::new()));
         let ipc_bus = crate::bindings::new_ipc_bus();
         let next_window_id = Arc::new(std::sync::atomic::AtomicU32::new(1));
-        let backend_commands: crate::BackendRegistry = Arc::new(std::collections::HashMap::new());
         let js_plugins: crate::JsPlugins = Arc::new(vec![crate::JsPlugin {
             prefix: prefix.map(String::from),
             bundled_js: bundled_js.to_string(),
@@ -1977,7 +2193,7 @@ mod tests {
         }]);
         let rt = QuickJsRuntime::new_with_ipc(
             perf, tokio_rt.handle().clone(), None, None,
-            ipc_bus, 0, next_window_id, backend_commands, js_plugins,
+            ipc_bus, window, next_window_id, backend_commands, js_plugins,
         ).expect("QuickJsRuntime::new_with_ipc should succeed");
         (tokio_rt, rt)
     }
@@ -2029,6 +2245,374 @@ mod tests {
         rt.tick();
         let out = rt.eval("globalThis.__err").expect("eval should succeed");
         assert!(out.contains("no such command"), "got: {out}");
+    }
+
+    // ── __glyx_backend_call2: no JSON round trip for JS plugins ──────────────
+
+    const PLUGIN_JS: &str = "globalThis.__glyx_plugin_notes = {         touch:  async function(a) { a.touched = true; return a; },         digits: async function() { return '123'; },         truth:  async function() { return 'true'; },         plain:  function() { return 42; },         size:   async function(u8) { return u8.byteLength; },         kind:   async function(a) { return typeof a; },         boom:   function() { throw new Error('sync failure'); }     };";
+
+    fn call2_runtime() -> (tokio::runtime::Runtime, QuickJsRuntime) {
+        let mut b = crate::BackendRegistryBuilder::new();
+        b.add("echo", |args| async move { Ok(args) });
+        b.add("fails", |_| async move { Err("nope".to_string()) });
+        b.add("text", |_| async move { Ok("\"123\"".to_string()) });
+        b.add("count", |_| async move { Ok("5".to_string()) });
+        b.add("rows", |_| async move { Ok("  [{\"id\":1,\"name\":\"a\"},{\"id\":2,\"name\":\"b\"}]".to_string()) });
+        b.add("broken", |_| async move { Ok("{not json".to_string()) });
+        b.add_bytes("rev", |mut v| async move { v.reverse(); Ok(v) });
+        b.add_bytes("boom", |_| async move { Err("bytes failed".to_string()) });
+        b.add_bytes_gated("secret", &["fs"], |v| async move { Ok(v) });
+        new_runtime_with_registry(Some("notes"), PLUGIN_JS, "__glyx_plugin_notes", b.build())
+    }
+
+    #[test]
+    fn call2_hands_a_js_plugin_the_very_object_it_was_given() {
+        let (_t, mut rt) = call2_runtime();
+        rt.eval(
+            "globalThis.__arg = { n: 1 }; globalThis.__same = null;              __glyx_backend_call2('notes.touch', globalThis.__arg).then(r => { globalThis.__same = (r === globalThis.__arg); });"
+        ).unwrap();
+        rt.tick();
+        assert_eq!(rt.eval("String(globalThis.__same)").unwrap(), "true", "the plugin must get and return the same object, not a copy");
+        assert_eq!(rt.eval("String(globalThis.__arg.touched)").unwrap(), "true", "its change is visible to the caller");
+    }
+
+    #[test]
+    fn call2_keeps_what_json_cannot_carry() {
+        let (_t, mut rt) = call2_runtime();
+        rt.eval(
+            "globalThis.__size = null; globalThis.__kind = null;              __glyx_backend_call2('notes.size', new Uint8Array(5)).then(r => { globalThis.__size = r; });              __glyx_backend_call2('notes.kind', undefined).then(r => { globalThis.__kind = r; });"
+        ).unwrap();
+        rt.tick();
+        assert_eq!(rt.eval("String(globalThis.__size)").unwrap(), "5", "a typed array arrives as a typed array");
+        assert_eq!(rt.eval("String(globalThis.__kind)").unwrap(), "undefined", "no argument stays undefined");
+    }
+
+    #[test]
+    fn call2_leaves_a_plugins_result_alone() {
+        let (_t, mut rt) = call2_runtime();
+        rt.eval(
+            "globalThis.__r = [];              __glyx_backend_call2('notes.digits').then(r => { __r.push(typeof r + ':' + r); });              __glyx_backend_call2('notes.truth').then(r => { __r.push(typeof r + ':' + r); });              globalThis.__plain = __glyx_backend_call2('notes.plain');"
+        ).unwrap();
+        rt.tick();
+        assert_eq!(rt.eval("__r.join(',')").unwrap(), "string:123,string:true", "string results stay strings");
+        assert_eq!(rt.eval("String(__plain)").unwrap(), "42", "a plugin function that is not async returns its value as-is");
+    }
+
+    #[test]
+    fn call2_a_plugin_that_throws_synchronously_throws_to_the_caller() {
+        let (_t, mut rt) = call2_runtime();
+        let out = rt.eval("try { __glyx_backend_call2('notes.boom'); 'no throw' } catch (e) { 'threw: ' + e.message }").unwrap();
+        assert_eq!(out, "threw: sync failure");
+    }
+
+    #[test]
+    fn call2_stringifies_arguments_for_a_rust_command_and_marks_the_promise() {
+        let (_t, mut rt) = call2_runtime();
+        rt.eval(
+            "globalThis.__out = [];              const p = __glyx_backend_call2('echo', { a: [1, 2], b: 'x' });              __out.push('marked:' + p.__glyxRaw);              p.then(r => { __out.push(typeof r + ':' + JSON.stringify(r)); });              __glyx_backend_call2('echo').then(r => { __out.push('noarg:' + r); });"
+        ).unwrap();
+        for _ in 0..50 { rt.tick(); std::thread::sleep(std::time::Duration::from_millis(5)); }
+        let out = rt.eval("__out.join('|')").unwrap();
+        assert!(out.contains("marked:true"), "got: {out}");
+        // An object result arrives already parsed (natively), not as text.
+        assert!(out.contains(r#"object:{"a":[1,2],"b":"x"}"#), "got: {out}");
+        assert!(out.contains("noarg:[object Object]"), "got: {out}");
+    }
+
+    #[test]
+    fn call2_parses_object_and_array_results_natively_and_leaves_the_rest_as_text() {
+        let (_t, mut rt) = call2_runtime();
+        rt.eval(
+            "globalThis.__out = [];              const note = (k) => (r) => { __out.push(k + '=' + typeof r + ':' + (typeof r === 'string' ? r : JSON.stringify(r))); };              __glyx_backend_call2('rows').then(note('rows'));              __glyx_backend_call2('text').then(note('text'));              __glyx_backend_call2('count').then(note('count'));              __glyx_backend_call2('broken').then(note('broken'));              __glyx_backend_call('rows').then(note('v1'));"
+        ).unwrap();
+        for _ in 0..50 { rt.tick(); std::thread::sleep(std::time::Duration::from_millis(5)); }
+        let out = rt.eval("__out.sort().join('|')").unwrap();
+        // Scalars and strings stay JSON text for the JS wrapper to parse (a JSON string literal must not be
+        // parsed twice); text that is not JSON stays text for the wrapper's fallback.
+        assert!(out.contains(r#"rows=object:[{"id":1,"name":"a"},{"id":2,"name":"b"}]"#), "got: {out}");
+        assert!(out.contains("text=string:\"123\""), "got: {out}");
+        assert!(out.contains("count=string:5"), "got: {out}");
+        assert!(out.contains("broken=string:{not json"), "got: {out}");
+        // `__glyx_backend_call` is documented to resolve with the string, and still does.
+        assert!(out.contains(r#"v1=string:  [{"id":1,"name":"a"},{"id":2,"name":"b"}]"#), "got: {out}");
+    }
+
+    #[test]
+    fn call2_a_plugin_promise_is_not_marked_and_unknown_or_failing_commands_reject() {
+        let (_t, mut rt) = call2_runtime();
+        rt.eval(
+            "globalThis.__out = [];              __out.push('plugin-marked:' + __glyx_backend_call2('notes.digits').__glyxRaw);              __glyx_backend_call2('missing').catch(e => { __out.push('missing:' + e.message); });              __glyx_backend_call2('fails').catch(e => { __out.push('fails:' + e.message + ':' + (e instanceof Error)); });"
+        ).unwrap();
+        for _ in 0..50 { rt.tick(); std::thread::sleep(std::time::Duration::from_millis(5)); }
+        let out = rt.eval("__out.join('|')").unwrap();
+        assert!(out.contains("plugin-marked:undefined"), "got: {out}");
+        assert!(out.contains("no such command"), "got: {out}");
+        // Both engines reject with a real Error, so `e.message` works on either.
+        assert!(out.contains("fails:nope:true"), "got: {out}");
+    }
+
+    /// Old path against new path, for a small and a large argument. Run by hand:
+    ///   cargo test -p glyx-runtime --no-default-features --features quickjs --release -- --ignored --nocapture bench_backend
+    #[test]
+    #[ignore]
+    fn bench_backend_call_paths() {
+        let mut b = crate::BackendRegistryBuilder::new();
+        b.add("echo", |args| async move { Ok(args) });
+        b.add_bytes("echo_bytes", |v| async move { Ok(v) });
+        let (_t, mut rt) = new_runtime_with_registry(Some("bench"), crate::BENCH_PLUGIN_JS, "__glyx_plugin_bench", b.build());
+        // The same loop with NO native call: build the object and settle a promise on it. This is the
+        // engine alone, the floor under every number below.
+        {
+            let n = 100_000u32;
+            let start = std::time::Instant::now();
+            rt.eval(&format!(
+                "globalThis.__done = 0; (() => {{ for (let i = 0; i < {n}; i++) {{ Promise.resolve({{ id: i, title: 'hello', done: false }}).then(() => {{ __done++; }}); }} }})();"
+            )).unwrap();
+            let mut spins = 0u32;
+            while rt.eval("String(__done)").unwrap() != n.to_string() {
+                rt.tick();
+                spins += 1;
+                assert!(spins < 2_000_000, "promises did not settle");
+            }
+            let secs = start.elapsed().as_secs_f64();
+            println!("QuickJS plain JavaScript, no native call (object + promise): {:>9.2} ms total, {:>8.2} us/iteration  ({n})", secs * 1000.0, secs * 1e6 / n as f64);
+        }
+        // What the engine's own JSON costs for the large argument, per call: the floor under a Rust command.
+        rt.eval(
+            "(() => { const a = Array.from({ length: 1000 }, (_, k) => ({ id: k, name: 'item ' + k, tags: ['a', 'b'], ok: true })); \
+              let t = Date.now(); for (let i = 0; i < 300; i++) JSON.stringify(a); const st = (Date.now() - t) / 300; \
+              const s = JSON.stringify(a); t = Date.now(); for (let i = 0; i < 300; i++) JSON.parse(s); const pa = (Date.now() - t) / 300; \
+              globalThis.__json = 'stringify ' + st.toFixed(2) + ' ms, parse ' + pa.toFixed(2) + ' ms, ' + s.length + ' bytes'; })()"
+        ).unwrap();
+        println!("QuickJS JSON of the 1000-item array, per call: {}", rt.eval("globalThis.__json").unwrap());
+        // The same 4000 numbers through a Rust command: as a JSON array (the JSON binding), and as a
+        // Float64Array through a binary command (add_bytes).
+        for (how, script) in [
+            ("JSON array    ", "(name, f) => __glyx_backend_call('echo', JSON.stringify(Array.from(f))).then(raw => Float64Array.from(JSON.parse(raw)))"),
+            ("binary lane   ", "(name, f) => __glyx_backend_call2('echo_bytes', f).then(ab => new Float64Array(ab))"),
+        ] {
+            let n = 2_000u32;
+            let start = std::time::Instant::now();
+            rt.eval(&format!(
+                "globalThis.__done = 0; (() => {{ const call = {script}; const f = Float64Array.from({{ length: 4000 }}, (_, i) => i * 1.5); \
+                 for (let i = 0; i < {n}; i++) {{ call('x', f).then((r) => {{ if (r.length === 4000) __done++; }}); }} }})();"
+            )).unwrap();
+            let mut spins = 0u32;
+            while rt.eval("String(__done)").unwrap() != n.to_string() {
+                rt.tick();
+                spins += 1;
+                if spins % 200 == 0 { std::thread::sleep(std::time::Duration::from_millis(1)); }
+                assert!(spins < 2_000_000, "calls did not finish");
+            }
+            let secs = start.elapsed().as_secs_f64();
+            println!("QuickJS 4000 numbers (32 KB) {how}: {:>9.2} ms total, {:>8.2} us/call  ({n} calls)", secs * 1000.0, secs * 1e6 / n as f64);
+        }
+        // For a Rust command, "call2" is what an app sees on this engine: `__glyx_nativeJson` tells `@glyx-dev/react`
+        // to keep using it (native stringify and parse). On V8 it would use the JSON binding ("old") after the first call.
+        for (kind, command, rust) in [("JS plugin", "bench.echo", false), ("Rust command", "echo", true)] {
+            for (label, n, large) in [("small object", 100_000u32, false), ("1000-item array", 2_000u32, true)] {
+                for new_path in [false, true] {
+                    let start = std::time::Instant::now();
+                    rt.eval(&crate::bench_script(new_path, n, large, command, rust)).unwrap();
+                    let mut spins = 0u32;
+                    while rt.eval("String(__done)").unwrap() != n.to_string() {
+                        rt.tick();
+                        spins += 1;
+                        if spins % 200 == 0 { std::thread::sleep(std::time::Duration::from_millis(1)); }
+                        assert!(spins < 2_000_000, "calls did not finish");
+                    }
+                    let secs = start.elapsed().as_secs_f64();
+                    println!(
+                        "QuickJS {:<12} {:<16} {:<4} path: {:>9.2} ms total, {:>8.2} us/call  ({n} calls)",
+                        kind, label, if !new_path { "old" } else if rust { "call2" } else { "new" }, secs * 1000.0, secs * 1e6 / n as f64
+                    );
+                }
+            }
+        }
+    }
+
+    // ── binary lane: add_bytes commands take and return raw bytes ────────────
+
+    #[test]
+    fn bytes_commands_take_buffers_and_views_and_answer_with_an_arraybuffer() {
+        let (_t, mut rt) = call2_runtime();
+        rt.eval(
+            "globalThis.__out = []; \
+             const show = (tag) => (r) => __out.push(tag + ':' + (r instanceof ArrayBuffer) + ':' + Array.from(new Uint8Array(r)).join(',')); \
+             __glyx_backend_call2('rev', new Uint8Array([1, 2, 3])).then(show('u8')); \
+             __glyx_backend_call2('rev', new Uint8Array([1, 2, 3, 4]).buffer).then(show('buffer')); \
+             __glyx_backend_call2('rev', new Uint8Array([9, 1, 2, 3]).subarray(1, 3)).then(show('view')); \
+             __glyx_backend_call2('rev', new DataView(new Uint8Array([5, 6, 7]).buffer, 1, 2)).then(show('dataview')); \
+             __glyx_backend_call2('rev', new Float64Array([1.5])).then((r) => __out.push('f64:' + r.byteLength)); \
+             __glyx_backend_call2('rev', new Uint8Array(0)).then(show('empty'));"
+        ).unwrap();
+        for _ in 0..50 { rt.tick(); std::thread::sleep(std::time::Duration::from_millis(5)); }
+        let out = rt.eval("__out.sort().join('|')").unwrap();
+        for expected in [
+            "u8:true:3,2,1",
+            "buffer:true:4,3,2,1",
+            "view:true:2,1",
+            "dataview:true:7,6",
+            "f64:8",
+            "empty:true:",
+        ] {
+            assert!(out.contains(expected), "missing {expected:?} in: {out}");
+        }
+    }
+
+    #[test]
+    fn bytes_commands_reject_what_is_not_bytes_and_their_own_errors_and_missing_capabilities() {
+        let (_t, mut rt) = call2_runtime();
+        rt.eval(
+            "globalThis.__out = []; \
+             const bad = (tag) => (e) => __out.push(tag + ':' + (e instanceof Error) + ':' + e.message); \
+             __glyx_backend_call2('rev', 'not bytes').catch(bad('string')); \
+             __glyx_backend_call2('rev', { a: 1 }).catch(bad('object')); \
+             __glyx_backend_call2('rev').catch(bad('none')); \
+             __glyx_backend_call2('boom', new Uint8Array(1)).catch(bad('boom')); \
+             __glyx_backend_call2('secret', new Uint8Array(1)).catch(bad('secret'));"
+        ).unwrap();
+        for _ in 0..50 { rt.tick(); std::thread::sleep(std::time::Duration::from_millis(5)); }
+        let out = rt.eval("__out.sort().join('|')").unwrap();
+        assert!(out.contains("string:true:backend.rev: expects an ArrayBuffer or a typed array"), "got: {out}");
+        assert!(out.contains("object:true:backend.rev: expects an ArrayBuffer or a typed array"), "got: {out}");
+        assert!(out.contains("none:true:backend.rev: expects an ArrayBuffer or a typed array"), "got: {out}");
+        assert!(out.contains("boom:true:bytes failed"), "got: {out}");
+        assert!(out.contains("secret:true:backend.secret: missing capability"), "got: {out}");
+    }
+
+    #[test]
+    fn a_command_is_told_which_window_called_it() {
+        let mut b = crate::BackendRegistryBuilder::new();
+        b.add("whoami", |_| async move { Ok(format!("{{\"window\":{}}}", crate::current_window().map_or("null".to_string(), |w| w.to_string()))) });
+        b.add_bytes("whoami_bytes", |_| async move { Ok(vec![crate::current_window().map_or(255, |w| w as u8)]) });
+        let registry = b.build();
+        for window in [5u32, 9] {
+            let (_t, mut rt) = new_runtime_for_window(window, Some("notes"), PLUGIN_JS, "__glyx_plugin_notes", registry.clone());
+            rt.eval(
+                "globalThis.__out = []; \
+                 const w = (r) => (typeof r === 'string' ? JSON.parse(r) : r).window; \
+                 __glyx_backend_call2('whoami', {}).then(r => __out.push('call2:' + w(r))); \
+                 __glyx_backend_call('whoami', '{}').then(r => __out.push('call:' + w(r))); \
+                 __glyx_backend_call2('whoami_bytes', new Uint8Array(0)).then(r => __out.push('bytes:' + new Uint8Array(r)[0]));"
+            ).unwrap();
+            for _ in 0..50 { rt.tick(); std::thread::sleep(std::time::Duration::from_millis(5)); }
+            let out = rt.eval("__out.sort().join('|')").unwrap();
+            for expected in [format!("call2:{window}"), format!("call:{window}"), format!("bytes:{window}")] {
+                assert!(out.contains(&expected), "missing {expected} in: {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_stream_commands_are_built_in_opening_needs_a_capability_and_the_rest_need_a_stream() {
+        // `build_backend_registry` adds them to every app's registry. Opening a file or a walk needs `fs` (none is granted in a test, so it
+        // rejects); every other call is about a stream that must be open, and none is, so it says so (close and cancel have nothing to do).
+        let (_t, mut rt) = new_runtime_with_registry(Some("notes"), PLUGIN_JS, "__glyx_plugin_notes", crate::build_backend_registry(&[]));
+        rt.eval(
+            "globalThis.__out = []; \
+             const bad = (tag) => (e) => __out.push(tag + ':' + e.message); \
+             const ok = (tag) => () => __out.push(tag + ':ok'); \
+             __glyx_backend_call2('glyx_stream.open', { path: 'x' }).catch(bad('open')); \
+             __glyx_backend_call2('glyx_stream.walk', { path: 'x' }).catch(bad('walk')); \
+             __glyx_backend_call2('glyx_stream.next', { id: 1, seq: 0 }).catch(bad('next')); \
+             __glyx_backend_call2('glyx_stream.pipe', { from: 1, to: 2 }).catch(bad('pipe')); \
+             __glyx_backend_call2('glyx_stream.progress', { id: 1 }).catch(bad('progress')); \
+             __glyx_backend_call2('glyx_stream.close', { id: 1 }).then(ok('close')); \
+             __glyx_backend_call2('glyx_stream.cancel', { id: 1 }).then(ok('cancel')); \
+             __glyx_backend_call2('glyx_stream.read', new Uint8Array([1, 0, 0, 0, 0, 0, 0, 0])).catch(bad('read')); \
+             __glyx_backend_call2('glyx_stream.write', new Uint8Array([1, 0, 0, 0, 5])).catch(bad('write'));"
+        ).unwrap();
+        for _ in 0..50 { rt.tick(); std::thread::sleep(std::time::Duration::from_millis(5)); }
+        let out = rt.eval("__out.sort().join('|')").unwrap();
+        for tag in ["open", "walk"] {
+            assert!(out.contains(&format!("{tag}:backend.glyx_stream.{tag}: missing capability")), "{tag} in: {out}");
+        }
+        for tag in ["next", "pipe", "progress", "read", "write"] {
+            assert!(out.contains(&format!("{tag}:stream ")) && out.contains("is not open"), "{tag} in: {out}");
+        }
+        assert!(out.contains("close:ok") && out.contains("cancel:ok"), "{out}");
+    }
+
+    #[test]
+    fn a_bytes_command_called_through_the_json_binding_says_what_it_is() {
+        let (_t, mut rt) = call2_runtime();
+        rt.eval(
+            "globalThis.__out = []; \
+             __glyx_backend_call('rev', '{}').catch((e) => __out.push(e.message));"
+        ).unwrap();
+        for _ in 0..50 { rt.tick(); std::thread::sleep(std::time::Duration::from_millis(5)); }
+        let out = rt.eval("__out.join('|')").unwrap();
+        assert!(out.contains("binary command"), "got: {out}");
+    }
+
+    /// What drawing one frame of a canvas grid costs on the JavaScript side: the real `GlyxCanvasContext`
+    /// (bundled with esbuild) writing 1200 cells, 70 grid lines and the zebra rows into the command
+    /// buffers, once per frame. Needs three bundles, by path in the environment:
+    ///   GLYX_BENCH_POLYFILLS_JS, GLYX_BENCH_CANVAS_JS (global name CanvasMod), GLYX_BENCH_GRID_JS
+    /// Run by hand (the bundles are built with esbuild from canvas.ts, polyfills.ts and a small grid-drawing script):
+    ///   cargo test -p glyx-runtime --no-default-features --features quickjs --release -- --ignored --nocapture bench_canvas_grid_frame
+    #[test]
+    #[ignore]
+    fn bench_canvas_grid_frame() {
+        let read = |var: &str| std::fs::read_to_string(std::env::var(var).unwrap_or_else(|_| panic!("{var} is not set"))).unwrap();
+        let (_t, mut rt) = new_runtime();
+        rt.eval(&read("GLYX_BENCH_POLYFILLS_JS")).unwrap();
+        rt.eval(&read("GLYX_BENCH_CANVAS_JS")).unwrap();
+        rt.eval(&read("GLYX_BENCH_GRID_JS")).unwrap();
+        rt.eval("globalThis.__ctx = new CanvasMod.GlyxCanvasContext(1);").unwrap();
+        for (cols, rows) in [(10u32, 40u32), (30, 40), (50, 40)] {
+            let frames = 100u32;
+            // warm-up
+            rt.eval(&format!("for (let f = 0; f < 5; f++) __gridFrame(__ctx, f, {cols}, {rows});")).unwrap();
+            let start = std::time::Instant::now();
+            rt.eval(&format!("for (let f = 0; f < {frames}; f++) __gridFrame(__ctx, 1000 + f * 3, {cols}, {rows});")).unwrap();
+            let secs = start.elapsed().as_secs_f64();
+            println!(
+                "QuickJS grid frame, {cols} columns x {rows} rows = {} cells: {:>7.2} ms/frame  ({:.1} us/cell)",
+                cols * rows, secs * 1e3 / frames as f64, secs * 1e6 / (frames * cols * rows) as f64
+            );
+        }
+    }
+
+    // ── Native JSON (`quickjs_json`) against QuickJS's built-in, by hand ─────────────────────────────
+    //
+    // QuickJS's own `JSON.parse` / `JSON.stringify` take about 4 ms each for a 56 KB array, 15 to 20 times
+    // V8's; `quickjs_json` is what the runtime uses on its own paths instead. This times both on the same data:
+    //   cargo test -p glyx-runtime --no-default-features --features quickjs --release -- --ignored --nocapture bench_native_json
+
+    #[test]
+    #[ignore]
+    fn bench_native_json_vs_quickjs() {
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            let a: rquickjs::Value = ctx
+                .eval("Array.from({ length: 1000 }, (_, k) => ({ id: k, name: 'item ' + k, tags: ['a', 'b'], ok: true }))")
+                .unwrap();
+            let text: String = ctx.json_stringify(a.clone()).unwrap().unwrap().to_string().unwrap();
+            let n = 300u32;
+            let time = |f: &mut dyn FnMut()| { let t = std::time::Instant::now(); for _ in 0..n { f(); } t.elapsed().as_secs_f64() * 1e3 / n as f64 };
+
+            // Same result as the built-in?
+            let mine = crate::quickjs_json::stringify(&ctx, a.clone()).unwrap().unwrap();
+            assert_eq!(mine, text, "native stringify must produce the same text");
+            let parsed = crate::quickjs_json::parse(&ctx, &text).unwrap();
+            let again = ctx.json_stringify(parsed).unwrap().unwrap().to_string().unwrap();
+            assert_eq!(again, text, "native parse must produce the same value");
+
+            let builtin_parse = time(&mut || { std::hint::black_box(ctx.json_parse(text.clone()).unwrap()); });
+            let native_parse_ms = time(&mut || { std::hint::black_box(crate::quickjs_json::parse(&ctx, &text).unwrap()); });
+            let builtin_str = time(&mut || { std::hint::black_box(ctx.json_stringify(a.clone()).unwrap()); });
+            let native_str = time(&mut || { std::hint::black_box(crate::quickjs_json::stringify(&ctx, a.clone()).unwrap()); });
+            println!("QuickJS native JSON ({} bytes): parse built-in {:.2} ms, native {:.2} ms ({:.1}x); stringify built-in {:.2} ms, native {:.2} ms ({:.1}x)",
+                text.len(), builtin_parse, native_parse_ms, builtin_parse / native_parse_ms, builtin_str, native_str, builtin_str / native_str);
+
+            // For reference: how long serde_json alone takes to parse the text into its own tree, and
+            // to write it, i.e. the cost on the Rust side of a command that reads JSON.
+            let tree = time(&mut || { std::hint::black_box(serde_json::from_str::<serde_json::Value>(&text).unwrap()); });
+            println!("QuickJS native JSON: serde_json alone parses the same text in {tree:.2} ms");
+        });
     }
 
     #[test]
@@ -2089,6 +2673,49 @@ mod tests {
         rt.tick();
         let gone = rt.eval("globalThis.__gone").expect("eval should succeed");
         assert!(gone.contains("no such command"), "got: {gone}");
+    }
+
+    #[test]
+    fn bytecode_compiled_in_one_runtime_runs_in_another() {
+        let src = "globalThis.__bc = (function () { var n = 0; for (var i = 0; i < 10; i++) n += i; return n + 1; })();";
+        let bytecode = compile_script_to_bytecode(src, "app.js").expect("compile");
+        assert!(bytecode.len() > 8, "a real blob, not an empty one");
+        // Not the source text: it is the engine's own format.
+        assert!(!String::from_utf8_lossy(&bytecode).contains("for (var"), "stored as bytecode, not source");
+
+        let (_tokio_rt, mut rt) = new_runtime();
+        match rt.eval_precompiled(&bytecode, src) {
+            Some(Ok(())) => {}
+            other => panic!("expected the bytecode to run, got {other:?}"),
+        }
+        let out = rt.eval("globalThis.__bc").expect("read back");
+        assert!(out.contains("46"), "expected 46, got {out:?}");
+    }
+
+    #[test]
+    fn bytecode_is_strict_like_eval_and_reports_errors() {
+        // A compile error is reported at compile time, with the engine's message.
+        let err = compile_script_to_bytecode("var = ;", "app.js").unwrap_err();
+        assert!(err.contains("compile error"), "got: {err}");
+        // Strict, as Ctx::eval is: assigning to an undeclared name throws instead of creating a global.
+        let bytecode = compile_script_to_bytecode("undeclared_name = 1;", "app.js").expect("compiles");
+        let (_tokio_rt, mut rt) = new_runtime();
+        match rt.eval_precompiled(&bytecode, "") {
+            Some(Err(RuntimeError::JsException(msg))) => assert!(msg.contains("undeclared_name"), "got: {msg}"),
+            other => panic!("expected a ReferenceError from strict mode, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn damaged_or_foreign_bytecode_is_rejected_not_run() {
+        let (_tokio_rt, mut rt) = new_runtime();
+        for blob in [vec![], vec![0u8; 3], vec![99, 1, 2, 3, 4, 5, 6, 7, 8, 9], b"globalThis.__ran = 1".to_vec()] {
+            match rt.eval_precompiled(&blob, "globalThis.__ran = 1") {
+                Some(Err(RuntimeError::CompileError(_))) | Some(Err(RuntimeError::JsException(_))) => {}
+                other => panic!("expected a rejection for {blob:?}, got {other:?}"),
+            }
+        }
+        assert!(rt.eval("typeof globalThis.__ran").unwrap().contains("undefined"), "nothing ran");
     }
 
     #[test]
@@ -2257,6 +2884,21 @@ mod tests {
     }
 
     #[test]
+    fn create_image_queues_a_load_for_a_data_url_and_refuses_a_local_path_the_app_may_not_read() {
+        let (_t, mut rt) = new_runtime();
+        let id = rt.eval("String(__glyx_createImage('data:image/png;base64,AAAA', 32, 0))").unwrap();
+        let id: u32 = id.trim_matches('"').parse().expect("an image id");
+        assert!(id > 0, "a real id, not the old stub's 0");
+        let commands = rt.drain_scene_commands();
+        assert!(commands.iter().any(|c| matches!(c,
+            SceneCommand::CreateImage { id: i, path, width: Some(w), height: None }
+                if *i == id && path.starts_with("data:") && *w == 32.0)), "got {commands:?}");
+        // With no fs capability a local path is denied, as on V8.
+        let out = rt.eval("try { __glyx_createImage('secret.png'); 'no throw' } catch (e) { String(e.message) }").unwrap();
+        assert!(out.contains("createImage denied"), "got {out}");
+    }
+
+    #[test]
     fn poll_events_returns_a_real_js_array_of_event_objects() {
         let (_tokio_rt, mut rt) = new_runtime();
         rt.push_event(InputEvent::MouseButton { x: 1.0, y: 2.0, button: 0, pressed: true, target: None });
@@ -2273,6 +2915,14 @@ mod tests {
         // Queue should be drained — a second poll returns empty.
         let out2 = rt.eval("__glyx_pollEvents().length").expect("eval should succeed");
         assert!(out2.contains('0'), "expected drained queue, got {out2:?}");
+    }
+
+    #[test]
+    fn a_scroll_event_carries_delta_x_and_delta_y() {
+        let (_tokio_rt, mut rt) = new_runtime();
+        rt.push_event(InputEvent::Scroll { delta_x: 12.0, delta_y: -40.0 });
+        let out = rt.eval("const e = __glyx_pollEvents()[0]; JSON.stringify([e.type, e.deltaX, e.deltaY])").unwrap();
+        assert_eq!(out, r#"["scroll",12,-40]"#);
     }
 
     #[test]
@@ -2470,6 +3120,7 @@ mod tests {
             "__glyx_perf_poll_leak_warnings", "__glyx_quit", "__glyx_window_close", "__glyx_restart",
             "__glyx_platform", "__glyx_getEnv", "__glyx_collect_memory", "__glyx_open_external",
             "__glyx_system_watch", "__glyx_system_unwatch",
+            "__glyx_settings_list", "__glyx_settings_set", "__glyx_settings_reset", "__glyx_settings_poll",
         ] {
             let out = rt.eval(&format!("typeof {name}")).expect("eval should succeed");
             assert!(out.contains("function"), "{name} should be registered, got {out}");
@@ -2516,6 +3167,28 @@ mod tests {
         for key in ["fps", "frameTime", "memoryJS", "nodeCount"] {
             assert!(out.contains(key), "missing {key} in {out}");
         }
+    }
+
+    #[test]
+    fn settings_are_listed_and_app_javascript_is_locked_out_by_default() {
+        let (_tokio_rt, mut rt) = new_runtime();
+        let out = rt.eval("JSON.stringify(JSON.parse(__glyx_settings_list()).map(s => s.name).sort())")
+            .expect("eval should succeed");
+        for name in ["motion.reduce", "render.labelCache", "render.canvasCacheMb"] {
+            assert!(out.contains(name), "missing {name} in {out}");
+        }
+        // The caller is app JavaScript. A developer setting is out of its reach; motion.reduce is marked for apps, but the app's config has not
+        // allowed JavaScript to change settings, so that too is a refusal, not a change.
+        let out = rt.eval("__glyx_settings_set('render.labelCache', '4096')").expect("eval should succeed");
+        assert!(out.contains("\"ok\":false") && out.contains("cannot be changed"), "{out}");
+        let out = rt.eval("__glyx_settings_set('motion.reduce', '\"on\"')").expect("eval should succeed");
+        assert!(out.contains("\"ok\":false") && out.contains("allowJsChanges"), "{out}");
+        let out = rt.eval("JSON.parse(__glyx_settings_list()).find(s => s.name === 'motion.reduce').appCanSet").expect("eval should succeed");
+        assert!(out.contains("false"), "{out}");
+        let out = rt.eval("__glyx_settings_set('no.such', 'true')").expect("eval should succeed");
+        assert!(out.contains("\"ok\":false"), "{out}");
+        let out = rt.eval("__glyx_settings_set('motion.reduce', '{')").expect("eval should succeed");
+        assert!(out.contains("must be a boolean"), "{out}");
     }
 
     #[test]

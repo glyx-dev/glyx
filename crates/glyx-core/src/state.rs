@@ -11,7 +11,7 @@ use glyx_runtime::{CanvasCmd, NodeProps, NodeType, JsRuntime};
 use glyx_gpu::GpuContext;
 use glyx_text::TextSystem;
 
-use crate::{LabelKey, CachedLabel};
+
 use crate::soft_present::SoftPresent;
 #[cfg(target_os = "windows")]
 use crate::d2d_present::D2DPresent;
@@ -130,27 +130,37 @@ impl SplashState {
 // ── Camera / Video streams ────────────────────────────────────────────────────
 
 /// Live camera capture stream. Owned by `PerWindowState`.
-#[cfg(feature = "camera")]
 pub(super) struct CameraStream {
-    pub(super) frame_buf:      Arc<Mutex<Option<(u32, u32, Vec<u8>)>>>,
-    pub(super) last_raw_frame: Arc<Mutex<Option<(u32, u32, Vec<u8>)>>>,
+    /// The newest frame, not yet taken by the renderer. Frames are shared (`Arc`), never copied: the preview, the still-photo slot and the
+    /// recorder all hold the one buffer the camera thread decoded into, and the thread reuses a buffer once nobody holds it.
+    pub(super) frame_buf:      Arc<Mutex<Option<(u32, u32, Arc<FrameBytes>)>>>,
+    /// The last frame the camera delivered, for `capture()` (a still photo). Never taken by the renderer.
+    pub(super) last_raw_frame: Arc<Mutex<Option<(u32, u32, Arc<FrameBytes>)>>>,
     pub(super) stop_flag:      Arc<std::sync::atomic::AtomicBool>,
     pub(super) latest_image:   Option<peniko::ImageData>,
     #[allow(dead_code)]
     pub(super) capture_fps:    Arc<std::sync::atomic::AtomicU32>,
-    pub(super) record_frame_tx: Arc<Mutex<Option<std::sync::mpsc::SyncSender<(u32, u32, Vec<u8>)>>>>,
+    pub(super) record_frame_tx: Arc<Mutex<Option<std::sync::mpsc::SyncSender<crate::camera_record::RecFrame>>>>,
     pub(super) record_done_rx:  Option<std::sync::mpsc::Receiver<Result<String, String>>>,
 }
 
 /// Live video playback stream. Owned by `PerWindowState`.
+/// One decoded video frame's RGBA bytes, held by the decode thread's pool and, while it is shown, by the image the renderer draws.
+pub(super) struct FrameBytes(pub(super) Vec<u8>);
+impl AsRef<[u8]> for FrameBytes { fn as_ref(&self) -> &[u8] { &self.0 } }
+
 pub(super) struct VideoStream {
-    pub(super) frame_buf:       Arc<Mutex<Option<(u32, u32, Vec<u8>)>>>,
+    /// The newest decoded frame, not yet taken by the renderer: `(width, height, bytes)`.
+    pub(super) frame_buf:       Arc<Mutex<Option<(u32, u32, Arc<FrameBytes>)>>>,
     pub(super) stop_flag:       Arc<std::sync::atomic::AtomicBool>,
     pub(super) pause_flag:      Arc<std::sync::atomic::AtomicBool>,
     pub(super) audio_stop_flag: Arc<std::sync::atomic::AtomicBool>,
     pub(super) seek_tx:         std::sync::mpsc::SyncSender<f64>,
     pub(super) events:          Arc<Mutex<std::collections::VecDeque<String>>>,
     pub(super) latest_image:    Option<peniko::ImageData>,
+    /// The size the video is drawn at, in window pixels (`width << 32 | height`; 0 until it has been drawn): set by the renderer, read by
+    /// the decode thread, which asks the decoder for frames of that size.
+    pub(super) target_size:     Arc<std::sync::atomic::AtomicU64>,
     pub(super) video_volume:    Arc<Mutex<f32>>,
     pub(super) url:             String,
     /// Audio position the video follows (see `av_clock`).
@@ -228,6 +238,8 @@ pub(super) struct PerWindowState {
     pub(super) runtime:      Box<dyn JsRuntime>,
     pub(super) layout_dirty: bool,
     pub(super) layout_structure_dirty: bool,
+    /// Layout nodes of JS nodes removed since the layout tree was last brought in line with the scene (see `layout::sync_layout_structure`).
+    pub(super) layout_removed: Vec<taffy::NodeId>,
     pub(super) resolved:     Vec<(NodeId, ResolvedLayout)>,
     /// `layout_id → rect` overlay over `resolved`, rebuilt in the same layout
     /// pass — replaces the old `resolved.iter().find()` linear scan.
@@ -256,11 +268,11 @@ pub(super) struct PerWindowState {
     /// Running keyframe animations (`animation` prop), keyed by node id —
     /// see `crate::motion::Animation` and `scene::tick_transitions`.
     pub(super) animations:  std::collections::HashMap<u32, crate::motion::Animation>,
-    /// Smooth-scrolling springs, keyed by ScrollView node id — see
+    /// Smooth-scrolling springs, keyed by ScrollView node id and axis (`true` = horizontal) — see
     /// `scene::sync_scroll` / `scene::tick_scroll`. While one runs, the node's
-    /// `props.scroll_offset_y` holds the *displayed* offset (so render, hit
+    /// `props.scroll_offset_y` / `_x` holds the *displayed* offset (so render, hit
     /// testing and damage all agree); the spring's `target` is JS's value.
-    pub(super) scroll_springs: std::collections::HashMap<u32, crate::motion::ScrollSpring>,
+    pub(super) scroll_springs: std::collections::HashMap<(u32, bool), crate::motion::ScrollSpring>,
     /// Canvases easing toward a new command list, keyed by canvas node id —
     /// see `scene::tick_canvas`. `canvas_cmds[id]` is always the target; the
     /// tween holds where it started, and the frame loop samples what to draw.
@@ -286,7 +298,16 @@ pub(super) struct PerWindowState {
     pub(super) images_by_path: ByteBudgetImageCache,
     pub(super) image_cache_hits: u64,
     pub(super) image_cache_misses: u64,
-    pub(super) label_cache: lru::LruCache<LabelKey, CachedLabel>,
+    /// Shaped text labels, shared by `Text` nodes and canvas `fillText`. It sizes itself unless pinned by
+    /// `labelCacheEntries` / `GLYX_LABEL_CACHE` (see `label_cache.rs`): a view with more distinct strings than it
+    /// holds would re-shape them all every frame.
+    pub(super) label_cache: crate::label_cache::LabelCache,
+    /// Bitmaps of canvases that are repainted unchanged (see `canvas_cache.rs`).
+    pub(super) canvas_pixels: crate::canvas_cache::CanvasPixelCache,
+    /// What each scroller passed on to its children when it was last drawn: `(x, y, frame serial)` (see `render::child_scroll_of`).
+    pub(super) scroll_drawn: std::collections::HashMap<u32, (f64, f64, u64)>,
+    /// Counts the frames rendered; a `scroll_drawn` entry is only trusted when it is from the frame just before this one.
+    pub(super) frame_serial: u64,
     pub(super) cursor_x:     f32,
     pub(super) cursor_y:     f32,
     pub(super) drag_active:  bool,
@@ -385,7 +406,6 @@ pub(super) struct PerWindowState {
     /// (mirrors `gpu_upgrade_failed`'s role for the TinySkia/Vello path).
     #[cfg(all(target_os = "windows", feature = "canvas3d"))]
     pub(super) d2d_3d_bridge_failed: bool,
-    #[cfg(feature = "camera")]
     pub(super) camera_streams: std::collections::HashMap<u32, CameraStream>,
     pub(super) video_streams: std::collections::HashMap<u32, VideoStream>,
     /// Resolved once at window-creation time (mirrors `renderer_3d`'s lazy-init
@@ -421,6 +441,9 @@ pub(super) struct PerWindowState {
     pub(super) scrollbar_drag: Option<ScrollbarDragState>,
     pub(super) dirty_nodes: std::collections::HashSet<u32>,
     pub(super) descendant_cascade_nodes: std::collections::HashSet<u32>,
+    /// The nodes in `dirty_nodes` only because their layout rectangle moved (nothing changed on the node itself): what a scroll that shifts
+    /// its content through layout, as a virtualized list's window does, leaves behind (see `scroll_blit`).
+    pub(super) layout_only_dirty: std::collections::HashSet<u32>,
     pub(super) dirty_subtrees: std::collections::HashSet<u32>,
     pub(super) prev_resolved: std::collections::HashMap<u32, ResolvedLayout>,
     /// Screen bounds `(l, t, r, b)` each node was last drawn at, transforms
@@ -481,6 +504,14 @@ pub(super) struct PerWindowState {
     /// leave stale overlay pixels behind once it's gone.
     #[cfg(feature = "dev")]
     pub(super) overlay_was_drawn: bool,
+    /// The dev overlays' own layer (CPU renderer only): a transparent window-sized frame they are drawn into, composited over the
+    /// finished app frame when it is presented, so showing, changing or hiding one never repaints the app (it is why
+    /// `overlay_was_drawn` is only set on the other renderers). Held only while an overlay is up (4 bytes a pixel).
+    #[cfg(feature = "dev")]
+    pub(super) overlay_renderer: Option<glyx_renderer::TinySkiaRenderer>,
+    /// The box `[x, y, w, h]` of what is in that layer.
+    #[cfg(feature = "dev")]
+    pub(super) overlay_bbox: Option<[u32; 4]>,
     /// Per-frame "why did this render" records while a devtools client
     /// streams frames with detail (`Performance.enableFrames { detail }`).
     #[cfg(feature = "dev")]
@@ -549,14 +580,16 @@ impl JsNode {
     }
 }
 
-/// State for an active scrollbar thumb drag.
+/// State for an active scrollbar thumb drag, on either axis: lengths and positions are along the
+/// dragged bar (`horizontal` says which).
 pub(super) struct ScrollbarDragState {
     pub(super) node_id: u32,
-    pub(super) track_h: f64,
-    pub(super) thumb_h: f64,
+    pub(super) horizontal: bool,
+    pub(super) track_len: f64,
+    pub(super) thumb_len: f64,
     pub(super) scroll_range: f64,
-    pub(super) start_scroll_y: f64,
-    pub(super) start_mouse_y: f64,
+    pub(super) start_scroll: f64,
+    pub(super) start_mouse: f64,
 }
 
 #[cfg(feature = "dev")]
@@ -615,6 +648,12 @@ pub(super) struct DevModeState {
     pub(super) overlay_next_refresh: Instant,
     pub(super) overlay_next_redraw:  Instant,
     pub(super) last_js_error: Option<String>,
+    /// The error the developer pressed Escape on: the overlay stays hidden for that one, and comes back for a different one.
+    pub(super) error_dismissed: Option<String>,
+    /// Where the error is and the source around it (see `error_overlay`), built when the overlay first draws it.
+    pub(super) error_view: Option<crate::error_overlay::ErrorView>,
+    /// The overlay panel's rectangle `[x, y, w, h]` as last drawn: a click inside it opens the editor.
+    pub(super) error_panel: Option<[f64; 4]>,
     pub(super) startup_rss_bytes: u64,
     pub(super) startup_v8_total_bytes: usize,
 }

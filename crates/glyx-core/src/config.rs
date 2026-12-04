@@ -33,6 +33,57 @@ pub(super) struct UpdaterCfgJson {
     pub(super) repo:     String,
     #[serde(rename = "binName")]
     pub(super) bin_name: String,
+    /// The public keys the app trusts for its own updates (see `trust_update_keys_from_config`).
+    #[serde(default, rename = "publicKeys")]
+    pub(super) public_keys: Vec<UpdateKeyJson>,
+}
+
+/// One entry of `updater.publicKeys`: `{ "id": "main", "key": "<base64 or hex of the 32-byte Ed25519 public key>" }`.
+#[derive(serde::Deserialize)]
+pub(super) struct UpdateKeyJson {
+    #[serde(default)]
+    pub(super) id:  String,
+    pub(super) key: String,
+}
+
+/// The keys of an `updater.publicKeys` list, parsed. A key that does not parse is an error naming it (and nothing is trusted from a list
+/// with a bad key: a half-read list could leave an app trusting fewer keys than it meant to, or the wrong ones).
+pub(super) fn parse_update_keys(list: &[UpdateKeyJson]) -> Result<Vec<glyx_verify::AppKey>, String> {
+    let mut out = Vec::with_capacity(list.len());
+    for (i, entry) in list.iter().enumerate() {
+        let id = if entry.id.trim().is_empty() { format!("key{}", i + 1) } else { entry.id.trim().to_string() };
+        let key = glyx_verify::parse_public_key(&entry.key).map_err(|e| format!("updater.publicKeys[{i}] ({id}): {e}"))?;
+        if out.iter().any(|k: &glyx_verify::AppKey| k.key == key) {
+            return Err(format!("updater.publicKeys[{i}] ({id}) repeats an earlier key"));
+        }
+        out.push(glyx_verify::AppKey { id, key });
+    }
+    Ok(out)
+}
+
+/// Register the keys an app trusts for its own updates, from its config (`updater.publicKeys`). Called once, early, by the host: the runner
+/// does it before it checks a staged update. Nothing in JavaScript can call this, and the first call wins, so a key cannot be added or
+/// swapped later. With no keys declared the app's updates are checked against Glyx's built-in key (as before); a list with a key that does
+/// not parse registers nothing and logs why, so the updater stays on the built-in key rather than half-trusting the list.
+pub fn trust_update_keys_from_config(config_json: Option<&str>) {
+    let json = match config_json {
+        Some(j) => j.to_string(),
+        None => read_config_json().unwrap_or_default(),
+    };
+    #[derive(serde::Deserialize)]
+    struct OnlyUpdater { updater: Option<UpdaterCfgJson> }
+    let Ok(parsed) = serde_json::from_str::<OnlyUpdater>(&json) else { return };
+    let Some(updater) = parsed.updater else { return };
+    if updater.public_keys.is_empty() { return; }
+    match parse_update_keys(&updater.public_keys) {
+        Ok(keys) => {
+            let count = keys.len();
+            if glyx_verify::set_app_update_keys(keys) {
+                log::info!("[updater] updates are verified with the app's own key{} from updater.publicKeys", if count == 1 { "" } else { "s" });
+            }
+        }
+        Err(e) => log::error!("[updater] {e} - none of updater.publicKeys is trusted, so updates are checked against Glyx's built-in key and an update signed with yours will be refused"),
+    }
 }
 
 /// A single JS plugin entry from `glyx.config.json`.
@@ -59,6 +110,53 @@ pub(super) struct GlyxConfigFile {
     #[serde(default)]
     pub(super) locales:      Option<Vec<String>>,
     pub(super) updater:      Option<UpdaterCfgJson>,
+    /// Font files the app ships: `"assets/fonts/Inter.ttf"` or `{ "src": "assets/fonts/Inter.ttf", "family": "Brand" }`.
+    #[serde(default)]
+    pub(super) fonts:        Vec<FontCfgJson>,
+    /// The app's say over its runtime settings (see `SettingsCfgJson`).
+    pub(super) settings:     Option<SettingsCfgJson>,
+}
+
+/// `settings` in `glyx.config`: the app developer decides who may change the runtime's settings while the app runs.
+#[derive(serde::Deserialize, Default)]
+pub(super) struct SettingsCfgJson {
+    /// Let the app's JavaScript change the few settings marked for apps (`settings.set`). Off by default: JavaScript can read settings
+    /// but not change them. Developer-only settings stay out of its reach either way.
+    #[serde(rename = "allowJsChanges")]
+    pub(super) allow_js_changes: Option<bool>,
+    /// Settings (by name) locked against every runtime change, DevTools included.
+    #[serde(default)]
+    pub(super) lock: Vec<String>,
+}
+
+/// Apply the `settings` block to a registry; unknown names in `lock` are reported, not fatal.
+pub(super) fn apply_settings_config(cfg: &SettingsCfgJson, settings: &glyx_settings::Settings) {
+    settings.allow_app_changes(cfg.allow_js_changes.unwrap_or(false));
+    if !cfg.lock.is_empty() {
+        let names: Vec<&str> = cfg.lock.iter().map(String::as_str).collect();
+        for unknown in settings.lock(&names) {
+            log::warn!("[glyx] config settings.lock: {unknown:?} is not a setting");
+        }
+    }
+}
+
+/// One entry of the `fonts` list: a path, or an object with a `src` path and an optional `family` name to register it under.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub(super) enum FontCfgJson {
+    Path(String),
+    Object { src: String, family: Option<String> },
+}
+
+/// Where a font file named in the config is: as given when absolute; otherwise beside the running binary (a packaged app, where
+/// `glyx build` puts the files), else relative to the working directory (`glyx dev`, run from the project).
+pub(super) fn resolve_font_path(p: &str) -> std::path::PathBuf {
+    let path = std::path::PathBuf::from(p);
+    if path.is_absolute() { return path; }
+    if let Some(beside) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(&path))) {
+        if beside.exists() { return beside; }
+    }
+    path
 }
 
 /// Canvas2D transport settings from `glyx.config.json`.
@@ -84,6 +182,10 @@ pub(super) struct WindowCfgJson {
     pub(super) render_mode:  Option<String>,
     #[serde(rename = "maxJsHeapMb")]
     pub(super) max_js_heap_mb: Option<u32>,
+    #[serde(rename = "labelCacheEntries")]
+    pub(super) label_cache_entries: Option<u32>,
+    #[serde(rename = "canvasCacheMb")]
+    pub(super) canvas_cache_mb: Option<u32>,
     #[serde(rename = "maxFps")]
     pub(super) max_fps: Option<u32>,
     /// When true, `glyxWindow.create` with a title matching an open window
@@ -103,7 +205,7 @@ pub(super) fn read_config_json() -> Option<String> {
     }
 
     // 2. Pre-resolved by the CLI and passed via env var — avoids the runner
-    //    needing to re-run the config script with a hardcoded PM (bun).
+    //    needing to re-run the config script itself.
     //    glyx-cli resolves glyx.config.ts using the detected package manager
     //    and sets this before spawning the runner.
     if let Ok(json) = std::env::var("GLYX_CONFIG_JSON") {
@@ -114,36 +216,14 @@ pub(super) fn read_config_json() -> Option<String> {
     }
 
     // 3. Fallback: execute glyx.config.ts directly (standalone / native projects
-    //    where the runner is launched without the CLI, e.g. cargo run).
-    //    Uses `bun <file>` — NOT `bun run <file>` which triggers bun's server
-    //    detection heuristic on default-exported objects.
-    //    Falls back to `npx tsx` for non-bun environments.
+    //    where the runner is launched without the CLI, e.g. cargo run). Runs
+    //    with the shared bundler: esbuild + Node, or Bun if that is what the
+    //    machine has (so Bun is not required).
     if std::path::Path::new("glyx.config.ts").exists() {
-        let attempts: &[&[&str]] = &[
-            &["bun", "glyx.config.ts"],
-            &["npx", "tsx", "glyx.config.ts"],
-        ];
-        for args in attempts {
-            let result = if cfg!(target_os = "windows") {
-                let mut cmd = std::process::Command::new("cmd");
-                cmd.arg("/C");
-                for a in *args { cmd.arg(a); }
-                cmd.output()
-            } else {
-                let mut cmd = std::process::Command::new(args[0]);
-                for a in &args[1..] { cmd.arg(a); }
-                cmd.output()
-            };
-            if let Ok(out) = result {
-                if out.status.success() {
-                    if let Ok(json) = String::from_utf8(out.stdout) {
-                        let trimmed = json.trim().to_string();
-                        if !trimmed.is_empty() {
-                            return Some(trimmed);
-                        }
-                    }
-                }
-            }
+        match glyx_bundler::Bundler::auto().and_then(|b| b.eval_config("glyx.config.ts")) {
+            Ok(json) if !json.trim().is_empty() => return Some(json.trim().to_string()),
+            Ok(_) => log::warn!("[config] glyx.config.ts printed nothing"),
+            Err(e) => log::warn!("[config] could not run glyx.config.ts: {e}"),
         }
     }
 
@@ -163,7 +243,7 @@ pub(super) fn app_file(rel: &str) -> Option<std::path::PathBuf> {
         .into_iter().find(|p| p.exists())
 }
 
-/// Wrap a bun `--format cjs` bundle (which ends in `module.exports = ...`)
+/// Wrap a `--format cjs` bundle (which ends in `module.exports = ...`)
 /// in a standard browserify-style shim so its exports land on
 /// `globalThis.<global_name>` — the shape every plugin consumer expects.
 /// Shared by the initial load path (`bundle_plugin`) and the dev-mode
@@ -179,66 +259,32 @@ pub(super) fn wrap_cjs_as_global(cjs: &str, global_name: &str) -> String {
     )
 }
 
-/// Bundle a single plugin entry using bun.
+/// Bundle a plugin entry as CommonJS (`module.exports = …`) with the shared
+/// bundler: esbuild, or Bun when that is all the machine has. The result is
+/// wrapped by [`wrap_cjs_as_global`], which exposes its exports on a global
+/// (an anonymous IIFE would discard them).
+pub(super) fn bundle_plugin_cjs(entry: &str, safe_name: &str) -> Result<String, String> {
+    let tmp_out = std::env::temp_dir().join(format!("glyx_plugin_{safe_name}.js"));
+    let bundler = glyx_bundler::Bundler::auto()?;
+    let mut spec = glyx_bundler::BundleSpec::app(entry, tmp_out.to_string_lossy());
+    spec.format = glyx_bundler::Format::Cjs;
+    bundler.bundle(&spec)?;
+    let cjs = std::fs::read_to_string(&tmp_out)
+        .map_err(|e| format!("could not read the bundle for '{entry}': {e}"));
+    let _ = std::fs::remove_file(&tmp_out);
+    cjs
+}
+
+/// Bundle a single plugin entry and wrap it onto `globalThis.__glyx_plugin_<name>`.
 pub(super) fn bundle_plugin(entry: &str, safe_name: &str) -> Option<String> {
     let global_name = format!("__glyx_plugin_{safe_name}");
-    let tmp_out = std::env::temp_dir().join(format!("glyx_plugin_{safe_name}.js"));
-
-    let run = |args: &[&str]| -> std::io::Result<std::process::Output> {
-        #[cfg(target_os = "windows")]
-        {
-            match std::process::Command::new("bun").args(args).output() {
-                Ok(o) => return Ok(o),
-                Err(_) => {
-                    let mut cmd = vec!["/C", "bun"];
-                    cmd.extend_from_slice(args);
-                    return std::process::Command::new("cmd").args(&cmd).output();
-                }
-            }
-        }
-        #[cfg(not(target_os = "windows"))]
-        std::process::Command::new("bun").args(args).output()
-    };
-
-    let out_str = tmp_out.to_str()?;
-    // `--global-name` is not a real `bun build` CLI flag (only `Bun.build()`'s
-    // JS API supports naming an IIFE global) — passing it here silently got
-    // misparsed by bun as a second entry-point path. Plain `--format iife`
-    // alone produces an anonymous closure that discards all exports, so
-    // there was no way to reach the plugin's exports afterwards either.
-    // Fix: bundle as CommonJS instead (produces a real `module.exports =
-    // ...`) and wrap it ourselves in a `module`/`exports` shim that exposes
-    // the result on `globalThis.<global_name>`, which is what every
-    // downstream consumer (register_all/reload_plugin_in_scope for V8,
-    // eval_js_plugins for QuickJS) already expects.
-    let bun_args = [
-        "build", entry,
-        "--outfile", out_str,
-        "--target", "browser",
-        "--format", "cjs",
-    ];
-
-    match run(&bun_args) {
-        Ok(o) if o.status.success() => {
-            match std::fs::read_to_string(&tmp_out) {
-                Ok(cjs) => {
-                    log::info!("[plugins] bundled '{entry}' → {global_name}");
-                    let _ = std::fs::remove_file(&tmp_out);
-                    Some(wrap_cjs_as_global(&cjs, &global_name))
-                }
-                Err(e) => {
-                    log::error!("[plugins] could not read bundle for '{entry}': {e}");
-                    None
-                }
-            }
-        }
-        Ok(o) => {
-            let msg = String::from_utf8_lossy(&o.stderr);
-            log::error!("[plugins] bun build failed for '{entry}': {msg}");
-            None
+    match bundle_plugin_cjs(entry, safe_name) {
+        Ok(cjs) => {
+            log::info!("[plugins] bundled '{entry}' → {global_name}");
+            Some(wrap_cjs_as_global(&cjs, &global_name))
         }
         Err(e) => {
-            log::error!("[plugins] failed to run bun for '{entry}': {e}");
+            log::error!("[plugins] could not bundle '{entry}': {e}");
             None
         }
     }
@@ -347,6 +393,19 @@ pub(super) fn apply_config_json(json: &str, cfg: &mut WindowConfig) -> (Capabili
         .map_err(|e| { log::error!("glyx config parse error: {e}"); e })
         .ok();
 
+    // Who may change settings at run time (the registry is the process's own, so only a config that has a `settings` block touches it).
+    if let Some(block) = file.as_ref().and_then(|f| f.settings.as_ref()) {
+        apply_settings_config(block, glyx_settings::global());
+    }
+
+    // Shipped fonts, before any text system is made (each registers them when it starts).
+    if let Some(f) = file.as_ref().filter(|f| !f.fonts.is_empty()) {
+        glyx_text::set_app_fonts(f.fonts.iter().map(|e| match e {
+            FontCfgJson::Path(p) => (resolve_font_path(p), None),
+            FontCfgJson::Object { src, family } => (resolve_font_path(src), family.clone().filter(|f| !f.trim().is_empty())),
+        }).collect());
+    }
+
     if let Some(w) = file.as_ref().and_then(|f| f.window.as_ref()) {
         if let Some(t) = &w.title { cfg.title = t.clone(); }
         if let Some(d) = w.decorations { cfg.decorations = d; }
@@ -372,6 +431,14 @@ pub(super) fn apply_config_json(json: &str, cfg: &mut WindowConfig) -> (Capabili
 
         if let Some(mb) = w.max_js_heap_mb {
             cfg.max_js_heap_mb = Some(mb.clamp(16, 512));
+        }
+
+        if let Some(n) = w.label_cache_entries {
+            cfg.label_cache_entries = Some(n.clamp(crate::label_cache::MIN_ENTRIES as u32, crate::label_cache::MAX_ENTRIES as u32));
+        }
+
+        if let Some(mb) = w.canvas_cache_mb {
+            cfg.canvas_cache_mb = Some(mb.min(256));
         }
 
         if let Some(fps) = w.max_fps {
@@ -416,7 +483,7 @@ pub(super) fn apply_config_json(json: &str, cfg: &mut WindowConfig) -> (Capabili
             let safe = validate_plugin_entry(p, i, app_caps)?;
             let global_name = format!("__glyx_plugin_{safe}");
 
-            // Hard-fail if bun bundling fails — a missing plugin is a startup error.
+            // Hard-fail if bundling fails — a missing plugin is a startup error.
             let bundled_js = match bundle_plugin(&p.entry, &safe) {
                 Some(js) => js,
                 None => {
@@ -446,6 +513,8 @@ pub(super) fn apply_config_json(json: &str, cfg: &mut WindowConfig) -> (Capabili
     glyx_security::init_version(version);
 
     if let Some(u) = file.as_ref().and_then(|f| f.updater.as_ref()) {
+        // Hosts other than the runner register the app's update keys here (the runner already did, before the staged update check).
+        trust_update_keys_from_config(Some(json));
         glyx_security::init_update_origin(glyx_security::UpdateOrigin {
             owner:    u.owner.clone(),
             repo:     u.repo.clone(),
@@ -621,7 +690,9 @@ pub(super) fn load_splash_state() -> Option<SplashState> {
 
 /// Calculate a sensible V8 max-heap cap from the JS bundle size.
 ///
-/// Dev mode gets a higher floor (32 MB) to absorb HMR double-eval churn.
+/// Dev mode gets three times the headroom and a 128 MB floor: a hot reload evaluates the new bundle
+/// in the same isolate while the old app's React tree and data are still alive, so the live heap
+/// briefly doubles (a 5000-row table's data alone overflowed the old 32 MB floor on reload).
 /// Prod floor is 24 MB — enough headroom for the React + framework baseline
 /// without squeezing small bundles into OOM territory.
 ///
@@ -630,7 +701,7 @@ pub(super) fn load_splash_state() -> Option<SplashState> {
 pub(super) fn calc_heap_mb(bundle_bytes: usize, is_dev: bool) -> usize {
     const MB: usize = 1024 * 1024;
     let base = ((bundle_bytes * 12) / MB).max(24).min(256);
-    if is_dev { base.max(32) } else { base }
+    if is_dev { (base * 3).clamp(128, 512) } else { base }
 }
 
 /// Load the Glyx config from the current working directory.
@@ -786,5 +857,54 @@ mod tests {
     fn missing_name_falls_back_to_index_based_name() {
         let p = plugin("src/plugins/foo.plugin.js", None, &[]);
         assert_eq!(validate_plugin_entry(&p, 3, None), Some("plugin3".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod update_key_tests {
+    use super::*;
+
+    fn entry(id: &str, key: &str) -> UpdateKeyJson {
+        UpdateKeyJson { id: id.to_string(), key: key.to_string() }
+    }
+
+    fn hex_of(b: u8) -> String {
+        std::iter::repeat(format!("{b:02x}")).take(32).collect()
+    }
+
+    #[test]
+    fn keys_in_the_config_are_parsed_in_order_with_their_names() {
+        let b64 = glyx_verify::encode_public_key(&[7u8; 32]);
+        let keys = parse_update_keys(&[entry("main", &hex_of(1)), entry("backup", &b64)]).unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!((keys[0].id.as_str(), keys[0].key), ("main", [1u8; 32]));
+        assert_eq!((keys[1].id.as_str(), keys[1].key), ("backup", [7u8; 32]));
+    }
+
+    #[test]
+    fn a_key_without_a_name_gets_one_from_its_place() {
+        let keys = parse_update_keys(&[entry("", &hex_of(1)), entry("  ", &hex_of(2))]).unwrap();
+        assert_eq!((keys[0].id.as_str(), keys[1].id.as_str()), ("key1", "key2"));
+    }
+
+    #[test]
+    fn a_bad_key_is_an_error_that_names_it_and_trusts_nothing_from_the_list() {
+        let err = parse_update_keys(&[entry("main", &hex_of(1)), entry("backup", "not a key!!")]).unwrap_err();
+        assert!(err.contains("updater.publicKeys[1]") && err.contains("backup"), "{err}");
+        assert!(parse_update_keys(&[entry("main", "")]).unwrap_err().contains("empty"));
+    }
+
+    #[test]
+    fn the_same_key_twice_is_refused() {
+        let err = parse_update_keys(&[entry("a", &hex_of(1)), entry("b", &hex_of(1))]).unwrap_err();
+        assert!(err.contains("repeats"), "{err}");
+    }
+
+    #[test]
+    fn the_updater_block_reads_its_public_keys_and_an_old_config_without_them_still_parses() {
+        let with: GlyxConfigFile = serde_json::from_str(r#"{"updater":{"owner":"o","repo":"r","binName":"b","publicKeys":[{"id":"main","key":"00"}]}}"#).unwrap();
+        assert_eq!(with.updater.unwrap().public_keys.len(), 1);
+        let without: GlyxConfigFile = serde_json::from_str(r#"{"updater":{"owner":"o","repo":"r","binName":"b"}}"#).unwrap();
+        assert!(without.updater.unwrap().public_keys.is_empty());
     }
 }

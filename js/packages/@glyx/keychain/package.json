@@ -1,6 +1,6 @@
 {
   "name": "@glyx-dev/keychain",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "type": "module",
   "main": "src/index.ts",
   "types": "types/index.d.ts",
@@ -12,7 +12,7 @@
   ],
   "description": "Typed namespace-scoped OS keychain for Glyx apps \u2014 wraps the credentials API.",
   "peerDependencies": {
-    "@glyx-dev/react": "^0.2.1"
+    "@glyx-dev/react": "^0.2.2"
   },
   "scripts": {
     "test": "bun test --preload ../testing/setup.js"

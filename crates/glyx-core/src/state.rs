@@ -295,6 +295,9 @@ pub(super) struct PerWindowState {
     /// devtools changes its rate).
     pub(super) motion_clock: crate::motion::MotionClock,
     pub(super) images:       std::collections::HashMap<u32, peniko::ImageData>,
+    /// Where each SVG image came from, `(path, width, height)` in layout units: an SVG is rasterized at the size it is drawn, so when the
+    /// display scale changes (a window moved to another display) it is rasterized again from this.
+    pub(super) image_sources: std::collections::HashMap<u32, (String, Option<f32>, Option<f32>)>,
     pub(super) images_by_path: ByteBudgetImageCache,
     pub(super) image_cache_hits: u64,
     pub(super) image_cache_misses: u64,
@@ -308,6 +311,12 @@ pub(super) struct PerWindowState {
     pub(super) scroll_drawn: std::collections::HashMap<u32, (f64, f64, u64)>,
     /// Counts the frames rendered; a `scroll_drawn` entry is only trusted when it is from the frame just before this one.
     pub(super) frame_serial: u64,
+    /// Physical pixels per layout unit. 1 unless the app asked for `window.units: 'logical'`: then the display's scale factor (or
+    /// `GLYX_SCALE_FACTOR`). Layout, pointer positions and the sizes JavaScript sees are in layout units; the GPU surface, the
+    /// damage rectangles and the OS are in physical pixels (see `crate::units`).
+    pub(super) ui_scale:     f32,
+    /// How this window's units are chosen (see `crate::units`); the scale is read again when the display's changes.
+    pub(super) unit_mode:    crate::units::UnitMode,
     pub(super) cursor_x:     f32,
     pub(super) cursor_y:     f32,
     pub(super) drag_active:  bool,

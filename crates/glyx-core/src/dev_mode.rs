@@ -526,7 +526,7 @@ fn draw_paint_flashes(state: &mut PerWindowState, frame: &mut AnyFrame) {
     if state.flashes.is_empty() { return; }
     let now = std::time::Instant::now();
     state.flashes.retain(|(_, at)| now.duration_since(*at).as_secs_f64() * 1000.0 < FLASH_MS);
-    let (win_w, win_h) = (state.gpu.width() as f64, state.gpu.height() as f64);
+    let (win_w, win_h) = ((state.gpu.width() as f32 / state.ui_scale) as f64, (state.gpu.height() as f32 / state.ui_scale) as f64);
     for (rect, at) in &state.flashes {
         let Some([x, y, w, h]) = clamp_to_window(*rect, win_w, win_h) else { continue };
         let fade = 1.0 - now.duration_since(*at).as_secs_f64() * 1000.0 / FLASH_MS;
@@ -544,7 +544,7 @@ pub(super) fn draw_devtools_highlight(state: &mut PerWindowState, frame: &mut An
     draw_paint_flashes(state, frame);
     let Some(id) = state.devtools_highlight else { return };
     let Some(r) = state.runtime.layout_cache().lock().get(&id).copied() else { return };
-    let (win_w, win_h) = (state.gpu.width() as f64, state.gpu.height() as f64);
+    let (win_w, win_h) = ((state.gpu.width() as f32 / state.ui_scale) as f64, (state.gpu.height() as f32 / state.ui_scale) as f64);
     let Some([x, y, w, h]) = clamp_to_window([r[0] as f64, r[1] as f64, r[2] as f64, r[3] as f64], win_w, win_h) else { return };
     frame.fill_rect(x, y, w, h, peniko::Color::from_rgba8(76, 154, 255, 60));
     outline(frame, x, y, w, h, 2.0, peniko::Color::from_rgba8(76, 154, 255, 230));
@@ -600,8 +600,8 @@ pub(super) fn draw_error_overlay(state: &mut PerWindowState, frame: &mut AnyFram
     let view = state.dev_mode.as_ref().and_then(|d| d.error_view.clone()).expect("built just above");
     let err = view.shown.clone();
 
-    let win_w = state.gpu.width()  as f64;
-    let win_h = state.gpu.height() as f64;
+    let win_w = (state.gpu.width()  as f32 / state.ui_scale) as f64;
+    let win_h = (state.gpu.height() as f32 / state.ui_scale) as f64;
 
     // Conservative average glyph width (px) — 7 undercounts for some content
     // (bold-ish rendering, wider default metrics). 6 leaves more margin, the

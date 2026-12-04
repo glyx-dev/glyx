@@ -76,6 +76,7 @@ globalThis.__glyx_vectorDb_close = function() { return stubPromise(undefined); }
 
 // Window bindings
 globalThis.__glyx_getWindowSize = function() { return { width: 1280, height: 800 }; };
+globalThis.__glyx_getScaleFactor = function() { return 1; };
 globalThis.__glyx_getScreenSize = function() { return { width: 1920, height: 1080 }; };
 globalThis.__glyx_setFullscreen = function() {};
 globalThis.__glyx_setMaximized = function() {};

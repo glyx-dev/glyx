@@ -27,6 +27,7 @@ export const glyxWindow = {
   isFullscreen:    ()      => typeof __glyx_isFullscreen    !== 'undefined' ? __glyx_isFullscreen()    : false,
   isMaximized:     ()      => typeof __glyx_isMaximized     !== 'undefined' ? __glyx_isMaximized()     : false,
   getWindowSize:   ()      => typeof __glyx_getWindowSize   !== 'undefined' ? __glyx_getWindowSize()   : { width: 0, height: 0 },
+  getScaleFactor:  ()      => typeof __glyx_getScaleFactor  !== 'undefined' ? __glyx_getScaleFactor()  : 1,
   getScreenSize:   ()      => typeof __glyx_getScreenSize   !== 'undefined' ? __glyx_getScreenSize()   : { width: 0, height: 0 },
   setAlwaysOnTop:  (on: any)    => typeof __glyx_setAlwaysOnTop  !== 'undefined' && __glyx_setAlwaysOnTop(on),
   setTitle:        (title: any) => typeof __glyx_setTitle        !== 'undefined' && __glyx_setTitle(title),

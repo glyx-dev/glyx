@@ -668,6 +668,23 @@ export function useWindowSize() {
 }
 
 /**
+ * The window's scale factor (physical pixels per logical pixel: 1 at 100%, 2 on a Retina or 200% display), updating when the window moves
+ * to a display with another scale or the display's scale is changed. Multiply a length in logical pixels by it for physical pixels.
+ * @returns {number}
+ */
+export function useScaleFactor(): number {
+  const read = () => (typeof __glyx_getScaleFactor !== 'undefined' ? Number(__glyx_getScaleFactor()) || 1 : 1);
+  const [factor, setFactor] = useState(read);
+  useEffect(() => {
+    // A scale change resizes the window, so the size listener is the change signal.
+    const handler = () => setFactor(read());
+    addWindowSizeListener(handler);
+    return () => removeWindowSizeListener(handler);
+  }, []);
+  return factor;
+}
+
+/**
  * Returns the current monitor size in physical pixels (read-once, does not update).
  * @returns {{ width: number, height: number }}
  */

@@ -578,6 +578,9 @@ pub struct TinySkiaFrame {
     xf:           tiny_skia::Transform,
     /// Saved transforms, see `push_transform` / `pop_transform`.
     xf_stack:     Vec<tiny_skia::Transform>,
+    /// Physical pixels per unit of the coordinates the drawing methods are given (`window.units: 'logical'`; 1 otherwise). The caller
+    /// (`AnyFrame`) multiplies the geometry by it; text is rasterized at its size times this (see `draw_text_scaled`).
+    ui_scale:     f64,
     /// How draws combine with the pixels under them (see `set_blend`); source-over unless a canvas changed it.
     blend:        tiny_skia::BlendMode,
     /// Persistent state moved from TinySkiaRenderer for the frame duration.
@@ -689,6 +692,7 @@ impl TinySkiaFrame {
             shifted,
             xf:           tiny_skia::Transform::identity(),
             xf_stack:     Vec::new(),
+            ui_scale:     1.0,
             blend:        tiny_skia::BlendMode::SourceOver,
             shared,
         })
@@ -711,6 +715,10 @@ impl TinySkiaFrame {
 
     /// Whether nothing is transforming what is drawn now (no `push_transform` open), so a bitmap can be placed at whole pixels.
     pub fn is_untransformed(&self) -> bool { self.xf.is_identity() }
+
+    /// See the `ui_scale` field.
+    pub fn ui_scale(&self) -> f64 { self.ui_scale }
+    pub fn set_ui_scale(&mut self, scale: f64) { self.ui_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }; }
 
     /// Blits premultiplied RGBA8 pixels (`w` x `h`, the layout of this frame's own pixmap) with their top-left at `(x, y)`,
     /// source-over and clipped like any draw (the damage, open layers). Used to put back a canvas drawn earlier.
@@ -1199,10 +1207,18 @@ impl TinySkiaFrame {
     /// directly — no swash rasterization at all.
     pub fn draw_text(&mut self, layout: &glyx_text::TextLayout, x: f64, y: f64,
                      color: peniko::Color) {
+        self.draw_text_scaled(layout, x, y, color, 1.0);
+    }
+
+    /// `draw_text` for a layout shaped at the size the app asked for, drawn `scale` times as large: the glyphs are rasterized (and cached) at
+    /// the physical size, and pen positions and advances are scaled to match. `(x, y)` is already in physical pixels.
+    pub fn draw_text_scaled(&mut self, layout: &glyx_text::TextLayout, x: f64, y: f64,
+                     color: peniko::Color, scale: f32) {
+        let sc = scale as f64;
         // 2px slack: glyphs (italics, swashes) can extend slightly past the
         // shaped advance box.
         if self.culled(x - 2.0, y - 2.0,
-                       layout.width() as f64 + 4.0, layout.height() as f64 + 4.0) { return; }
+                       layout.width() as f64 * sc + 4.0, layout.height() as f64 * sc + 4.0) { return; }
         use swash::{FontRef, scale::{Render, Source}, zeno::Format};
 
         let q   = color.to_rgba8();
@@ -1211,16 +1227,16 @@ impl TinySkiaFrame {
         let xf  = self.xf;
         // Same slack as the cull above.
         let text_mask_needed = self.mask_needed(x - 2.0, y - 2.0,
-            layout.width() as f64 + 4.0, layout.height() as f64 + 4.0);
+            layout.width() as f64 * sc + 4.0, layout.height() as f64 * sc + 4.0);
 
         for line in layout.inner.lines() {
             for item in line.items() {
                 let parley::layout::PositionedLayoutItem::GlyphRun(gr) = item else { continue };
                 let run      = gr.run();
                 let font     = run.font();
-                let size     = run.font_size();
-                let baseline = gr.baseline() as f64;
-                let run_off  = gr.offset()   as f64;
+                let size     = run.font_size() * scale;
+                let baseline = gr.baseline() as f64 * sc;
+                let run_off  = gr.offset()   as f64 * sc;
 
                 let font_data  = font.data.data();
                 let font_index = font.index;
@@ -1320,9 +1336,9 @@ impl TinySkiaFrame {
                 let mask = if text_mask_needed { self.current_mask.as_ref() } else { None };
 
                 for g in gr.glyphs() {
-                    let bx = (x + pen_x + g.x as f64) as i32;
-                    let by = (y + baseline + g.y as f64) as i32;
-                    pen_x += g.advance as f64;
+                    let bx = (x + pen_x + g.x as f64 * sc) as i32;
+                    let by = (y + baseline + g.y as f64 * sc) as i32;
+                    pen_x += g.advance as f64 * sc;
 
                     // The cache stores the raw alpha mask — no color in the
                     // key. (A glyph evicted mid-run by a full cache is skipped
@@ -3657,5 +3673,105 @@ mod mask_rect_tests {
         let mut m2 = round_mask(100, 100);
         mask_intersect_rect(&mut m2, 50.0, 50.0, 50.0, 80.0); // zero width
         assert!(m2.data().iter().all(|v| *v == 0));
+    }
+}
+
+/// What `AnyFrame` makes of `set_ui_scale` on the CPU renderer (window.units: 'logical').
+#[cfg(test)]
+mod ui_scale_tests {
+    use super::*;
+    use crate::AnyFrame;
+
+    fn frame(w: u32, h: u32, scale: f64) -> AnyFrame {
+        let mut r = TinySkiaRenderer::new_cpu_only(w, h);
+        let mut f = AnyFrame::TinySkia(r.begin_frame());
+        f.set_ui_scale(scale);
+        f
+    }
+
+    fn painted_box(f: &AnyFrame) -> Option<(u32, u32, u32, u32)> {
+        let AnyFrame::TinySkia(f) = f else { unreachable!() };
+        let (w, h) = (f.pixmap.width(), f.pixmap.height());
+        let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+        for y in 0..h {
+            for x in 0..w {
+                let p = f.pixmap.pixel(x, y).unwrap();
+                // The background is the renderer's clear colour; "painted" is anything quite different from the corner pixel.
+                let c = f.pixmap.pixel(0, 0).unwrap();
+                if (p.red() as i32 - c.red() as i32).abs() > 40 || (p.green() as i32 - c.green() as i32).abs() > 40 || (p.blue() as i32 - c.blue() as i32).abs() > 40 {
+                    x0 = x0.min(x); y0 = y0.min(y); x1 = x1.max(x); y1 = y1.max(y);
+                }
+            }
+        }
+        (x1 >= x0 && y1 >= y0).then_some((x0, y0, x1 + 1, y1 + 1))
+    }
+
+    #[test]
+    fn a_rect_covers_the_scaled_pixels() {
+        let red = peniko::Color::from_rgba8(255, 0, 0, 255);
+        let mut f = frame(200, 200, 2.0);
+        f.fill_rect(10.0, 10.0, 20.0, 20.0, red);
+        // 10..30 layout units at 2x is 20..60 physical pixels.
+        assert_eq!(painted_box(&f), Some((20, 20, 60, 60)));
+        // The same drawing at 1x is the unscaled rect, so physical mode is untouched.
+        let mut one = frame(200, 200, 1.0);
+        one.fill_rect(10.0, 10.0, 20.0, 20.0, red);
+        assert_eq!(painted_box(&one), Some((10, 10, 30, 30)));
+    }
+
+    #[test]
+    fn a_fractional_scale_lands_on_the_scaled_pixels() {
+        let red = peniko::Color::from_rgba8(255, 0, 0, 255);
+        let mut f = frame(200, 200, 1.5);
+        f.fill_rect(20.0, 20.0, 40.0, 40.0, red);
+        let (x0, y0, x1, y1) = painted_box(&f).unwrap();
+        assert!((29..=31).contains(&x0) && (29..=31).contains(&y0), "{x0},{y0}");
+        assert!((89..=91).contains(&x1) && (89..=91).contains(&y1), "{x1},{y1}");
+    }
+
+    #[test]
+    fn text_is_drawn_at_the_scaled_size_in_the_scaled_place() {
+        let mut ts = glyx_text::TextSystem::new();
+        let label = ts.label("Hello", 20.0);
+        let white = peniko::Color::from_rgba8(255, 255, 255, 255);
+        let mut one = frame(300, 120, 1.0);
+        one.draw_text(&label, 10.0, 10.0, white);
+        let mut two = frame(300, 120, 2.0);
+        two.draw_text(&label, 10.0, 10.0, white);
+        let (a0, b0, a1, b1) = painted_box(&one).unwrap();
+        let (c0, d0, c1, d1) = painted_box(&two).unwrap();
+        // The box of the glyphs is about twice as wide and tall, starting about twice as far in.
+        let ratio_w = (c1 - c0) as f64 / (a1 - a0) as f64;
+        let ratio_h = (d1 - d0) as f64 / (b1 - b0) as f64;
+        assert!((1.8..=2.2).contains(&ratio_w), "width ratio {ratio_w}");
+        assert!((1.7..=2.3).contains(&ratio_h), "height ratio {ratio_h}");
+        assert!((c0 as f64 - 2.0 * a0 as f64).abs() <= 3.0, "left edge {c0} vs {a0}");
+        assert!((d0 as f64 - 2.0 * b0 as f64).abs() <= 4.0, "top edge {d0} vs {b0}");
+    }
+
+    #[test]
+    fn a_transform_scales_with_the_frame() {
+        // A node translated by 10 layout units lands 20 physical pixels over at 2x.
+        let red = peniko::Color::from_rgba8(255, 0, 0, 255);
+        let mut f = frame(200, 200, 2.0);
+        f.push_transform(Affine::translate((10.0, 0.0)));
+        f.fill_rect(5.0, 5.0, 10.0, 10.0, red);
+        f.pop_transform();
+        assert_eq!(painted_box(&f), Some((30, 10, 50, 30)));
+    }
+
+    #[test]
+    fn damage_is_judged_in_physical_pixels() {
+        let mut r = TinySkiaRenderer::new_cpu_only(200, 200);
+        // A partial frame needs last frame's pixels: draw and finish one first.
+        let first = r.begin_frame();
+        r.finish_frame_soft(first, |_, _, _, _| {});
+        // Damage of 100..140 physical pixels, both ways.
+        let f = AnyFrame::TinySkia(r.begin_frame_damaged(Some(&[(100.0, 100.0, 40.0, 40.0)])));
+        let mut f = f;
+        f.set_ui_scale(2.0);
+        // A layout box at 50..70 is 100..140 physical: inside; one at 10..20 is 20..40: outside.
+        assert!(!f.is_outside_damage(50.0, 50.0, 20.0, 20.0));
+        assert!(f.is_outside_damage(10.0, 10.0, 10.0, 10.0));
     }
 }

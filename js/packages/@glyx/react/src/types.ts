@@ -514,6 +514,12 @@ export interface GlyxWindowApi {
   isMaximized(): boolean;
   /** Current window inner size in physical pixels. */
   getWindowSize(): { width: number; height: number };
+  /**
+   * Physical pixels per logical pixel: 1 at 100%, 1.5 at 150%, 2 on a Retina or 200% display. Window and layout sizes are physical
+   * pixels, so multiply a length by this to get the same visual size on every display. Also `globalThis.devicePixelRatio`;
+   * `useScaleFactor()` re-reads it when the window moves to another display.
+   */
+  getScaleFactor(): number;
   /** Current monitor size in physical pixels. */
   getScreenSize(): { width: number; height: number };
   /** Set the mouse cursor icon (CSS-like names). Unknown names → default arrow. */

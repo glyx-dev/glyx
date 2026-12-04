@@ -2,7 +2,7 @@
   "name": "vscode-glyx",
   "displayName": "Glyx",
   "description": "Official VS Code extension for Glyx — run, build, and develop Glyx desktop apps from the editor.",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "publisher": "glyx",
   "icon": "assets/icon.png",
   "repository": {
@@ -86,7 +86,7 @@
       "explorer/context": [
         {
           "command": "glyx.run",
-          "when": "resourceFilename == glyx.config.json",
+          "when": "resourceFilename == glyx.config.json || resourceFilename == glyx.config.ts",
           "group": "glyx"
         }
       ]
@@ -117,7 +117,7 @@
     "viewsWelcome": [
       {
         "view": "glyxNoProject",
-        "contents": "No Glyx project detected in this workspace.\n\nOpen a folder containing **glyx.config.json** or create a new project:\n[Create Glyx App](command:glyx.createProject)"
+        "contents": "No Glyx project detected in this workspace.\n\nOpen a folder containing **glyx.config.ts** (or glyx.config.json) or create a new project:\n[Create Glyx App](command:glyx.createProject)"
       }
     ],
     "configuration": {
@@ -138,12 +138,7 @@
             "macOS (aarch64-apple-darwin)",
             "Linux (x86_64-unknown-linux-gnu)"
           ],
-          "description": "Default target platform for glyx build."
-        },
-        "glyx.autoOpenDevTools": {
-          "type": "boolean",
-          "default": false,
-          "description": "Automatically open the CDP inspector URL when running glyx dev --inspect."
+          "description": "Default target platform for glyx build and package."
         }
       }
     },
@@ -179,7 +174,7 @@
           "command": {
             "type": "string",
             "description": "The glyx command to run",
-            "enum": ["dev", "build", "package"]
+            "enum": ["dev", "build", "package", "check", "test"]
           },
           "args": {
             "type": "array",

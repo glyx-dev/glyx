@@ -381,6 +381,8 @@ pub enum InputEvent {
 pub struct WindowController {
     pub get_window_size:   Arc<dyn Fn() -> (u32, u32) + Send + Sync>,
     pub get_screen_size:   Arc<dyn Fn() -> Option<(u32, u32)> + Send + Sync>,
+    /// The window's scale factor: physical pixels per logical pixel (1.0 at 100%, 2.0 on a Retina or 200% display).
+    pub get_scale_factor:  Arc<dyn Fn() -> f64 + Send + Sync>,
     pub request_redraw:    RedrawRequest,
     pub set_fullscreen:    Arc<dyn Fn(bool) + Send + Sync>,
     pub set_maximized:     Arc<dyn Fn(bool) + Send + Sync>,
@@ -626,11 +628,9 @@ pub(crate) fn validate_external_url(url: &str) -> Result<(), &'static str> {
 // Guardrails (see glyx-security::ShellCapability's docs for the full
 // rationale): `bin` must exact-match `shell.allow`; args are always passed
 // as a real argv array via `tokio::process::Command`, never through a shell
-// interpreter, which is what actually prevents injection. The metacharacter
-// check below is defense-in-depth on top of that, not the primary defense.
-
-#[cfg(feature = "shell")]
-const SHELL_ARG_META: &[char] = &['|', '&', ';', '$', '`'];
+// interpreter, which is what actually prevents injection. (A filter that refused arguments containing | & ; $ or a backtick used to sit
+// on top of that. It added no protection and refused real arguments: a URL with a query string, an ffmpeg filter graph, a sed script.
+// On Windows, std's Command refuses arguments it cannot pass safely to a .bat or .cmd file.)
 
 /// Result of a completed `shell.run()` call.
 #[cfg(feature = "shell")]
@@ -645,23 +645,19 @@ pub(crate) struct ShellRunResult {
 #[cfg(feature = "shell")]
 const SHELL_OUTPUT_CAP: usize = 8 * 1024 * 1024; // 8 MiB
 
-/// Default timeout for `shell.run()` — killed and reported as an error if
-/// exceeded.
+/// Default timeout for `shell.run()`: killed and reported as an error if exceeded. `shell.run(bin, args, { timeoutMs })` sets another one.
 #[cfg(feature = "shell")]
-const SHELL_DEFAULT_TIMEOUT_SECS: u64 = 30;
+const SHELL_DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
-/// The checks before any process is started, shared by `shell.run` and `shell.spawn`: `bin` must be in the `shellExec.allow` list, and an
-/// argument with a shell metacharacter is refused (defense in depth: arguments are never given to a shell anyway).
+/// The check before any process is started, shared by `shell.run` and `shell.spawn`: `bin` must be in the `shellExec.allow` list. Arguments are
+/// never given to a shell, so their content is not filtered.
 #[cfg(feature = "shell")]
-pub(crate) fn check_shell_request(bin: &str, args: &[String]) -> Result<(), String> {
+pub(crate) fn check_shell_request(bin: &str, _args: &[String]) -> Result<(), String> {
     if !glyx_security::get().can_shell_run(bin) {
         return Err(format!(
             "shellExec.allow[\"{bin}\"] — add to glyx.config.json under \"capabilities\": \
              {{ \"shellExec\": {{ \"allow\": [\"{bin}\"] }} }}"
         ));
-    }
-    if let Some(bad) = args.iter().find(|a| a.chars().any(|c| SHELL_ARG_META.contains(&c))) {
-        return Err(format!("shell: argument {bad:?} contains disallowed characters"));
     }
     Ok(())
 }
@@ -735,7 +731,8 @@ pub(crate) fn resolve_binary(bin: &str, path: Option<&std::ffi::OsStr>, pathext:
 /// completion with a timeout + output cap. Capability check happens here so
 /// both engines get identical enforcement.
 #[cfg(feature = "shell")]
-pub(crate) async fn shell_run_core(bin: &str, args: Vec<String>) -> Result<ShellRunResult, String> {
+pub(crate) async fn shell_run_core(bin: &str, args: Vec<String>, timeout_ms: Option<u64>) -> Result<ShellRunResult, String> {
+    let timeout_ms = timeout_ms.filter(|ms| *ms > 0).unwrap_or(SHELL_DEFAULT_TIMEOUT_MS);
     check_shell_request(bin, &args).map_err(|e| e.replacen("shell:", "shell.run:", 1))?;
 
     let mut cmd = shell_command(bin, &args).map_err(|e| e.replacen("shell:", "shell.run:", 1))?;
@@ -749,7 +746,7 @@ pub(crate) async fn shell_run_core(bin: &str, args: Vec<String>) -> Result<Shell
     let stderr_task = child.stderr.take().map(|s| tokio::spawn(read_capped(s)));
 
     let wait = tokio::time::timeout(
-        std::time::Duration::from_secs(SHELL_DEFAULT_TIMEOUT_SECS),
+        std::time::Duration::from_millis(timeout_ms),
         child.wait(),
     ).await;
 
@@ -758,7 +755,7 @@ pub(crate) async fn shell_run_core(bin: &str, args: Vec<String>) -> Result<Shell
         Ok(Err(e))     => return Err(format!("shell.run: wait failed: {e}")),
         Err(_)         => {
             let _ = child.kill().await;
-            return Err(format!("shell.run: {bin} timed out after {SHELL_DEFAULT_TIMEOUT_SECS}s"));
+            return Err(format!("shell.run: {bin} timed out after {timeout_ms} ms"));
         }
     };
 
@@ -2082,6 +2079,7 @@ pub fn register_all(
     register!("__glyx_text_caret_at",  text_caret_at_callback);
 
     register!("__glyx_getWindowSize", get_window_size_callback);
+    register!("__glyx_getScaleFactor", get_scale_factor_callback);
     register!("__glyx_getScreenSize", get_screen_size_callback);
     register!("__glyx_setFullscreen", set_fullscreen_callback);
     register!("__glyx_setMaximized",  set_maximized_callback);

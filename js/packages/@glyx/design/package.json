@@ -1,6 +1,6 @@
 {
   "name": "@glyx-dev/design",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "type": "module",
   "main": "src/index.tsx",
   "types": "types/index.d.ts",
@@ -12,7 +12,7 @@
   ],
   "description": "Design tokens, theming, and base styles for Glyx apps",
   "dependencies": {
-    "@glyx-dev/icons": "^0.2.1"
+    "@glyx-dev/icons": "^0.2.2"
   },
   "scripts": {
     "test": "bun test --preload ../testing/setup.js"

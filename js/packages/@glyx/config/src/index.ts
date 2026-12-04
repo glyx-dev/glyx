@@ -44,6 +44,14 @@ export interface WindowConfig {
    * TinySkia can also be forced at runtime via GLYX_CPU_RENDER=1.
    */
   renderMode?:  'auto' | 'skia' | 'gpu' | 'cpu' | 'direct2d';
+  /**
+   * What a length is.
+   * - 'physical' (default) — a physical pixel, as it always was. On a 2x display `width: 300` is half the size it has on a 1x display.
+   * - 'logical' — a logical pixel: the framework scales everything to the display (2x on a Retina or 200% display, 1.75x at 175%). The
+   *   window's `width` and `height`, every style length, `useWindowSize()`, `onLayout` and pointer positions are then the same on every
+   *   display, and text and shapes are drawn sharp at the real resolution. `GLYX_SCALE_FACTOR=2` tries it on a 1x screen.
+   */
+  units?: 'physical' | 'logical';
   /** V8 heap cap in MB (16–512). Default: auto from bundle size. */
   maxJsHeapMb?: number;
   /**
@@ -78,8 +86,10 @@ export interface WindowConfig {
 }
 
 export interface FsCapability {
-  read?:  string[];
-  write?: string[];
+  read?:   string[];
+  write?:  string[];
+  /** Globs the app may delete. Left out: the `write` globs apply. `[]` blocks deleting altogether. */
+  delete?: string[];
 }
 
 export interface NetworkCapability {
@@ -109,8 +119,8 @@ export interface ShellExecCapability {
  *  enumerate which binaries they'll need ahead of time.
  *
  *  Status: capability + security enforcement exist; the native activity
- *  overlay and streaming `shell.spawn()`/`shell.poll()` API are designed
- *  but not yet implemented. */
+ *  overlay is designed but not yet implemented. (Streaming output is built
+ *  and works under `shellExec`: `shell.spawn()`.) */
 export interface ShellAgentCapability {
   /** The only filesystem root spawned processes' cwd may resolve within. */
   scopeDir: string;
@@ -133,6 +143,14 @@ export interface Capabilities {
   shellExec?:       ShellExecCapability;
   shellAgent?:      ShellAgentCapability;
   mdns?:            boolean;
+  /** System tray icons (`tray`). */
+  tray?:            boolean;
+  /** The native window menu bar (`menubar`): Windows and macOS. */
+  menubar?:         boolean;
+  /** Launch at login (`autostart`). */
+  autostart?:       boolean;
+  /** Printing files and listing printers (`print`). */
+  print?:           boolean;
   system?:          boolean;
   power?:           boolean;
   storage?:         boolean;
@@ -198,6 +216,19 @@ export interface UpdaterConfig {
    *  (`.exe` appended automatically on Windows), which is exactly what
    *  `glyx package` produces. */
   binName: string;
+  /**
+   * The Ed25519 public keys the app trusts for its own updates (made with `glyx keys new`; sign each release with `glyx keys sign`).
+   * Set, an update must be signed by one of them and Glyx's own key is no longer accepted for this app. Left out: updates are checked
+   * against Glyx's key.
+   */
+  publicKeys?: UpdatePublicKey[];
+}
+
+/** A public key an app trusts for its updates: hex or base64 of the 32 raw bytes `glyx keys new` prints. */
+export interface UpdatePublicKey {
+  /** A label for the key, shown in logs (for example `'2026'`). */
+  id?: string;
+  key: string;
 }
 
 export interface PluginConfig {

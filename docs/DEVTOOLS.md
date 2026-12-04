@@ -496,7 +496,7 @@ cached until the tree's structure changes:
 ## Limitations
 
 - **Screenshots on Direct2D need the CPU renderer**: start the app with
-  `GLYX_CPU_RENDER=1`. CPU and wgpu renderers (Vello, FemtoVG, TinySkia)
+  `GLYX_CPU_RENDER=1`. CPU and wgpu renderers (Vello, TinySkia)
   read the frame back directly — no restart needed. On Direct2D,
   `Automation.screenshot` returns `-32006` with the renderer's name and the
   restart command in the message, and the same as data:

@@ -275,6 +275,24 @@ pub struct ShellConfig {
     /// callers set directly. `None` = no splash window (default, and the
     /// behavior for every existing caller that predates this field).
     pub splash_window: Option<ShellSplashWindow>,
+    /// `window.units: 'logical'`: `width` and `height` (and the size of windows the app opens) are logical pixels, so the window is the
+    /// same visual size on every display. `false` (default): physical pixels, as before.
+    pub logical_units: bool,
+    /// The scale factor to use instead of the display's (`GLYX_SCALE_FACTOR`), to try a 2x or 1.5x layout on a 1x display. Only read
+    /// with `logical_units`: the window is then `width x scale` physical pixels.
+    pub scale_override: Option<f64>,
+}
+
+impl ShellConfig {
+    /// A window size from the app's `width` and `height`: physical pixels, or logical ones (the OS applies its scale) with
+    /// `logical_units`, or logical ones times `scale_override`.
+    pub fn window_size(&self, width: u32, height: u32) -> winit::dpi::Size {
+        match (self.logical_units, self.scale_override) {
+            (true, Some(s)) => PhysicalSize::new((width as f64 * s).round().max(1.0) as u32, (height as f64 * s).round().max(1.0) as u32).into(),
+            (true, None)    => winit::dpi::LogicalSize::new(width as f64, height as f64).into(),
+            (false, _)      => PhysicalSize::new(width, height).into(),
+        }
+    }
 }
 
 /// Sizing for the pre-init splash window — see `ShellConfig::splash_window`.
@@ -305,6 +323,8 @@ impl Default for ShellConfig {
             canvas_buffer_kb: None,
             locales:         vec!["en".to_string()],
             splash_window:   None,
+            logical_units:   false,
+            scale_override:  None,
         }
     }
 }
@@ -584,10 +604,7 @@ impl ApplicationHandler<GlyxUserEvent> for ShellApp {
                 attrs = attrs.with_maximized(true);
             }
             StartupMode::Windowed => {
-                attrs = attrs.with_inner_size(PhysicalSize::new(
-                    self.config.width,
-                    self.config.height,
-                ));
+                attrs = attrs.with_inner_size(self.config.window_size(self.config.width, self.config.height));
             }
         }
 
@@ -600,7 +617,7 @@ impl ApplicationHandler<GlyxUserEvent> for ShellApp {
             GlyxUserEvent::CreateWindow { id, title, width, height } => {
                 let attrs = WindowAttributes::default()
                     .with_title(title)
-                    .with_inner_size(PhysicalSize::new(width, height))
+                    .with_inner_size(self.config.window_size(width, height))
                     .with_visible(true);
                 self.open_window(event_loop, id, attrs);
             }

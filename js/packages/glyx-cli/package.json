@@ -1,6 +1,6 @@
 {
   "name": "glyx-cli",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Glyx CLI \u2014 build native desktop apps with React. Installs the platform glyx binary.",
   "license": "MIT OR Apache-2.0",
   "repository": {

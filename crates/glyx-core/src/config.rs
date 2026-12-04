@@ -188,6 +188,9 @@ pub(super) struct WindowCfgJson {
     pub(super) canvas_cache_mb: Option<u32>,
     #[serde(rename = "maxFps")]
     pub(super) max_fps: Option<u32>,
+    /// `"physical"` (default) or `"logical"`: whether sizes (the window's, layout, pointer positions) are physical pixels or logical
+    /// ones that the framework scales to the display.
+    pub(super) units: Option<String>,
     /// When true, `glyxWindow.create` with a title matching an open window
     /// focuses that window instead of opening a twin.  Per-call
     /// `allowDuplicate: true` or an explicit `key` override this.
@@ -354,6 +357,29 @@ pub(super) fn parse_render_mode(s: &str) -> RenderMode {
     }
 }
 
+/// `window.units`: `"logical"` makes sizes logical pixels (scaled to the display); anything else, or nothing, keeps physical pixels.
+pub(super) fn parse_units(s: Option<&str>) -> bool {
+    match s {
+        Some("logical") => true,
+        Some("physical") | None => false,
+        Some(other) => {
+            log::warn!("window.units: {other:?} is not 'physical' or 'logical'; using physical pixels");
+            false
+        }
+    }
+}
+
+/// `GLYX_SCALE_FACTOR=2`: pretend the display has this scale (0.5 to 8), to try a 2x or 1.5x layout on a 1x screen. Only used with
+/// `window.units: 'logical'`.
+pub(super) fn scale_override_from_env() -> Option<f64> {
+    parse_scale_override(std::env::var("GLYX_SCALE_FACTOR").ok().as_deref())
+}
+
+pub(super) fn parse_scale_override(v: Option<&str>) -> Option<f64> {
+    let f: f64 = v?.trim().parse().ok()?;
+    (f.is_finite() && (0.5..=8.0).contains(&f)).then_some(f)
+}
+
 /// Resolve the configured render mode + detected GPU tier to a concrete backend.
 ///
 /// `RenderMode::Direct2D` is never selected by `Auto` — it's Windows-only and
@@ -448,6 +474,9 @@ pub(super) fn apply_config_json(json: &str, cfg: &mut WindowConfig) -> (Capabili
         if let Some(on) = w.prevent_duplicate_windows {
             glyx_runtime::set_prevent_duplicate_windows(on);
         }
+
+        cfg.logical_units = parse_units(w.units.as_deref());
+        cfg.scale_override = if cfg.logical_units { scale_override_from_env() } else { None };
 
         // ICU locale set for Intl.* / toLocaleString(). Keep the default (en)
         // unless the app explicitly lists one or more non-empty locales.
@@ -792,6 +821,24 @@ pub(super) fn embedded_app_js() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn window_units_default_to_physical() {
+        assert!(!parse_units(None));
+        assert!(!parse_units(Some("physical")));
+        assert!(!parse_units(Some("pixels")));
+        assert!(parse_units(Some("logical")));
+    }
+
+    #[test]
+    fn the_scale_override_is_a_sane_number() {
+        assert_eq!(parse_scale_override(None), None);
+        assert_eq!(parse_scale_override(Some("2")), Some(2.0));
+        assert_eq!(parse_scale_override(Some(" 1.75 ")), Some(1.75));
+        for bad in ["", "0", "-1", "9", "abc", "NaN", "inf"] {
+            assert_eq!(parse_scale_override(Some(bad)), None, "{bad}");
+        }
+    }
+
     use super::*;
 
     fn plugin(entry: &str, name: Option<&str>, caps: &[&str]) -> PluginConfigJson {

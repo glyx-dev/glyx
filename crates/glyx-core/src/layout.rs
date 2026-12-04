@@ -488,8 +488,9 @@ pub(crate) fn recompute_layout(state: &mut PerWindowState) {
     // else: incremental path — set_style + mark_dirty already applied per-node in
     // apply_scene_commands; Taffy skips clean subtrees automatically.
 
-    let w = state.gpu.width()  as f32;
-    let h = state.gpu.height() as f32;
+    // The viewport in layout units: the surface's physical size, divided by the scale when the app asked for logical units.
+    let w = crate::units::to_layout(state.gpu.width()  as f32, state.ui_scale);
+    let h = crate::units::to_layout(state.gpu.height() as f32, state.ui_scale);
 
     // Framework guarantee: the layout root is always exactly the GPU viewport size.
     // This prevents child views from ever overflowing the window, even during the

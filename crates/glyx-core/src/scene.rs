@@ -95,6 +95,70 @@ fn srgb_to_linear_u8(v: u8) -> u8 {
 
 /// Placeholder shown when an image fails to load: light panel, gray border,
 /// red diagonal cross — the classic "broken image" glyph. Built once, shared.
+/// Whether an image source is an SVG (rasterized at the size it is drawn, so it has to be redone when that size changes).
+fn is_svg_source(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".svg") || path.starts_with("data:image/svg")
+}
+
+/// Load the image of node `id` from `path`, drawn `width` by `height` layout units (an SVG is rasterized at that size times the display scale).
+fn load_node_image(state: &mut PerWindowState, id: u32, path: &str, width: Option<f32>, height: Option<f32>) {
+    let path = path.to_string();
+    // An SVG is rasterized at the size it is drawn: physical pixels (the layout size times the scale), so it stays sharp.
+    let (width, height) = (width.map(|w| w * state.ui_scale), height.map(|h| h * state.ui_scale));
+    // SVGs are rasterized per requested display size, so the cache
+    // key carries the size; bitmaps decode once regardless of size.
+    let cache_key = if path.to_ascii_lowercase().ends_with(".svg") {
+        format!(
+            "{path}#{}x{}",
+            width.map_or(0, |v| v.ceil() as u32),
+            height.map_or(0, |v| v.ceil() as u32),
+        )
+    } else {
+        path.clone()
+    };
+    if let Some(image) = state.images_by_path.get(&cache_key).cloned() {
+        state.image_cache_hits += 1;
+        state.images.insert(id, image);
+    } else {
+        state.image_cache_misses += 1;
+        if let Some(image) = load_image_from_path(&path, width, height) {
+            state.images_by_path.put(cache_key, image.clone());
+            state.images.insert(id, image);
+        } else {
+            log::error!("Failed to load image at path: {}", path);
+            // Show a broken-image placeholder instead of rendering
+            // nothing. Deliberately NOT cached by path, so a fixed
+            // file is retried on the next CreateImage for that src.
+            state.images.insert(id, broken_image_placeholder());
+            // Let JS fire the <Image onError> callback.
+            state.runtime.push_event(
+                crate::InputEvent::ImageError { image_id: id, path: path.clone() },
+            );
+        }
+    }
+    let total = state.image_cache_hits + state.image_cache_misses;
+    if total > 0 && total % 16 == 0 {
+        let rate = state.image_cache_hits as f64 * 100.0 / total as f64;
+        log::info!(
+            "Image cache stats: hits={}, misses={}, hit_rate={:.1}%",
+            state.image_cache_hits,
+            state.image_cache_misses,
+            rate
+        );
+    }
+}
+
+/// The display scale changed (a window moved to another display): rasterize every SVG again at the size it is drawn now.
+pub(crate) fn reload_svg_images(state: &mut PerWindowState) {
+    let sources: Vec<(u32, (String, Option<f32>, Option<f32>))> = state.image_sources.iter().map(|(k, v)| (*k, v.clone())).collect();
+    for (id, (path, width, height)) in sources {
+        load_node_image(state, id, &path, width, height);
+        // Whatever draws this image draws it again.
+        let nodes: Vec<u32> = state.js_nodes.iter().filter(|(_, n)| n.props.image_id == Some(id)).map(|(k, _)| *k).collect();
+        state.dirty_nodes.extend(nodes);
+    }
+}
+
 fn broken_image_placeholder() -> peniko::ImageData {
     static PLACEHOLDER: std::sync::OnceLock<peniko::ImageData> = std::sync::OnceLock::new();
     PLACEHOLDER.get_or_init(|| {
@@ -482,47 +546,8 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
                 structure_changed = true;
             }
             SceneCommand::CreateImage { id, path, width, height } => {
-                // SVGs are rasterized per requested display size, so the cache
-                // key carries the size; bitmaps decode once regardless of size.
-                let cache_key = if path.to_ascii_lowercase().ends_with(".svg") {
-                    format!(
-                        "{path}#{}x{}",
-                        width.map_or(0, |v| v.ceil() as u32),
-                        height.map_or(0, |v| v.ceil() as u32),
-                    )
-                } else {
-                    path.clone()
-                };
-                if let Some(image) = state.images_by_path.get(&cache_key).cloned() {
-                    state.image_cache_hits += 1;
-                    state.images.insert(id, image);
-                } else {
-                    state.image_cache_misses += 1;
-                    if let Some(image) = load_image_from_path(&path, width, height) {
-                        state.images_by_path.put(cache_key, image.clone());
-                        state.images.insert(id, image);
-                    } else {
-                        log::error!("Failed to load image at path: {}", path);
-                        // Show a broken-image placeholder instead of rendering
-                        // nothing. Deliberately NOT cached by path, so a fixed
-                        // file is retried on the next CreateImage for that src.
-                        state.images.insert(id, broken_image_placeholder());
-                        // Let JS fire the <Image onError> callback.
-                        state.runtime.push_event(
-                            crate::InputEvent::ImageError { image_id: id, path: path.clone() },
-                        );
-                    }
-                }
-                let total = state.image_cache_hits + state.image_cache_misses;
-                if total > 0 && total % 16 == 0 {
-                    let rate = state.image_cache_hits as f64 * 100.0 / total as f64;
-                    log::info!(
-                        "Image cache stats: hits={}, misses={}, hit_rate={:.1}%",
-                        state.image_cache_hits,
-                        state.image_cache_misses,
-                        rate
-                    );
-                }
+                if is_svg_source(&path) { state.image_sources.insert(id, (path.clone(), width, height)); }
+                load_node_image(state, id, &path, width, height);
             }
             SceneCommand::AppendChild { parent_id, child_id } => {
                 if let Some(parent) = state.js_nodes.get_mut(&parent_id) {
@@ -690,6 +715,7 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
                 if let Some(node) = state.js_nodes.get(&id) {
                     if let Some(image_id) = node.props.image_id {
                         state.images.remove(&image_id);
+                        state.image_sources.remove(&image_id);
                     }
                 }
                 // Also clean up canvas data and any running motion for this node.
@@ -2067,6 +2093,17 @@ fn spawn_video_audio(
 
 #[cfg(test)]
 mod tests {
+    use super::is_svg_source;
+
+    #[test]
+    fn only_svg_sources_are_rasterized_again_when_the_scale_changes() {
+        assert!(is_svg_source("assets/logo.svg"));
+        assert!(is_svg_source("assets/LOGO.SVG"));
+        assert!(is_svg_source("data:image/svg+xml;base64,PHN2Zy8+"));
+        assert!(!is_svg_source("assets/photo.png"));
+        assert!(!is_svg_source("data:image/png;base64,AAAA"));
+    }
+
     use super::*;
 
     fn node(parent: Option<u32>, scroll_y: Option<f32>) -> JsNode {

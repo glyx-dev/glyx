@@ -247,15 +247,18 @@
     },
     "js/packages/@glyx/auth": {
       "name": "@glyx-dev/auth",
-      "version": "0.2.0",
+      "version": "0.2.2",
+      "dependencies": {
+        "@glyx-dev/keychain": "^0.2.2",
+      },
       "peerDependencies": {
-        "@glyx-dev/react": "0.1.0",
+        "@glyx-dev/react": "^0.2.2",
         "react": "^18.2.0",
       },
     },
     "js/packages/@glyx/charts": {
       "name": "@glyx-dev/charts",
-      "version": "0.2.0",
+      "version": "0.2.2",
       "peerDependencies": {
         "@glyx-dev/react": "^0.1.0",
         "react": "^18.2.0",
@@ -263,7 +266,7 @@
     },
     "js/packages/@glyx/command": {
       "name": "@glyx-dev/command",
-      "version": "0.2.0",
+      "version": "0.2.2",
       "peerDependencies": {
         "@glyx-dev/react": "0.1.0",
         "react": "^18.2.0",
@@ -271,11 +274,11 @@
     },
     "js/packages/@glyx/config": {
       "name": "@glyx-dev/config",
-      "version": "0.2.0",
+      "version": "0.2.2",
     },
     "js/packages/@glyx/context-menu": {
       "name": "@glyx-dev/context-menu",
-      "version": "0.2.0",
+      "version": "0.2.2",
       "peerDependencies": {
         "@glyx-dev/react": "^0.2.0",
         "react": "^18.2.0",
@@ -283,11 +286,14 @@
     },
     "js/packages/@glyx/design": {
       "name": "@glyx-dev/design",
-      "version": "0.2.0",
+      "version": "0.2.2",
+      "dependencies": {
+        "@glyx-dev/icons": "^0.2.2",
+      },
     },
     "js/packages/@glyx/drag-drop": {
       "name": "@glyx-dev/drag-drop",
-      "version": "0.2.0",
+      "version": "0.2.2",
       "peerDependencies": {
         "@glyx-dev/react": "^0.2.0",
         "react": "^18.2.0",
@@ -295,14 +301,14 @@
     },
     "js/packages/@glyx/drizzle": {
       "name": "@glyx-dev/drizzle",
-      "version": "0.2.0",
+      "version": "0.2.2",
       "peerDependencies": {
         "drizzle-orm": ">=0.36.0",
       },
     },
     "js/packages/@glyx/form": {
       "name": "@glyx-dev/form",
-      "version": "0.2.0",
+      "version": "0.2.2",
       "peerDependencies": {
         "@glyx-dev/react": "^0.2.0",
         "react": "^18.2.0",
@@ -310,22 +316,22 @@
     },
     "js/packages/@glyx/icons": {
       "name": "@glyx-dev/icons",
-      "version": "0.2.0",
+      "version": "0.2.2",
       "peerDependencies": {
-        "@glyx-dev/react": "^0.2.0",
+        "@glyx-dev/react": "^0.2.2",
         "react": "*",
       },
     },
     "js/packages/@glyx/keychain": {
       "name": "@glyx-dev/keychain",
-      "version": "0.2.0",
+      "version": "0.2.2",
       "peerDependencies": {
-        "@glyx-dev/react": "0.1.0",
+        "@glyx-dev/react": "^0.2.2",
       },
     },
     "js/packages/@glyx/markdown": {
       "name": "@glyx-dev/markdown",
-      "version": "0.2.0",
+      "version": "0.2.2",
       "peerDependencies": {
         "@glyx-dev/react": "0.1.0",
         "react": "^18.2.0",
@@ -333,7 +339,7 @@
     },
     "js/packages/@glyx/react": {
       "name": "@glyx-dev/react",
-      "version": "0.2.0",
+      "version": "0.2.2",
       "peerDependencies": {
         "react": "^18.2.0",
         "react-reconciler": "^0.29.0",
@@ -341,7 +347,7 @@
     },
     "js/packages/@glyx/rich-text": {
       "name": "@glyx-dev/rich-text",
-      "version": "0.2.0",
+      "version": "0.2.2",
       "dependencies": {
         "@glyx-dev/icons": "^0.2.0",
       },
@@ -352,14 +358,14 @@
     },
     "js/packages/@glyx/router": {
       "name": "@glyx-dev/router",
-      "version": "0.2.0",
+      "version": "0.2.2",
       "peerDependencies": {
         "react": "^18.2.0",
       },
     },
     "js/packages/@glyx/split-pane": {
       "name": "@glyx-dev/split-pane",
-      "version": "0.2.0",
+      "version": "0.2.2",
       "peerDependencies": {
         "@glyx-dev/react": "0.1.0",
         "react": "^18.2.0",
@@ -367,7 +373,7 @@
     },
     "js/packages/@glyx/store": {
       "name": "@glyx-dev/store",
-      "version": "0.2.0",
+      "version": "0.2.2",
       "peerDependencies": {
         "@glyx-dev/react": "0.1.0",
         "react": "^18.2.0",
@@ -375,7 +381,7 @@
     },
     "js/packages/@glyx/table": {
       "name": "@glyx-dev/table",
-      "version": "0.2.0",
+      "version": "0.2.2",
       "peerDependencies": {
         "@glyx-dev/react": "^0.2.0",
         "react": "^18.2.0",
@@ -383,7 +389,7 @@
     },
     "js/packages/@glyx/testing": {
       "name": "@glyx-dev/testing",
-      "version": "0.2.0",
+      "version": "0.2.2",
       "peerDependencies": {
         "react": ">=18",
         "react-dom": ">=18",
@@ -392,7 +398,7 @@
     },
     "js/packages/@glyx/three": {
       "name": "@glyx-dev/three",
-      "version": "0.2.0",
+      "version": "0.2.2",
       "peerDependencies": {
         "@glyx-dev/react": "0.1.0",
         "react": "^18.2.0",
@@ -400,7 +406,7 @@
     },
     "js/packages/glyx-cli": {
       "name": "glyx-cli",
-      "version": "0.2.0",
+      "version": "0.2.2",
       "bin": {
         "glyx": "bin/glyx.js",
       },

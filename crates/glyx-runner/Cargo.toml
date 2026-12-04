@@ -1,6 +1,6 @@
 [package]
 name    = "glyx-runner"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Prebuilt runtime binary for Glyx apps (no Rust toolchain required by app developers)"
 
@@ -16,8 +16,13 @@ description = "Prebuilt runtime binary for Glyx apps (no Rust toolchain required
 #                 / `#[cfg(feature = "quickjs")]`) and fails to compile.
 default = ["dev", "v8"]
 dev     = ["glyx-core/dev"]
-v8      = ["glyx-core/v8"]
-quickjs = ["glyx-core/quickjs"]
+# The APIs every app can rely on: fetch, WebSocket, the updater, shell.run/spawn, and the 3D renderer behind <Canvas3D> (about 1 MB). Each stays off until the app's config
+# grants it (network, shellExec, updater); compiling them in only makes the call possible. They are part of both engine features because
+# the prebuilt runners and `glyx build` are built with --no-default-features --features <engine>, and a runner without them answers
+# fetch() and shell.run() with "binding not available".
+apis    = ["glyx-core/fetch", "glyx-core/websocket", "glyx-core/updater", "glyx-core/shell", "glyx-core/canvas3d"]
+v8      = ["glyx-core/v8", "apis"]
+quickjs = ["glyx-core/quickjs", "apis"]
 
 [dependencies]
 glyx-core   = { path = "../glyx-core", default-features = false }

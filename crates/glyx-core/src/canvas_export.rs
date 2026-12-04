@@ -80,11 +80,24 @@ pub(crate) fn render_premul(
     labels: &mut crate::label_cache::LabelCache,
     w: u32, h: u32, base: Affine, background: Option<[u8; 4]>,
 ) -> Vec<u8> {
+    render_premul_scaled(cmds, images, text_sys, labels, w, h, base, background, 1.0)
+}
+
+/// `render_premul` for a canvas drawn at `ui_scale` physical pixels per unit of its own coordinates (`window.units: 'logical'`): `w` and `h` are
+/// physical pixels, and the commands are in layout units, scaled the way the window's frame scales them.
+pub(crate) fn render_premul_scaled(
+    cmds: &[glyx_runtime::bindings::CanvasCmd],
+    images: &std::collections::HashMap<u32, peniko::ImageData>,
+    text_sys: &mut glyx_text::TextSystem,
+    labels: &mut crate::label_cache::LabelCache,
+    w: u32, h: u32, base: Affine, background: Option<[u8; 4]>, ui_scale: f64,
+) -> Vec<u8> {
     let mut renderer = TinySkiaRenderer::new_cpu_only(w, h);
     renderer.background_color = peniko::Color::from_rgba8(0, 0, 0, 0);
     let mut frame = AnyFrame::TinySkia(renderer.begin_frame());
+    frame.set_ui_scale(ui_scale);
     if let Some(bg) = background {
-        frame.fill_rect(0.0, 0.0, w as f64, h as f64, peniko::Color::from_rgba8(bg[0], bg[1], bg[2], bg[3]));
+        frame.fill_rect(0.0, 0.0, w as f64 / ui_scale, h as f64 / ui_scale, peniko::Color::from_rgba8(bg[0], bg[1], bg[2], bg[3]));
     }
     crate::canvas_paint::Painter::new(&mut frame, text_sys, labels, images, (0.0, 0.0), 1.0)
         .erasing_to(background)
@@ -154,6 +167,34 @@ mod tests {
         let mut ts = glyx_text::TextSystem::new();
         let mut labels = crate::label_cache::LabelCache::new(Some(64));
         render_rgba(cmds, &std::collections::HashMap::new(), &mut ts, &mut labels, w, h, Affine::scale(k), None)
+    }
+
+    /// A canvas cached at a display scale is the pixels drawing it straight into the window's scaled frame gives.
+    #[test]
+    fn a_cached_canvas_at_a_display_scale_matches_drawing_it_in_the_scaled_frame() {
+        use glyx_runtime::bindings::CanvasCmd::*;
+        let cmds = [
+            FillRect { x: 4.0, y: 4.0, w: 40.0, h: 20.0, color: [200, 40, 40, 255] },
+            FillCircle { cx: 30.0, cy: 36.0, r: 10.0, color: [40, 160, 220, 255] },
+            StrokeLine { x0: 2.0, y0: 50.0, x1: 58.0, y1: 50.0, color: [255, 255, 255, 255], line_width: 2.0 },
+        ];
+        for ps in [1.25f64, 1.5, 2.0] {
+            let (w, h) = ((60.0 * ps).round() as u32, (60.0 * ps).round() as u32);
+            let mut ts = glyx_text::TextSystem::new();
+            let mut labels = crate::label_cache::LabelCache::new(Some(64));
+            let cached = render_premul_scaled(&cmds, &std::collections::HashMap::new(), &mut ts, &mut labels, w, h, Affine::IDENTITY, None, ps);
+            // The same list through the window path: a frame scaled to the display, the canvas at its own origin.
+            let mut renderer = TinySkiaRenderer::new_cpu_only(w, h);
+            renderer.background_color = peniko::Color::from_rgba8(0, 0, 0, 0);
+            let mut frame = AnyFrame::TinySkia(renderer.begin_frame());
+            frame.set_ui_scale(ps);
+            crate::canvas_paint::Painter::new(&mut frame, &mut ts, &mut labels, &std::collections::HashMap::new(), (0.0, 0.0), 1.0).paint_all(&cmds);
+            let AnyFrame::TinySkia(f) = frame else { unreachable!() };
+            let mut direct = Vec::new();
+            renderer.finish_frame_soft(f, |px, _, _, _| direct = px.to_vec());
+            assert_eq!(cached, direct, "scale {ps}: the cached bitmap differs from the direct drawing");
+            assert!(painted(&cached) > 500, "scale {ps}: it drew something");
+        }
     }
 
     #[test]

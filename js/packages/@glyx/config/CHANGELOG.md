@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-04
+
+### Added
+- **`window.units`**: `'physical'` (default) or `'logical'`, so lengths and the window size are logical pixels scaled to the display.
+
+### Fixed
+- **The types accept what the runtime accepts**: `capabilities.tray`, `menubar`, `autostart` and `print` (a TypeScript config with `menubar: true` was a type error), `fs.delete`, and `updater.publicKeys` (`UpdatePublicKey`).
+- The `shellAgent` type's comment no longer says streaming `shell.spawn()` is unimplemented: it is built, under `shellExec`.
+
 ## [0.2.1] - 2026-12-04
 
 ### Added

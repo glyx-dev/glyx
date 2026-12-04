@@ -21,6 +21,11 @@
 //!   (3D, camera, video, web view);
 //! * no text cursor is blinking.
 //!
+//! With `window.units: 'logical'` the same holds in *physical* pixels: the scroll offsets are rounded to whole physical pixels
+//! (`render::child_scroll_of`), the viewport is rounded inward to whole physical pixels and the sliver of a pixel it does not cover at a
+//! fractional scale is repaired like any other damage. Only for display scales that are a multiple of 0.25 (1, 1.25, 1.5, 1.75, 2, ...), where
+//! a layout position times the scale is exact in floating point, so the moved rows and the repainted ones land on the same pixels.
+//!
 //! `GLYX_SCROLL_BLIT=0` turns it off.
 
 use crate::state::PerWindowState;
@@ -111,7 +116,22 @@ fn enabled() -> bool {
     *ON.get_or_init(|| glyx_settings::global().bool("render.scrollBlit"))
 }
 
-fn whole(v: f32) -> Option<i32> { ((v - v.round()).abs() < 0.01).then(|| v.round() as i32) }
+/// The pixels of the layout rectangle `(x, y, w, h)` that lie wholly inside it at `scale` physical pixels per unit, as `[x, y, w, h]`, and the
+/// slivers of partly covered pixels around that (as rectangles to repaint). At whole pixels there are no slivers.
+fn inward_region(x: f64, y: f64, w: f64, h: f64, scale: f64) -> ([i32; 4], Vec<(f64, f64, f64, f64)>) {
+    const EPS: f64 = 0.01;
+    let (fx, fy, fr, fb) = (x * scale, y * scale, (x + w) * scale, (y + h) * scale);
+    let (x0, y0) = ((fx - EPS).ceil(), (fy - EPS).ceil());
+    let (x1, y1) = ((fr + EPS).floor(), (fb + EPS).floor());
+    let (ox0, oy0) = (fx.floor(), fy.floor());
+    let (ox1, oy1) = (fr.ceil(), fb.ceil());
+    let mut slivers = Vec::new();
+    if x0 > ox0 { slivers.push((ox0, oy0, x0 - ox0, oy1 - oy0)); }          // left column(s), the full height
+    if ox1 > x1 { slivers.push((x1, oy0, ox1 - x1, oy1 - oy0)); }           // right
+    if y0 > oy0 { slivers.push((x0, oy0, x1 - x0, y0 - oy0)); }             // top row(s)
+    if oy1 > y1 { slivers.push((x0, y1, x1 - x0, oy1 - y1)); }              // bottom
+    ([x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32], slivers)
+}
 
 fn is_clip(p: &NodeProps) -> bool { p.clip.unwrap_or(false) || matches!(p.overflow.as_deref(), Some("hidden" | "scroll")) }
 
@@ -142,6 +162,9 @@ fn why(reason: &str) -> Option<ScrollBlit> {
 /// The blit to do for this frame, if it is a pure scroll of one scroller. See the module doc for when that is.
 pub(crate) fn detect(s: &PerWindowState, cursor_blinking: bool) -> Option<ScrollBlit> {
     if !enabled() { return None; }
+    // Layout units to physical pixels (1 unless the app asked for logical units).
+    let ps = f64::from(s.ui_scale);
+    if (ps * 4.0 - (ps * 4.0).round()).abs() > 1e-9 { return why("the display scale is not a multiple of 0.25"); }
     if cursor_blinking || s.cursor_was_active { return why("a text cursor is active"); }
     // The scroller is the one dirty node that is a clipping scroller; the others must turn out to be inside it (see below).
     let mut scrollers = s.dirty_nodes.iter().copied().filter(|i| {
@@ -175,7 +198,9 @@ pub(crate) fn detect(s: &PerWindowState, cursor_blinking: bool) -> Option<Scroll
         }
         up = a.parent;
     }
-    let (Some(x), Some(y), Some(w), Some(h)) = (whole(rl.x), whole(rl.y), whole(vis_right - rl.x), whole(rl.height)) else { return why("the scroller's visible rectangle is not whole pixels") };
+    // Its viewport in physical pixels: rounded inward to whole ones; the slivers of pixels it only partly covers (at a fractional scale) are
+    // repaired with the rest of the damage.
+    let ([x, y, w, h], slivers) = inward_region(f64::from(rl.x), f64::from(rl.y), f64::from(vis_right - rl.x), f64::from(rl.height), ps);
     let (win_w, win_h) = (s.gpu.width() as i32, s.gpu.height() as i32);
     if w < 8 || h < 8 || x < 0 || y < 0 || x + w > win_w || y + h > win_h { return why("the scroller is not wholly inside the window"); }
 
@@ -194,7 +219,7 @@ pub(crate) fn detect(s: &PerWindowState, cursor_blinking: bool) -> Option<Scroll
             let radii = a.props.effective_border_radii().map(f64::from);
             if !crate::border::radii_are_uniform(radii) { return why("a rounded ancestor has per-corner radii"); }
             let Some(r) = a.layout_id.and_then(|l| s.resolved_rect(l)) else { return why("a rounded ancestor has no layout") };
-            rounded.push(((f64::from(r.x), f64::from(r.y), f64::from(r.width), f64::from(r.height)), radii[0]));
+            rounded.push(((f64::from(r.x) * ps, f64::from(r.y) * ps, f64::from(r.width) * ps, f64::from(r.height) * ps), radii[0] * ps));
         }
         if is_clip(&a.props) {
             // A clip may cut the scroller's right side (the visible width above) but not its top, left or bottom.
@@ -225,7 +250,7 @@ pub(crate) fn detect(s: &PerWindowState, cursor_blinking: bool) -> Option<Scroll
     let Some(&(ox, oy, serial)) = s.scroll_drawn.get(&id) else { return why("no record of how the scroller was last drawn") };
     if serial != s.frame_serial { return why("the record of the scroller is not from the last frame"); }
     let rect = (f64::from(rl.x), f64::from(rl.y), f64::from(rl.width), f64::from(rl.height));
-    let vis_w = f64::from(w);
+    let vis_w = f64::from(vis_right - rl.x);   // layout units
     let (mut max_bottom, mut max_right) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
     for &cid in &node.children {
         if let Some(c) = s.js_nodes.get(&cid).and_then(|c| c.layout_id).and_then(|l| s.resolved_rect(l)) {
@@ -236,7 +261,7 @@ pub(crate) fn detect(s: &PerWindowState, cursor_blinking: bool) -> Option<Scroll
     let pad = match p.padding { Some(glyx_runtime::bindings::LengthValue::Px(px)) => f64::from(px), _ => 0.0 };
     let own_x = p.scroll_offset_x;
     let (nx, ny) = crate::render::child_scroll_of(
-        0.0, 0.0, own_x, Some(own_y), true, max_bottom, if own_x.is_some() { max_right } else { f64::NEG_INFINITY }, pad, rect,
+        0.0, 0.0, own_x, Some(own_y), true, max_bottom, if own_x.is_some() { max_right } else { f64::NEG_INFINITY }, pad, rect, ps,
     );
     // Its content: nothing the OS draws; and who is inside, to tell the rest from the foreign.
     let mut inside = std::collections::HashSet::new();
@@ -263,14 +288,18 @@ pub(crate) fn detect(s: &PerWindowState, cursor_blinking: bool) -> Option<Scroll
         match lay { None => lay = Some(delta), Some(v) if (v - delta).abs() < 0.01 => {}, _ => return why("nodes moved in layout by different amounts") }
     }
     let lay = lay.unwrap_or(0.0);
-    let dy = (ny - oy) - lay;
-    if dy == 0.0 || dy.abs() >= f64::from(h) { return why("no scroll step to move (none, or past the viewport)"); }
-    if (dy - dy.round()).abs() > 0.01 { return why("the content moved by a fraction of a pixel"); }
-    let dy = dy.round() as i32;
+    let dyl = (ny - oy) - lay;                  // layout units
+    let dyp = dyl * ps;                         // physical rows
+    if dyp == 0.0 || dyp.abs() >= f64::from(h) { return why("no scroll step to move (none, or past the viewport)"); }
+    if (dyp - dyp.round()).abs() > 0.01 { return why("the content moved by a fraction of a pixel"); }
+    let dy = dyp.round() as i32;
 
     // Anything else that draws over the viewport would be moved with it.
     let viewport = (f64::from(x), f64::from(y), f64::from(w), f64::from(h));
-    let hits = |r: (f64, f64, f64, f64)| r.0 < viewport.0 + viewport.2 && r.0 + r.2 > viewport.0 && r.1 < viewport.1 + viewport.3 && r.1 + r.3 > viewport.1;
+    let hits = |r: (f64, f64, f64, f64)| {
+        let r = (r.0 * ps, r.1 * ps, r.2 * ps, r.3 * ps);   // layout units to physical pixels
+        r.0 < viewport.0 + viewport.2 && r.0 + r.2 > viewport.0 && r.1 < viewport.1 + viewport.3 && r.1 + r.3 > viewport.1
+    };
     for (&nid, n) in &s.js_nodes {
         if nid == id || inside.contains(&nid) || ancestors.contains(&nid) || !paints(n) { continue; }
         // Where it is drawn: its own place, or, inside another scroller, that scroller's (which clips it).
@@ -302,7 +331,7 @@ pub(crate) fn detect(s: &PerWindowState, cursor_blinking: bool) -> Option<Scroll
     // Where a node is drawn now (its layout rectangle less the scroll the children get), and where the pixels it was drawn with are after the
     // shift: where it was drawn (layout less the old scroll), moved up by `dy`.
     let shifted = |l: f64, t: f64, r: f64, b: f64| (l - nx - 4.0, t - ny - 4.0, r - l + 8.0, b - t + 8.0);
-    let ghost = |l: f64, t: f64, r: f64, b: f64| (l - ox - 4.0, t - oy - f64::from(dy) - 4.0, r - l + 8.0, b - t + 8.0);
+    let ghost = |l: f64, t: f64, r: f64, b: f64| (l - ox - 4.0, t - oy - dyl - 4.0, r - l + 8.0, b - t + 8.0);
     for &d in &s.dirty_nodes {
         if d == id { continue; }
         let Some(dn) = s.js_nodes.get(&d) else {
@@ -341,23 +370,26 @@ pub(crate) fn detect(s: &PerWindowState, cursor_blinking: bool) -> Option<Scroll
     if !s.descendant_cascade_nodes.iter().all(|c| *c == id || inside.contains(c) || !s.js_nodes.contains_key(c)) { return why("a node outside the scroller is in the descendant cascade"); }
 
     let show_bar = p.show_scrollbar.unwrap_or(true);
-    let bar_w = f64::from(p.scrollbar_width.unwrap_or(8.0));
+    let bar_w = f64::from(p.scrollbar_width.unwrap_or(8.0));   // layout units
     // The thumb before and after, as the renderer places it (`render::compute_scrollbar_thumb` with the content height it uses).
     let content_h = max_bottom - rect.1;
     let thumb = |scroll: f64| crate::render::compute_scrollbar_thumb(rect.0, rect.1, vis_w, rect.3, scroll, content_h, bar_w);
-    let vbar = (show_bar && max_bottom.is_finite()).then(|| VBar { width: bar_w, old_thumb: thumb(oy), new_thumb: thumb(ny) });
-    let mut damage = damage_strips([x, y, w, h], dy, vbar, (show_bar && own_x.is_some()).then_some(bar_w));
+    let to_px = |t: (f64, f64, f64, f64)| (t.0 * ps, t.1 * ps, t.2 * ps, t.3 * ps);
+    let vbar = (show_bar && max_bottom.is_finite()).then(|| VBar { width: bar_w * ps, old_thumb: thumb(oy).map(to_px), new_thumb: thumb(ny).map(to_px) });
+    let mut damage = damage_strips([x, y, w, h], dy, vbar, (show_bar && own_x.is_some()).then_some(bar_w * ps));
+    // The pixels the viewport covers only in part, where a fractional scale puts its edges inside a pixel.
+    damage.extend(slivers);
     // The changed nodes' rectangles, cut to the viewport. When they cover most of it (a jump that replaced every row) a plain repaint is cheaper.
     let (vx1, vy1) = (viewport.0 + viewport.2, viewport.1 + viewport.3);
     let mut changed_area = 0.0;
-    for (ex, ey, ew, eh) in extra {
+    for (ex, ey, ew, eh) in extra.into_iter().map(to_px) {
         let (l, t, r, b) = (ex.max(viewport.0), ey.max(viewport.1), (ex + ew).min(vx1), (ey + eh).min(vy1));
         if r > l && b > t { damage.push((l, t, r - l, b - t)); changed_area += (r - l) * (b - t); }
     }
     if changed_area > 0.5 * viewport.2 * viewport.3 { return why(&format!("most of the viewport changed besides the scroll ({} of {} px, {} dirty nodes, e.g. {:?})", changed_area as i64, (viewport.2 * viewport.3) as i64, s.dirty_nodes.len(), s.dirty_nodes.iter().take(5).map(|d| (*d, s.js_nodes.get(d).map(|n| format!("{:?}", n.node_type)), s.prev_resolved.get(d).map(|p| (p.x, p.y)), s.js_nodes.get(d).and_then(|n| n.layout_id).and_then(|l| s.resolved_rect(l)).map(|r| (r.x, r.y)))).collect::<Vec<_>>())); }
     // The rows along the viewport's top and bottom that an ancestor's border shows through, where they were and where the shift put them.
     if edge_rows > 0.0 {
-        let e = edge_rows.ceil() + 1.0;
+        let e = (edge_rows * ps).ceil() + 1.0;
         for (t0, b0) in [(viewport.1, viewport.1 + e), (vy1 - e, vy1)] {
             damage.push((viewport.0, t0, viewport.2, b0 - t0));
             let (t2, b2) = ((t0 - f64::from(dy)).max(viewport.1), (b0 - f64::from(dy)).min(vy1));
@@ -492,24 +524,109 @@ mod tests {
         use crate::render::child_scroll_of;
         let none = f64::NEG_INFINITY;
         // A box at y = 10, 200 high, with content down to y = 510: it can scroll 300.
-        let at = |own: f32, inherited: f64| child_scroll_of(0.0, inherited, None, Some(own), true, 510.0, none, 0.0, (0.0, 10.0, 100.0, 200.0)).1;
+        let at = |own: f32, inherited: f64| child_scroll_of(0.0, inherited, None, Some(own), true, 510.0, none, 0.0, (0.0, 10.0, 100.0, 200.0), 1.0).1;
         assert_eq!(at(123.6, 0.0), 124.0, "whole pixels");
         assert_eq!(at(999.0, 0.0), 300.0, "no further than the content");
         assert_eq!(at(-30.0, 0.0), 0.0, "not before the top");
         assert_eq!(at(12.4, 40.0), 52.0, "what the scrollers around it pass down is added");
         // Padding makes room below the last child.
-        assert_eq!(child_scroll_of(0.0, 0.0, None, Some(999.0), true, 510.0, none, 16.0, (0.0, 10.0, 100.0, 200.0)).1, 316.0);
+        assert_eq!(child_scroll_of(0.0, 0.0, None, Some(999.0), true, 510.0, none, 16.0, (0.0, 10.0, 100.0, 200.0), 1.0).1, 316.0);
         // No own x offset: x is just what is inherited.
-        assert_eq!(child_scroll_of(7.0, 0.0, None, Some(1.0), true, 510.0, none, 0.0, (0.0, 10.0, 100.0, 200.0)).0, 7.0);
+        assert_eq!(child_scroll_of(7.0, 0.0, None, Some(1.0), true, 510.0, none, 0.0, (0.0, 10.0, 100.0, 200.0), 1.0).0, 7.0);
         // A node that does not clip passes its offset on unclamped.
-        assert_eq!(child_scroll_of(0.0, 0.0, None, Some(1000.0), false, 510.0, none, 0.0, (0.0, 10.0, 100.0, 200.0)).1, 1000.0);
+        assert_eq!(child_scroll_of(0.0, 0.0, None, Some(1000.0), false, 510.0, none, 0.0, (0.0, 10.0, 100.0, 200.0), 1.0).1, 1000.0);
     }
 
     #[test]
-    fn whole_pixels_only() {
-        assert_eq!(whole(12.0), Some(12));
-        assert_eq!(whole(12.004), Some(12));
-        assert_eq!(whole(12.5), None);
+    fn the_scroll_passed_to_children_is_whole_physical_pixels_at_a_display_scale() {
+        use crate::render::child_scroll_of;
+        let none = f64::NEG_INFINITY;
+        let rect = (0.0, 10.0, 100.0, 200.0);
+        // 10 units at 1.25 is 12.5 pixels: 13 whole ones, which is 10.4 units. The result times the scale is a whole number.
+        for (own, want_px) in [(10.0f32, 13.0), (3.0, 4.0), (0.0, 0.0), (999.0, 375.0)] {
+            let y = child_scroll_of(0.0, 0.0, None, Some(own), true, 510.0, none, 0.0, rect, 1.25).1;
+            assert!((y * 1.25 - want_px).abs() < 1e-9, "{own} -> {y} units, wanted {want_px} px");
+        }
+        // At scale 1 it is the same whole units as ever.
+        assert_eq!(child_scroll_of(0.0, 0.0, None, Some(10.4), true, 510.0, none, 0.0, rect, 1.0).1, 10.0);
+    }
+
+    #[test]
+    fn the_viewport_is_rounded_inward_and_the_slivers_are_named() {
+        // Whole pixels: nothing to repair.
+        assert_eq!(inward_region(10.0, 20.0, 100.0, 50.0, 1.0), ([10, 20, 100, 50], vec![]));
+        assert_eq!(inward_region(10.0, 20.0, 100.0, 50.0, 2.0), ([20, 40, 200, 100], vec![]));
+        // At 1.25 the rectangle is 12.5 to 137.5 across and 25 to 87.5 down: the pixels wholly inside are 13..137 by 25..87.
+        let (region, slivers) = inward_region(10.0, 20.0, 100.0, 50.0, 1.25);
+        assert_eq!(region, [13, 25, 124, 62]);
+        assert!(slivers.contains(&(12.0, 25.0, 1.0, 63.0)), "left column: {slivers:?}");
+        assert!(slivers.contains(&(137.0, 25.0, 1.0, 63.0)), "right column: {slivers:?}");
+        assert!(slivers.contains(&(13.0, 87.0, 124.0, 1.0)), "bottom row: {slivers:?}");
+        assert_eq!(slivers.len(), 3, "the top edge is a whole pixel: {slivers:?}");
+    }
+
+    /// The scroll blit against a full render at the display scales an app can have (window.units: 'logical'): the same list, drawn in layout
+    /// units by a frame scaled to the display, scrolled by whole physical rows, with the viewport rounded inward and its slivers repainted.
+    #[test]
+    fn a_blit_at_a_display_scale_matches_a_full_render() {
+        use glyx_renderer::{peniko::Color, AnyFrame, TinySkiaRenderer};
+        for ps in [1.25f64, 1.5, 1.75, 2.0] {
+            let (win_w, win_h) = ((140.0 * ps) as u32, (110.0 * ps) as u32);
+            // The viewport in layout units: not whole pixels at most of these scales.
+            let (lx, ly, lw, lh) = (8.0f64, 10.0f64, 100.0f64, 80.0f64);
+            let (region, slivers) = inward_region(lx, ly, lw, lh, ps);
+            let content_h = 400.0;
+            let bar_w = 8.0;
+            // Scroll offsets in layout units that are whole physical pixels, as `child_scroll_of` passes them on.
+            let off = |px: i32| f64::from(px) / ps;
+            let draw = |frame: &mut AnyFrame, scroll: f64| {
+                frame.set_ui_scale(ps);
+                frame.push_layer(lx, ly, lw, lh);
+                frame.fill_rect(lx, ly, lw, lh, Color::from_rgba8(30, 32, 44, 255));
+                for i in 0..30i32 {
+                    let ry = ly + f64::from(i) * 14.0 - scroll;
+                    let shade = (50 + i * 6) as u8;
+                    frame.fill_rect(lx + 4.0, ry, 70.0, 11.0, Color::from_rgba8(shade, 140, 255 - shade, 255));
+                    frame.fill_circle(lx + 82.0, ry + 5.5, 3.5, Color::from_rgba8(240, 200, shade, 255));
+                }
+                if let Some((tx, ty, tw, th)) = crate::render::compute_scrollbar_thumb(lx, ly, lw, lh, scroll, content_h, bar_w) {
+                    let bar = Color::from_rgba8(140, 140, 170, 153);
+                    frame.fill_rounded_rect(tx, ly, tw, lh, bar_w * 0.5, bar.multiply_alpha(0.3));
+                    frame.fill_rounded_rect(tx, ty, tw, th, bar_w * 0.5, bar);
+                }
+                frame.pop_layer();
+            };
+            let pixels = |r: &mut TinySkiaRenderer, f: AnyFrame| -> Vec<u8> {
+                let AnyFrame::TinySkia(f) = f else { unreachable!() };
+                let mut out = Vec::new();
+                r.finish_frame_soft(f, |px, _, _, _| out = px.to_vec());
+                out
+            };
+            // From and to, in physical rows.
+            for (from, to) in [(0, 25), (25, 52), (160, 131), (300, 331), (50, 0)] {
+                let dy = to - from;
+                let mut r = TinySkiaRenderer::new_cpu_only(win_w, win_h);
+                let mut f = AnyFrame::TinySkia(r.begin_frame());
+                draw(&mut f, off(from));
+                let _ = pixels(&mut r, f);
+
+                let thumb = |px: i32| crate::render::compute_scrollbar_thumb(lx, ly, lw, lh, off(px), content_h, bar_w).map(|t| (t.0 * ps, t.1 * ps, t.2 * ps, t.3 * ps));
+                let mut damage = damage_strips(region, dy, Some(VBar { width: bar_w * ps, old_thumb: thumb(from), new_thumb: thumb(to) }), None);
+                damage.extend(slivers.iter().copied());
+                let mut f = AnyFrame::TinySkia(r.begin_frame_scrolled(&damage, region, dy));
+                draw(&mut f, off(to));
+                let scrolled = pixels(&mut r, f);
+
+                let mut whole_r = TinySkiaRenderer::new_cpu_only(win_w, win_h);
+                let mut f = AnyFrame::TinySkia(whole_r.begin_frame());
+                draw(&mut f, off(to));
+                let whole = pixels(&mut whole_r, f);
+
+                let worst = scrolled.iter().zip(&whole).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
+                let differing = scrolled.iter().zip(&whole).filter(|(a, b)| a != b).count();
+                assert!(worst <= 3 && differing <= (120.0 * ps * ps) as usize, "scale {ps}, scroll {from} -> {to}: worst channel difference {worst}, {differing} differing bytes");
+            }
+        }
     }
 
     #[test]

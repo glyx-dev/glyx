@@ -11,6 +11,9 @@
     "!src/**/*.test.tsx"
   ],
   "description": "OAuth flows via deep links + OS keychain token storage.",
+  "dependencies": {
+    "@glyx-dev/keychain": "^0.2.1"
+  },
   "peerDependencies": {
     "react": "^18.2.0",
     "@glyx-dev/react": "^0.2.1"

@@ -11,6 +11,9 @@
     "!src/**/*.test.tsx"
   ],
   "description": "Design tokens, theming, and base styles for Glyx apps",
+  "dependencies": {
+    "@glyx-dev/icons": "^0.2.1"
+  },
   "scripts": {
     "test": "bun test --preload ../testing/setup.js"
   }

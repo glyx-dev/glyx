@@ -5,6 +5,7 @@
 ## [0.2.1] - 2026-12-04
 
 ### Fixed
+- Declares `@glyx-dev/keychain` as a dependency: the package imports it, but npm would not have installed it for you.
 - `buildAuthorizationUrl` builds the query string without `URLSearchParams` (the Glyx runtime has none), and is exported with tests.
 
 ### Added

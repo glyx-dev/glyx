@@ -32,7 +32,7 @@ Create a new React component for this app.
 
 ## /handle-display-scale
 
-Window size, layout and pointer positions are in **physical pixels**: on a 2x display a `width={300}` is half the size it has on a 1x display.
+By default window size, layout and pointer positions are in **physical pixels**: on a 2x display a `width={300}` is half the size it has on a 1x display. The simple fix is `window: { units: 'logical' }` in `glyx.config.ts`: lengths, window size, `useWindowSize()` and pointer positions are then logical pixels, scaled to the display and drawn sharp. Try it on a 1x screen with `GLYX_SCALE_FACTOR=2`. Without it:
 
 1. `const scale = useScaleFactor()` (from `@glyx-dev/react`) is 1 at 100%, 2 on a Retina or 200% display, and updates when the window moves to another display
 2. Multiply lengths by it where the size should look the same everywhere: `width: 320 * scale`, `fontSize: 14 * scale`

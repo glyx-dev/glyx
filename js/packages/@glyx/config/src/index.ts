@@ -44,6 +44,14 @@ export interface WindowConfig {
    * TinySkia can also be forced at runtime via GLYX_CPU_RENDER=1.
    */
   renderMode?:  'auto' | 'skia' | 'gpu' | 'cpu' | 'direct2d';
+  /**
+   * What a length is.
+   * - 'physical' (default) — a physical pixel, as it always was. On a 2x display `width: 300` is half the size it has on a 1x display.
+   * - 'logical' — a logical pixel: the framework scales everything to the display (2x on a Retina or 200% display, 1.75x at 175%). The
+   *   window's `width` and `height`, every style length, `useWindowSize()`, `onLayout` and pointer positions are then the same on every
+   *   display, and text and shapes are drawn sharp at the real resolution. `GLYX_SCALE_FACTOR=2` tries it on a 1x screen.
+   */
+  units?: 'physical' | 'logical';
   /** V8 heap cap in MB (16–512). Default: auto from bundle size. */
   maxJsHeapMb?: number;
   /**

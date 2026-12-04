@@ -107,6 +107,12 @@
           "description": "Rendering backend. auto picks per machine (tiny-skia on integrated or no GPU, Vello on discrete GPUs); skia is the CPU rasterizer; gpu is Vello on wgpu; cpu is Vello's CPU path; direct2d is Windows-only and experimental.",
           "default": "auto"
         },
+        "units": {
+          "type": "string",
+          "enum": ["physical", "logical"],
+          "description": "What a length is. physical (default): a physical pixel, so a width of 300 is half the size on a 2x display. logical: a logical pixel, scaled to the display (window size, style lengths, useWindowSize, pointer positions).",
+          "default": "physical"
+        },
         "maxFps": {
           "type": "integer",
           "minimum": 15,

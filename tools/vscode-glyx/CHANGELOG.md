@@ -11,6 +11,7 @@
 - Removed the `glyx.autoOpenDevTools` setting, which did nothing.
 
 ### Added
+- The config schema has `window.units`.
 - Package asks for an archive or an installer (`--installer`). `glyx` tasks may run `check` and `test`.
 
 ## [0.2.1] - 2026-12-04

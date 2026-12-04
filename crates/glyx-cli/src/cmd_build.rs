@@ -2,6 +2,7 @@ use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use super::snapshot_blob;
 use super::{
     read_project_name, read_dev_config, is_native_project,
     build_app_bundle, resolve_config_json, platform_to_rust_target,
@@ -28,12 +29,28 @@ pub(super) fn cmd_build(
         other => bail!("Unknown build mode '{other}'. Use: snapshot, bundle, portable"),
     };
 
-    // Ship a trimmed icudtl.dat next to the binary so packaged apps stay light.
+    // Ship icudtl.dat next to the binary: trimmed to the app's locales so packaged apps stay light, or
+    // the full data if it cannot be trimmed here (V8 projects only; QuickJS has no ICU).
     if let Some(ref bin) = bin_path {
         if let Some(dir) = bin.parent() {
             if let Err(e) = super::icu_trim::trim_icu_for_app(&project_name, dir, icupkg) {
                 log::warn!("ICU trim skipped: {e}");
             }
+        }
+    }
+
+    // The font files the app declares in `fonts`, next to the binary where the runtime looks for them.
+    if let Some(dir) = bin_path.as_deref().and_then(|b| b.parent()) {
+        if let Err(e) = copy_app_fonts(dir) {
+            log::warn!("fonts not copied: {e}");
+        }
+    }
+
+    // `public/`, `assets/` and `migrations/` next to the binary too, so the built app works when started from its own folder
+    // (an image at `./public/logo.svg` is found relative to where the app is started, not relative to the project).
+    if let Some(dir) = bin_path.as_deref().and_then(|b| b.parent()) {
+        if let Err(e) = super::copy_static_folders(Path::new("."), dir) {
+            log::warn!("static folders not copied: {e}");
         }
     }
 
@@ -45,6 +62,29 @@ pub(super) fn cmd_build(
         }
     }
 
+    Ok(())
+}
+
+/// Copy the files named in the config's `fonts` list into `dir`, keeping their relative paths (the runtime looks beside the binary first).
+/// A file that is missing stops the build with its name: a font that silently fell back would only show as wrong text later.
+fn copy_app_fonts(dir: &Path) -> Result<()> {
+    let json = resolve_config_json().unwrap_or_default();
+    let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&json) else { return Ok(()) };
+    let Some(fonts) = cfg.get("fonts").and_then(|f| f.as_array()) else { return Ok(()) };
+    for entry in fonts {
+        let src = match entry {
+            serde_json::Value::String(s) => s.as_str(),
+            other => other.get("src").and_then(|s| s.as_str()).unwrap_or(""),
+        };
+        if src.is_empty() { continue; }
+        let from = Path::new(src);
+        if from.is_absolute() { continue; }      // installed elsewhere: the app uses it where it is
+        if !from.exists() { bail!("the font file `{src}` in `fonts` does not exist"); }
+        let to = dir.join(from);
+        if let Some(parent) = to.parent() { std::fs::create_dir_all(parent)?; }
+        std::fs::copy(from, &to).with_context(|| format!("copy {src}"))?;
+        println!("  ✓ font {src}");
+    }
     Ok(())
 }
 
@@ -86,7 +126,8 @@ pub(super) fn run_perf_check(bin: &Path, budget_ms: f64, duration_secs: u64) -> 
     Ok(())
 }
 
-/// snapshot mode — self-contained exe with embedded V8 snapshot + embedded app JS.
+/// snapshot mode — self-contained exe with embedded V8 snapshot + embedded app JS (a QuickJS project
+/// embeds no snapshot, only the JS).
 ///
 /// For native projects: `cargo build --release -p <project_name>`
 /// For JS-only projects: `cargo build --release --no-default-features -p glyx-runner`
@@ -107,8 +148,35 @@ pub(super) fn build_snapshot_mode(target: Option<&str>, project_name: &str, p: p
     let bundle = build_app_bundle(project_name, &entry, p).context("app bundle build failed")?;
     println!("✓ App bundle: {} ({} KB)", bundle.display(), std::fs::metadata(&bundle)?.len() / 1024);
 
-    // 2. Create V8 snapshot (stubs + polyfills ONLY — app is eval'd separately at runtime)
-    let snap = create_snapshot_for_build(project_name).context("V8 snapshot creation failed")?;
+    // 2. Create V8 snapshot (stubs + polyfills ONLY — app is eval'd separately
+    // at runtime). A QuickJS project has no use for one (its runner never reads the snapshot
+    // section), so it skips the snapshot, and with it the download of the release's.
+    // A published CLI has no snapshot toolchain, so it downloads the
+    // release's signed base snapshot (see snapshot_blob.rs). If that is not
+    // available (offline, no blob for this platform, a project with its own
+    // js/polyfills.js) fall back to bundle mode instead of hard-failing the build;
+    // a blob whose signature does not verify is NOT a fallback case and stops the build.
+    let engine = super::read_engine_from_config();
+    let snap = if !needs_v8_snapshot(&engine) {
+        println!("✓ {engine} engine: no V8 snapshot needed");
+        None
+    } else { match create_snapshot_for_build(project_name) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains(snapshot_blob::UNAVAILABLE_MARKER)
+                || msg.contains("Not running from inside the glyx source workspace")
+                || msg.contains("Could not find glyx home directory")
+                || msg.contains("Failed to build glyx-snapshot")
+                || msg.contains("glyx-snapshot binary not found")
+            {
+                println!("⚠  {msg}");
+                println!("   Falling back to bundle mode (the app's JavaScript ships next to the binary).");
+                return build_bundle_mode(target, project_name, p);
+            }
+            return Err(e).context("V8 snapshot creation failed");
+        }
+    } };
 
     // 3. Resolve config to JSON and embed it
     let abs_bundle = std::env::current_dir()?.join(&bundle);
@@ -120,9 +188,19 @@ pub(super) fn build_snapshot_mode(target: Option<&str>, project_name: &str, p: p
 
     let bin_path = if is_native_project() {
         // Native: build the app's own binary (compile-time embedding via build.rs)
-        cargo_build_release(target, project_name, Some(&snap), Some(&abs_bundle), Some(&abs_config))?
+        cargo_build_release(target, project_name, snap.as_deref(), Some(&abs_bundle), Some(&abs_config))?
     } else {
-        // JS-only: copy cached prod runner and append payload as binary trailer — no cargo needed
+        // JS-only: copy cached prod runner and append payload as binary trailer — no cargo needed.
+        // Without a snapshot the trailer's snapshot section is empty.
+        let snap = match snap {
+            Some(s) => s,
+            None => {
+                let empty = std::env::current_dir()?.join(format!("target/glyx/{project_name}.snapshot"));
+                std::fs::create_dir_all("target/glyx")?;
+                std::fs::write(&empty, b"")?;
+                empty
+            }
+        };
         append_trailer_snapshot(target, project_name, &snap, &abs_bundle, &abs_config)?
     };
 
@@ -226,7 +304,9 @@ pub(super) fn build_portable_mode(target: Option<&str>, project_name: &str, p: p
 ///   32       8    cfg_offset   u64 LE
 ///   40       8    cfg_len      u64 LE
 ///   48       4    version      u32 LE  = 1
-///   52       4    flags        u32 LE  = 0  (reserved: compression, encryption…)
+///   52       4    flags        u32 LE  bit 0 = `FLAG_PRECOMPILED_JS`: the JS section is
+///                              [u32 LE n][n bytes: the app compiled by the embedded runner's
+///                              engine (QuickJS bytecode)][the source]; other bits reserved
 ///   56       4    crc32        u32 LE  CRC32 of snap+js+cfg payload bytes
 ///   60       4    reserved     u32 LE  = 0
 ///   64       8    magic        u64 LE  = b"GLYXTRL"
@@ -256,13 +336,50 @@ pub(super) fn append_trailer_snapshot(
         .with_context(|| format!("copy runner → {}", dest.display()))?;
 
     let snap_bytes   = std::fs::read(snapshot) .with_context(|| format!("read {}", snapshot.display()))?;
-    let js_bytes     = std::fs::read(app_js)   .with_context(|| format!("read {}", app_js.display()))?;
+    let js_source    = std::fs::read(app_js)   .with_context(|| format!("read {}", app_js.display()))?;
     let config_bytes = std::fs::read(app_config).with_context(|| format!("read {}", app_config.display()))?;
 
-    write_trailer(&dest, &snap_bytes, &js_bytes, &config_bytes)?;
+    // QuickJS evaluates source on every launch unless the app is already compiled: have the runner just copied (the very engine that
+    // will load it) compile the app, and store that ahead of the source (which stays, as the fallback).
+    let (js_section, flags) = match precompile_with_runner(&dest, app_js, snapshot, &super::read_engine_from_config()) {
+        Some(compiled) => {
+            let mut section = Vec::with_capacity(4 + compiled.len() + js_source.len());
+            section.extend_from_slice(&(compiled.len() as u32).to_le_bytes());
+            section.extend_from_slice(&compiled);
+            section.extend_from_slice(&js_source);
+            println!("✓ App precompiled for {}: {} KB ({}) ahead of the {} KB source", super::read_engine_from_config(), compiled.len() / 1024,
+                if super::read_engine_from_config() == "quickjs" { "bytecode" } else { "V8 code cache" }, js_source.len() / 1024);
+            (section, FLAG_PRECOMPILED_JS)
+        }
+        None => (js_source, 0),
+    };
+
+    write_trailer(&dest, &snap_bytes, &js_section, &config_bytes, flags)?;
     println!("✓ Binary: {} (no cargo recompile)", dest.display());
 
     Ok(std::env::current_dir()?.join(dest))
+}
+
+/// Footer `flags` bit 0: the JS section starts with the app compiled by the embedded runner's engine (see `append_trailer_snapshot`).
+pub(super) const FLAG_PRECOMPILED_JS: u32 = 1;
+
+/// Has `runner` (the exe the app is about to be embedded in) compile `app_js` for its own engine: `glyx-runner --glyx-compile-js`
+/// (QuickJS bytecode, or V8's code cache; either loads only into the build that wrote it). `None`, with a note, when the runner is too old
+/// to know the flag or the compile fails, so the build carries on with the source alone.
+/// `GLYX_NO_PRECOMPILE=1` turns it off (to compare, or to ship the source alone).
+fn precompile_with_runner(runner: &Path, app_js: &Path, snapshot: &Path, engine: &str) -> Option<Vec<u8>> {
+    let _ = engine; // both engines have a precompiled form; the runner says if it has none (exit 2)
+    if std::env::var("GLYX_NO_PRECOMPILE").as_deref() == Ok("1") { return None; }
+    let out = std::env::temp_dir().join(format!("glyx-precompiled-{}.bin", std::process::id()));
+    let status = std::process::Command::new(runner).arg("--glyx-compile-js").arg(app_js).arg(&out).arg(snapshot).status();
+    let result = match status {
+        Ok(s) if s.success() => std::fs::read(&out).ok().filter(|b| !b.is_empty()),
+        Ok(s) if s.code() == Some(2) => None,
+        Ok(s) => { println!("⚠ precompiling the app failed (exit {:?}); shipping the source alone, which QuickJS parses at launch.", s.code()); None }
+        Err(e) => { println!("⚠ could not run the runner to precompile the app ({e}); shipping the source alone."); None }
+    };
+    let _ = std::fs::remove_file(&out);
+    result
 }
 
 /// Append a GLYXTRL trailer (snapshot + JS + config + footer) onto `dest`,
@@ -274,12 +391,37 @@ pub(super) fn append_trailer_snapshot(
 /// icon-embedding step (rcedit rewrites the PE image and discards anything
 /// appended past the end of the file it recognizes, so the trailer must be
 /// re-written — with fresh offsets — after rcedit runs, not just copied).
-pub(super) fn write_trailer(dest: &Path, snap_bytes: &[u8], js_bytes: &[u8], config_bytes: &[u8]) -> Result<u32> {
+/// How many times, and how long between tries, to wait for a file another process holds (see [`retry_while_locked`]). About 9 s in all.
+const LOCK_RETRIES: u32 = 12;
+const LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Whether `e` is Windows saying another process has the file open (ERROR_SHARING_VIOLATION 32, ERROR_LOCK_VIOLATION 33). Never true
+/// elsewhere: on Unix those numbers mean something else.
+fn is_locked_by_another_process(e: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(32) | Some(33))
+}
+
+/// Run `op`, and if it fails only because another process holds the file, try again after `delay`, up to `tries` times in all. Any
+/// other error is returned at once, and the last error is returned when the tries run out.
+fn retry_while_locked<T>(tries: u32, delay: std::time::Duration, mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut attempt = 1;
+    loop {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) if is_locked_by_another_process(&e) && attempt < tries => {
+                attempt += 1;
+                std::thread::sleep(delay);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+pub(super) fn write_trailer(dest: &Path, snap_bytes: &[u8], js_bytes: &[u8], config_bytes: &[u8], flags: u32) -> Result<u32> {
     use std::io::Write;
 
     const MAGIC:   u64 = 0x4C52_5458_4F4C_4556; // b"GLYXTRL" little-endian
     const VERSION: u32 = 1;
-    const FLAGS:   u32 = 0; // reserved for future feature bits
 
     // CRC32 over the entire payload for integrity checking at runtime.
     let mut digest = crc32fast::Hasher::new();
@@ -293,9 +435,9 @@ pub(super) fn write_trailer(dest: &Path, snap_bytes: &[u8], js_bytes: &[u8], con
     let js_offset   = snap_offset + snap_bytes.len() as u64;
     let cfg_offset  = js_offset   + js_bytes.len()   as u64;
 
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(dest)
+    // The runner was copied to `dest` a moment ago; on Windows an antivirus scan or the indexer can still hold the new file for a
+    // second or two, and opening it then fails with a sharing violation. Wait it out instead of failing a first build.
+    let mut file = retry_while_locked(LOCK_RETRIES, LOCK_RETRY_DELAY, || std::fs::OpenOptions::new().append(true).open(dest))
         .with_context(|| format!("open {} for append", dest.display()))?;
 
     file.write_all(snap_bytes)  .context("write snapshot")?;
@@ -310,7 +452,7 @@ pub(super) fn write_trailer(dest: &Path, snap_bytes: &[u8], js_bytes: &[u8], con
     file.write_all(&cfg_offset.to_le_bytes())                .context("write footer")?;
     file.write_all(&(config_bytes.len() as u64).to_le_bytes()).context("write footer")?;
     file.write_all(&VERSION.to_le_bytes())                   .context("write footer")?;
-    file.write_all(&FLAGS.to_le_bytes())                     .context("write footer")?;
+    file.write_all(&flags.to_le_bytes())                     .context("write footer")?;
     file.write_all(&crc32.to_le_bytes())                     .context("write footer")?;
     file.write_all(&0u32.to_le_bytes())                      .context("write footer")?; // reserved
     file.write_all(&MAGIC.to_le_bytes())                     .context("write footer")?;
@@ -331,6 +473,8 @@ pub(super) struct TrailerBytes {
     pub snapshot: Vec<u8>,
     pub js:       Vec<u8>,
     pub config:   Vec<u8>,
+    /// The footer's flags, so re-trailering keeps what the JS section means.
+    pub flags:    u32,
 }
 
 /// If `path` carries a valid GLYXTRL trailer, read its payload out, truncate
@@ -362,6 +506,7 @@ pub(super) fn strip_trailer(path: &Path) -> Result<Option<TrailerBytes>> {
     let js_len   = u64::from_le_bytes(footer[24..32].try_into().unwrap()) as usize;
     let cfg_off  = u64::from_le_bytes(footer[32..40].try_into().unwrap());
     let cfg_len  = u64::from_le_bytes(footer[40..48].try_into().unwrap()) as usize;
+    let flags    = u32::from_le_bytes(footer[52..56].try_into().unwrap());
 
     let mut snapshot = vec![0u8; snap_len];
     f.seek(SeekFrom::Start(snap_off))?;
@@ -380,7 +525,7 @@ pub(super) fn strip_trailer(path: &Path) -> Result<Option<TrailerBytes>> {
     let file = std::fs::OpenOptions::new().write(true).open(path)?;
     file.set_len(snap_off)?;
 
-    Ok(Some(TrailerBytes { snapshot, js, config }))
+    Ok(Some(TrailerBytes { snapshot, js, config, flags }))
 }
 
 /// For JS-only bundle/portable builds: find the cached prod runner and copy it
@@ -389,7 +534,7 @@ pub(super) fn copy_prod_runner_as(target: Option<&str>, project_name: &str) -> R
     if target.is_some() {
         println!("⚠ Cross-compilation for JS-only projects uses glyx-runner from glyx workspace.");
         println!("  Run `glyx runtime build` first to build the runner for the host platform,");
-        println!("  then use `glyx build --mode snapshot` for embedded cross-target binaries.");
+        println!("  then use `glyx build` (snapshot mode) for embedded cross-target binaries.");
     }
 
     let runner = find_or_build_runner(false, &super::read_engine_from_config())
@@ -567,6 +712,17 @@ pub(crate) fn cap_os(rust_target: Option<&str>) -> &'static str {
     }
 }
 
+/// CPU family of a Rust target triple (or of this machine for `None`): `"x64"` or `"arm64"`.
+/// Only macOS ships both, so it only changes a release asset name there.
+pub(crate) fn cap_arch(rust_target: Option<&str>) -> &'static str {
+    match rust_target {
+        Some(t) if t.starts_with("aarch64") || t.starts_with("arm64") => "arm64",
+        Some(_) => "x64",
+        None if cfg!(target_arch = "aarch64") => "arm64",
+        None => "x64",
+    }
+}
+
 fn cap_ext(os: &str) -> &'static str {
     match os { "windows" => "dll", "macos" => "dylib", _ => "so" }
 }
@@ -578,9 +734,29 @@ pub(crate) fn cap_file_name(cap: &str, os: &str) -> String {
     format!("glyx_cap_{}.{}", cap.replace('-', "_"), cap_ext(os))
 }
 
-/// The release asset name (`release.yml`): `glyx_cap_<name>-<os>.<ext>`.
-pub(crate) fn cap_release_asset(cap: &str, os: &str) -> String {
-    format!("glyx_cap_{}-{os}.{}", cap.replace('-', "_"), cap_ext(os))
+/// The `ai` module built with AVX2, FMA and F16C (`glyx_cap_ai_avx2.<ext>`). The runtime picks it over the plain one when the CPU can run it
+/// (`cap_loader::load_ai`); only x86-64 has one, and only `ai`.
+pub(crate) fn cap_avx2_file_name(os: &str) -> String {
+    format!("glyx_cap_ai_avx2.{}", cap_ext(os))
+}
+
+/// Its release asset name: `glyx_cap_ai_avx2-<os>.<ext>` (Intel macOS: `-macos-x64`).
+pub(crate) fn cap_avx2_release_asset(os: &str, arch: &str) -> String {
+    let platform = if os == "macos" && arch == "x64" { "macos-x64" } else { os };
+    format!("glyx_cap_ai_avx2-{platform}.{}", cap_ext(os))
+}
+
+/// Whether a release has an AVX2 build of `cap` for this platform: `ai` on x86-64 Windows, Linux and Intel macOS.
+pub(crate) fn has_avx2_variant(cap: &str, os: &str, arch: &str) -> bool {
+    cap == "ai" && arch == "x64" && matches!(os, "windows" | "linux" | "macos")
+}
+
+/// The release asset name (`release.yml`): `glyx_cap_<name>-<os>.<ext>`. Intel macOS has its own
+/// module, `glyx_cap_<name>-macos-x64.dylib`; the unsuffixed macOS name stays Apple silicon, so
+/// releases that predate Intel keep working.
+pub(crate) fn cap_release_asset(cap: &str, os: &str, arch: &str) -> String {
+    let platform = if os == "macos" && arch == "x64" { "macos-x64" } else { os };
+    format!("glyx_cap_{}-{platform}.{}", cap.replace('-', "_"), cap_ext(os))
 }
 
 /// Download URL for a release asset of this CLI version, honouring a
@@ -603,7 +779,7 @@ pub fn stage_cap_dlls(caps: &[String], target: Option<&str>, dest: &Path) -> Res
         return Ok(CapSource::BuiltLocally);
     }
     let rust_target = target.map(super::platform_to_rust_target).transpose()?;
-    download_cap_dlls(caps, cap_os(rust_target.as_deref()), dest, env!("CARGO_PKG_VERSION"))?;
+    download_cap_dlls(caps, cap_os(rust_target.as_deref()), cap_arch(rust_target.as_deref()), dest, env!("CARGO_PKG_VERSION"))?;
     Ok(CapSource::DownloadedSigned)
 }
 
@@ -616,7 +792,7 @@ pub(crate) fn cap_is_staged(dest: &Path, file: &str, version: &str) -> bool {
             .unwrap_or(false)
 }
 
-fn download_cap_dlls(caps: &[String], os: &str, dest: &Path, version: &str) -> Result<()> {
+fn download_cap_dlls(caps: &[String], os: &str, arch: &str, dest: &Path, version: &str) -> Result<()> {
     let mirror = super::tools::tools_base();
     std::fs::create_dir_all(dest)?;
     for cap in caps {
@@ -626,7 +802,7 @@ fn download_cap_dlls(caps: &[String], os: &str, dest: &Path, version: &str) -> R
         }
         let file = cap_file_name(cap, os);
         if cap_is_staged(dest, &file, version) { continue; }
-        let asset = cap_release_asset(cap, os);
+        let asset = cap_release_asset(cap, os, arch);
         println!("Downloading the `{cap}` capability module ({version})…");
         for (src, dst) in [(asset.clone(), file.clone()), (format!("{asset}.sig"), format!("{file}.sig"))] {
             let url = cap_asset_url(&src, version, mirror.as_deref());
@@ -635,6 +811,30 @@ fn download_cap_dlls(caps: &[String], os: &str, dest: &Path, version: &str) -> R
         }
         let _ = std::fs::write(dest.join(format!("{file}.version")), version);
         println!("  ✓ {}", dest.join(&file).display());
+
+        // The AVX2 build of `ai`, next to the plain one: the runtime uses it on a CPU that can, and falls back to the plain one otherwise.
+        // A release that does not have it (an older one) is not an error.
+        if has_avx2_variant(cap, os, arch) {
+            let vfile = cap_avx2_file_name(os);
+            if cap_is_staged(dest, &vfile, version) { continue; }
+            let vasset = cap_avx2_release_asset(os, arch);
+            let mut got = true;
+            for (src, dst) in [(vasset.clone(), vfile.clone()), (format!("{vasset}.sig"), format!("{vfile}.sig"))] {
+                let url = cap_asset_url(&src, version, mirror.as_deref());
+                if let Err(e) = download_to(&url, &dest.join(&dst)) {
+                    println!("  (no AVX2 build of the `ai` module in this release: {e}; the plain build will be used)");
+                    got = false;
+                    break;
+                }
+            }
+            if got {
+                let _ = std::fs::write(dest.join(format!("{vfile}.version")), version);
+                println!("  ✓ {} (used on CPUs with AVX2)", dest.join(&vfile).display());
+            } else {
+                let _ = std::fs::remove_file(dest.join(&vfile));
+                let _ = std::fs::remove_file(dest.join(format!("{vfile}.sig")));
+            }
+        }
     }
     Ok(())
 }
@@ -656,6 +856,12 @@ mod cap_staging_tests {
     use super::*;
 
     #[test]
+    fn only_the_v8_engine_embeds_a_snapshot() {
+        assert!(needs_v8_snapshot("v8"));
+        assert!(!needs_v8_snapshot("quickjs"));
+    }
+
+    #[test]
     fn file_names_match_what_the_loader_and_the_release_use() {
         // Loader: no `lib` prefix on any OS (the old copy step used one on
         // macOS/Linux, so locally built modules never loaded there).
@@ -663,9 +869,69 @@ mod cap_staging_tests {
         assert_eq!(cap_file_name("audio", "macos"), "glyx_cap_audio.dylib");
         assert_eq!(cap_file_name("audio", "linux"), "glyx_cap_audio.so");
         // release.yml's asset names.
-        assert_eq!(cap_release_asset("audio", "windows"), "glyx_cap_audio-windows.dll");
-        assert_eq!(cap_release_asset("camera", "macos"), "glyx_cap_camera-macos.dylib");
-        assert_eq!(cap_release_asset("hid", "linux"), "glyx_cap_hid-linux.so");
+        assert_eq!(cap_release_asset("audio", "windows", "x64"), "glyx_cap_audio-windows.dll");
+        assert_eq!(cap_release_asset("camera", "macos", "arm64"), "glyx_cap_camera-macos.dylib");
+        assert_eq!(cap_release_asset("camera", "macos", "x64"), "glyx_cap_camera-macos-x64.dylib");
+        assert_eq!(cap_release_asset("hid", "linux", "x64"), "glyx_cap_hid-linux.so");
+    }
+
+    fn locked() -> std::io::Error {
+        std::io::Error::from_raw_os_error(32)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_another_process_holds_is_waited_for() {
+        let mut calls = 0;
+        let got = retry_while_locked(5, std::time::Duration::from_millis(1), || {
+            calls += 1;
+            if calls < 3 { Err(locked()) } else { Ok("opened") }
+        });
+        assert_eq!(got.unwrap(), "opened");
+        assert_eq!(calls, 3, "two failures, then the third try worked");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_wait_ends_and_the_last_error_comes_back() {
+        let mut calls = 0;
+        let got: std::io::Result<()> = retry_while_locked(4, std::time::Duration::from_millis(1), || {
+            calls += 1;
+            Err(locked())
+        });
+        assert_eq!(got.unwrap_err().raw_os_error(), Some(32));
+        assert_eq!(calls, 4, "it tried as many times as it was allowed to, and no more");
+    }
+
+    #[test]
+    fn any_other_error_is_returned_at_once() {
+        let mut calls = 0;
+        let got: std::io::Result<()> = retry_while_locked(5, std::time::Duration::from_millis(1), || {
+            calls += 1;
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"))
+        });
+        assert_eq!(got.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(calls, 1, "a missing file is not a reason to wait");
+    }
+
+    #[test]
+    fn the_first_try_that_works_is_not_repeated() {
+        let mut calls = 0;
+        assert_eq!(retry_while_locked(5, std::time::Duration::from_millis(1), || { calls += 1; Ok(7) }).unwrap(), 7);
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn the_avx2_build_of_ai_has_its_own_names_and_only_x64_has_one() {
+        assert_eq!(cap_avx2_file_name("windows"), "glyx_cap_ai_avx2.dll");
+        assert_eq!(cap_avx2_file_name("linux"), "glyx_cap_ai_avx2.so");
+        assert_eq!(cap_avx2_release_asset("windows", "x64"), "glyx_cap_ai_avx2-windows.dll");
+        assert_eq!(cap_avx2_release_asset("macos", "x64"), "glyx_cap_ai_avx2-macos-x64.dylib");
+        assert!(has_avx2_variant("ai", "windows", "x64"));
+        assert!(has_avx2_variant("ai", "macos", "x64"));
+        assert!(!has_avx2_variant("ai", "macos", "arm64"), "Apple silicon has no AVX2");
+        assert!(!has_avx2_variant("audio", "windows", "x64"), "only ai has one");
+        assert!(!has_avx2_variant("ai", "linux", "arm64"));
     }
 
     #[test]
@@ -673,6 +939,10 @@ mod cap_staging_tests {
         assert_eq!(cap_os(Some("x86_64-pc-windows-msvc")), "windows");
         assert_eq!(cap_os(Some("aarch64-apple-darwin")), "macos");
         assert_eq!(cap_os(Some("x86_64-unknown-linux-gnu")), "linux");
+        assert_eq!(cap_os(Some("x86_64-apple-darwin")), "macos");
+        assert_eq!(cap_arch(Some("x86_64-apple-darwin")), "x64");
+        assert_eq!(cap_arch(Some("aarch64-apple-darwin")), "arm64");
+        assert_eq!(cap_arch(Some("x86_64-pc-windows-msvc")), "x64");
     }
 
     #[test]
@@ -711,7 +981,7 @@ mod cap_staging_tests {
     fn downloads_the_real_signed_module_from_a_published_release() {
         let dir = std::env::temp_dir().join(format!("glyx-caps-net-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        download_cap_dlls(&["audio".to_string()], "windows", &dir, "0.1.0").expect("download");
+        download_cap_dlls(&["audio".to_string()], "windows", "x64", &dir, "0.1.0").expect("download");
         let f = cap_file_name("audio", "windows");
         assert!(std::fs::metadata(dir.join(&f)).unwrap().len() > 100_000, "a real DLL");
         assert_eq!(std::fs::metadata(dir.join(format!("{f}.sig"))).unwrap().len(), 64, "Ed25519 signature");
@@ -722,10 +992,16 @@ mod cap_staging_tests {
     #[test]
     fn unpublished_capabilities_fail_with_a_clear_message_before_any_download() {
         let dir = std::env::temp_dir().join(format!("glyx-caps-test2-{}", std::process::id()));
-        let err = download_cap_dlls(&["webview".to_string()], "windows", &dir, "0.2.0").unwrap_err();
+        let err = download_cap_dlls(&["webview".to_string()], "windows", "x64", &dir, "0.2.0").unwrap_err();
         assert!(err.to_string().contains("isn't published"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Whether a build for this engine (glyx.config's `engine`) embeds a V8 snapshot. Only V8 restores
+/// from one; QuickJS evaluates its polyfills at startup.
+pub(super) fn needs_v8_snapshot(engine: &str) -> bool {
+    engine != "quickjs"
 }
 
 /// Create a V8 snapshot containing ONLY stubs + polyfills.
@@ -733,32 +1009,57 @@ pub(super) fn create_snapshot_for_build(project_name: &str) -> Result<PathBuf> {
     std::fs::create_dir_all("target/glyx")?;
 
     let polyfills_path = PathBuf::from("js/polyfills.js");
-    let polyfills_arg = if polyfills_path.exists() {
-        polyfills_path
-    } else {
-        let empty = PathBuf::from("target/glyx/empty.js");
-        std::fs::write(&empty, "// no polyfills\n")?;
-        empty
-    };
-
-    let empty_js = PathBuf::from("target/glyx/empty.js");
-    std::fs::write(&empty_js, "// not snapshotted — eval'd at runtime\n")?;
+    let custom_polyfills = polyfills_path.is_file();
 
     let snapshot_out = std::env::current_dir()?
         .join(format!("target/glyx/{project_name}.snapshot"));
 
+    // Everywhere but the glyx source checkout there is no snapshot toolchain. A project without
+    // polyfills of its own needs only the base snapshot, which the release publishes (signed) for
+    // each platform: download that instead of building one.
+    if super::glyx_source_checkout().is_none() {
+        if custom_polyfills {
+            bail!("{}: this project has its own js/polyfills.js, which can only be snapshotted \
+                   from the glyx source workspace", snapshot_blob::UNAVAILABLE_MARKER);
+        }
+        let Some(target) = super::release_target() else {
+            bail!("{}: no prebuilt snapshot is published for this platform", snapshot_blob::UNAVAILABLE_MARKER);
+        };
+        let blob = snapshot_blob::fetch_base_snapshot(
+            &super::glyx_dir(),
+            env!("CARGO_PKG_VERSION"),
+            target,
+            super::tools::tools_base().as_deref(),
+            &glyx_verify::CAP_PUBKEY,
+            &|url, max| snapshot_blob::http_get(url, max),
+        )?;
+        std::fs::copy(&blob, &snapshot_out)
+            .with_context(|| format!("copy {} → {}", blob.display(), snapshot_out.display()))?;
+        if let Ok(meta) = std::fs::metadata(&snapshot_out) {
+            println!("✓ V8 snapshot (prebuilt): {} ({} KB)", snapshot_out.display(), meta.len() / 1024);
+        }
+        return Ok(snapshot_out);
+    }
+
     let snapshot_bin = find_or_build_snapshot_binary()?;
 
     println!("Creating V8 snapshot (stubs + polyfills)...");
-    let status = Command::new(&snapshot_bin)
-        .args([
-            polyfills_arg.as_os_str(),
-            empty_js.as_os_str(),
-            empty_js.as_os_str(),
-            snapshot_out.as_os_str(),
-        ])
-        .status()
-        .context("Failed to run glyx-snapshot")?;
+    let status = if custom_polyfills {
+        let empty_js = PathBuf::from("target/glyx/empty.js");
+        std::fs::write(&empty_js, "// not snapshotted — eval'd at runtime\n")?;
+        Command::new(&snapshot_bin)
+            .args([
+                polyfills_path.as_os_str(),
+                empty_js.as_os_str(),
+                empty_js.as_os_str(),
+                snapshot_out.as_os_str(),
+            ])
+            .status()
+    } else {
+        // The same inputs the released base snapshot is made from.
+        Command::new(&snapshot_bin).arg("--base").arg(&snapshot_out).status()
+    }
+    .context("Failed to run glyx-snapshot")?;
 
     if !status.success() { bail!("glyx-snapshot failed"); }
 

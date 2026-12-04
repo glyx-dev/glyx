@@ -221,11 +221,15 @@ pub struct Completion {
     /// Opaque handle back to whatever promise-resolver representation the
     /// engine backend that created it uses. See `PromiseHandle`'s doc.
     pub resolver_ptr: PromiseHandle,
+    /// `Ok` resolves the promise with that string, `Err` rejects it with an Error carrying the
+    /// message. The one exception: an `Ok` that starts with `BINARY_RESULT_MARKER` stands for the
+    /// bytes of a binary command (`add_bytes`), which the engine swaps for an `ArrayBuffer`.
     pub result:       Result<String, String>,
 }
 
 // SAFETY: Completion only contains a usize and a Result<String,String>.
-// The usize is a raw pointer that is only ever dereferenced on the V8 thread.
+// The usize is a raw pointer that is only ever dereferenced on the thread of the engine that made it
+// (the V8 or the QuickJS thread; see `PromiseHandle`).
 unsafe impl Send for Completion {}
 
 pub type CompletionQueue = Arc<Mutex<VecDeque<Completion>>>;
@@ -278,6 +282,12 @@ pub fn new_raycast_request_queue() -> RaycastRequestQueue { Arc::new(Mutex::new(
 pub type RaycastResults = Arc<Mutex<VecDeque<String>>>;
 pub fn new_raycast_results() -> RaycastResults { Arc::new(Mutex::new(VecDeque::new())) }
 
+/// Ids for `CanvasExport` requests, shared by both engines' `__glyx_canvas_export`.
+pub(crate) static NEXT_CANVAS_EXPORT_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// Most intermediate cursor positions kept for one merged `CursorMoved`.
+pub const CURSOR_TRAIL_MAX: usize = 128;
+
 /// An input event pushed by the Rust side and consumed by JS via __glyx_pollEvents.
 #[derive(Debug, Clone)]
 pub enum InputEvent {
@@ -290,7 +300,11 @@ pub enum InputEvent {
     /// and handed over pre-resolved.
     MouseButton { x: f32, y: f32, button: u8, pressed: bool, target: Option<u32> },
     /// Cursor moved to pixel position. `target` — see `MouseButton`.
-    CursorMoved { x: f32, y: f32, target: Option<u32> },
+    /// The cursor moved. Moves within one frame are merged into one event holding the latest position;
+    /// `trail` keeps the positions it passed through before that, as a flat `[x0, y0, x1, y1, ...]` list
+    /// (oldest first, at most [`CURSOR_TRAIL_MAX`] points: the newest if there were more), so a drawing
+    /// app can follow the whole stroke, not one point a frame.
+    CursorMoved { x: f32, y: f32, target: Option<u32>, trail: Vec<f32> },
     /// Pointer drag started (left button down + first move).
     DragStart { x: f32, y: f32 },
     /// Pointer dragged  continuous move while left button held.
@@ -299,10 +313,12 @@ pub enum InputEvent {
     DragEnd { x: f32, y: f32 },
     /// Keyboard key pressed or released.
     KeyInput { key: String, text: Option<String>, pressed: bool },
-    /// Vertical scroll delta (positive = down).
-    Scroll { delta_y: f32 },
+    /// Scroll delta in the web's convention (`WheelEvent.deltaX` / `deltaY`): positive scrolls right / down.
+    Scroll { delta_x: f32, delta_y: f32 },
     /// Absolute scroll position set by a scrollbar thumb drag.
     ScrollbarDrag { node_id: u32, scroll_y: f32 },
+    /// The same for the horizontal scrollbar of a node that scrolls sideways (`scroll_offset_x`).
+    ScrollbarDragX { node_id: u32, scroll_x: f32 },
     /// Absolute scroll position needed to bring a newly-focused node (Tab/
     /// Shift+Tab, AT-driven focus, or focus survival after node removal)
     /// into view within its nearest scrollable ancestor. Computed natively
@@ -314,6 +330,11 @@ pub enum InputEvent {
     /// through the same JS-side handler as `ScrollbarDrag` (`onAbsoluteScroll`),
     /// so no new scroll-clamping logic exists on the JS side either.
     ScrollIntoView { node_id: u32, scroll_y: f32 },
+    /// A finished `CanvasExport`: the PNG (or, for a raw request, the RGBA pixels) as base64 in `data`, or the
+    /// reason it failed in `error` (the other empty).
+    CanvasExport { req_id: u32, data: String, error: String },
+    /// The horizontal twin of `ScrollIntoView`, for the nearest ancestor that scrolls sideways.
+    ScrollIntoViewX { node_id: u32, scroll_x: f32 },
     /// Window resized to new physical pixel dimensions.
     Resize { width: u32, height: u32 },
     /// An image failed to load (missing file, unreadable format).
@@ -371,8 +392,8 @@ pub struct WindowController {
     /// Set the mouse cursor icon by CSS-like name ("default", "pointer",
     /// "col-resize", ...).  Unknown names fall back to the default arrow.
     pub set_cursor:        Arc<dyn Fn(String) + Send + Sync>,
-    /// Raw platform window handle (HWND on Windows) as a plain integer.
-    /// Used to parent native dialogs so they appear in front of the Glyx window.
+    /// Raw platform window handle (HWND on Windows, the NSView on macOS) as a plain integer.
+    /// Used to parent native dialogs so they appear in front of the Glyx window, and to show native popup menus.
     pub hwnd:              Option<isize>,
     /// Create a secondary window with the given pre-assigned id, title, and size.
     /// Called by the `__glyx_window_create` binding.
@@ -385,16 +406,28 @@ pub struct WindowController {
 
 // Dialog parent HWND wrapper
 //
-// rfd::AsyncFileDialog::set_parent() requires impl HasWindowHandle.
+// rfd::AsyncFileDialog::set_parent() requires impl HasWindowHandle + HasDisplayHandle (the second since rfd 0.15).
 // We construct a minimal wrapper from the raw isize stored in AsyncState.
 
 // Only used by bind_sys.rs's dialog binding (V8-only for now — QuickJS's
 // dialog binding doesn't parent native dialogs to the app window yet, a
-// known gap, not addressed here).
-#[cfg(all(target_os = "windows", feature = "v8"))]
+// known gap, not addressed here). It is compiled on Windows for either engine so that a build
+// without V8 still checks it (the QuickJS build is the one that can be built everywhere).
+#[cfg(target_os = "windows")]
+#[cfg_attr(not(feature = "v8"), allow(dead_code))]
 struct WinParent(isize);
 
-#[cfg(all(target_os = "windows", feature = "v8"))]
+#[cfg(target_os = "windows")]
+impl raw_window_handle::HasDisplayHandle for WinParent {
+    fn display_handle(
+        &self,
+    ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
+        // Windows has no display connection to name: the handle is the same for every window.
+        Ok(raw_window_handle::DisplayHandle::windows())
+    }
+}
+
+#[cfg(target_os = "windows")]
 impl raw_window_handle::HasWindowHandle for WinParent {
     fn window_handle(
         &self,
@@ -617,25 +650,96 @@ const SHELL_OUTPUT_CAP: usize = 8 * 1024 * 1024; // 8 MiB
 #[cfg(feature = "shell")]
 const SHELL_DEFAULT_TIMEOUT_SECS: u64 = 30;
 
+/// The checks before any process is started, shared by `shell.run` and `shell.spawn`: `bin` must be in the `shellExec.allow` list, and an
+/// argument with a shell metacharacter is refused (defense in depth: arguments are never given to a shell anyway).
+#[cfg(feature = "shell")]
+pub(crate) fn check_shell_request(bin: &str, args: &[String]) -> Result<(), String> {
+    if !glyx_security::get().can_shell_run(bin) {
+        return Err(format!(
+            "shellExec.allow[\"{bin}\"] — add to glyx.config.json under \"capabilities\": \
+             {{ \"shellExec\": {{ \"allow\": [\"{bin}\"] }} }}"
+        ));
+    }
+    if let Some(bad) = args.iter().find(|a| a.chars().any(|c| SHELL_ARG_META.contains(&c))) {
+        return Err(format!("shell: argument {bad:?} contains disallowed characters"));
+    }
+    Ok(())
+}
+
+/// The command for `bin` with `args` as a real argv array. On Windows no console window is opened for it (the app has none, and a console
+/// program started from it would otherwise flash one).
+#[cfg(feature = "shell")]
+pub(crate) fn shell_command(bin: &str, args: &[String]) -> Result<tokio::process::Command, String> {
+    // The program that runs is the one resolved here, not whatever the OS would find for the name at spawn time.
+    let program = resolve_binary(bin, std::env::var_os("PATH").as_deref(), std::env::var("PATHEXT").ok().as_deref())?;
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    Ok(cmd)
+}
+
+/// The file that `bin` names: an absolute path as it is, or a bare name looked up in the `PATH` directories (relative entries, which mean
+/// "this folder", are skipped, so a program dropped in the app's working directory is never picked; on Windows the `PATHEXT` extensions
+/// are tried). A name with a directory part that is not absolute is refused for the same reason.
+#[cfg(feature = "shell")]
+pub(crate) fn resolve_binary(bin: &str, path: Option<&std::ffi::OsStr>, pathext: Option<&str>) -> Result<std::path::PathBuf, String> {
+    use std::path::{Path, PathBuf};
+
+    let is_program = |p: &Path| -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            p.metadata().map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        { p.is_file() }
+    };
+    let with_extensions = |dir: &Path| -> Vec<PathBuf> {
+        let base = dir.join(bin);
+        #[cfg(windows)]
+        {
+            if base.extension().is_some() {
+                return vec![base];
+            }
+            let list = pathext.filter(|s| !s.is_empty()).unwrap_or(".COM;.EXE;.BAT;.CMD");
+            return list.split(';').filter(|e| !e.is_empty()).map(|e| dir.join(format!("{bin}{e}"))).collect();
+        }
+        #[cfg(not(windows))]
+        { let _ = pathext; vec![base] }
+    };
+
+    if bin.is_empty() {
+        return Err("shell: no program named".to_string());
+    }
+    if bin.contains(['/', '\\']) {
+        let p = Path::new(bin);
+        if !p.is_absolute() {
+            return Err(format!("shell: {bin:?} has a directory part but is not an absolute path"));
+        }
+        return if is_program(p) { Ok(p.to_path_buf()) } else { Err(format!("shell: {bin:?} is not a file that can be run")) };
+    }
+    for dir in std::env::split_paths(path.unwrap_or_default()).filter(|d| d.is_absolute()) {
+        if let Some(found) = with_extensions(&dir).into_iter().find(|c| is_program(c)) {
+            return Ok(found);
+        }
+    }
+    Err(format!("shell: {bin:?} was not found on PATH"))
+}
+
 /// Validate `bin` against the `shell.allow` allowlist and reject
 /// defense-in-depth-flagged args, then spawn (argv-only) and wait for
 /// completion with a timeout + output cap. Capability check happens here so
 /// both engines get identical enforcement.
 #[cfg(feature = "shell")]
 pub(crate) async fn shell_run_core(bin: &str, args: Vec<String>) -> Result<ShellRunResult, String> {
-    if !glyx_security::get().can_shell_run(bin) {
-        return Err(format!(
-            "shell.allow[\"{bin}\"] — add to glyx.config.json under \"capabilities\": \
-             {{ \"shell\": {{ \"allow\": [\"{bin}\"] }} }}"
-        ));
-    }
-    if let Some(bad) = args.iter().find(|a| a.chars().any(|c| SHELL_ARG_META.contains(&c))) {
-        return Err(format!("shell.run: argument {bad:?} contains disallowed characters"));
-    }
+    check_shell_request(bin, &args).map_err(|e| e.replacen("shell:", "shell.run:", 1))?;
 
-    let mut cmd = tokio::process::Command::new(bin);
-    cmd.args(&args)
-        .stdin(std::process::Stdio::null())
+    let mut cmd = shell_command(bin, &args).map_err(|e| e.replacen("shell:", "shell.run:", 1))?;
+    cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
@@ -844,6 +948,13 @@ pub struct NodeProps {
     // Text
     pub text:            Option<String>,
     pub font_size:       Option<f32>,
+    /// `fontFamily`: a CSS-like list (`"Inter"`, `"Cascadia Mono, monospace"`, `"serif"`). Resolved to a small id by
+    /// `glyx_text::family_id` where text is measured and drawn; absent = the default stack.
+    pub font_family:     Option<String>,
+    /// `fontVariationSettings`: the axes of a variable font, CSS source (`"'wght' 650, 'wdth' 80"`).
+    pub font_variation_settings: Option<String>,
+    /// `fontFeatureSettings`: OpenType features, CSS source (`"'liga' 0, 'tnum' 1, 'smcp' 1, 'ss01' 1"`).
+    pub font_feature_settings: Option<String>,
     /// Absolute line height in the same px units as `font_size`. Absent
     /// means Parley's own metrics-relative default (the font's own line
     /// gap) — this only overrides it when a caller explicitly sets it.
@@ -863,6 +974,11 @@ pub struct NodeProps {
     /// Background fill colour as RGBA [r, g, b, a] 0€“255.
     pub background_color: Option<[u8; 4]>,
     pub border_radius:    Option<f32>,
+    /// Per-corner radii; each overrides `border_radius` for its corner.
+    pub border_top_left_radius:     Option<f32>,
+    pub border_top_right_radius:    Option<f32>,
+    pub border_bottom_left_radius:  Option<f32>,
+    pub border_bottom_right_radius: Option<f32>,
 
     //  Flex layout 
     /// `flex` shorthand  like CSS `flex: 1`.
@@ -946,6 +1062,16 @@ pub struct NodeProps {
     pub border_width: Option<f32>,
     /// Border stroke colour as RGBA [r, g, b, a] 0€“255.
     pub border_color: Option<[u8; 4]>,
+    /// Per-side border widths; each overrides `border_width` for its side.
+    pub border_top_width:    Option<f32>,
+    pub border_right_width:  Option<f32>,
+    pub border_bottom_width: Option<f32>,
+    pub border_left_width:   Option<f32>,
+    /// Per-side border colours; each overrides `border_color` for its side.
+    pub border_top_color:    Option<[u8; 4]>,
+    pub border_right_color:  Option<[u8; 4]>,
+    pub border_bottom_color: Option<[u8; 4]>,
+    pub border_left_color:   Option<[u8; 4]>,
 
     //  Scroll / clip / overflow €€
     /// When true, clip children rendering to this node's layout bounds.
@@ -958,6 +1084,11 @@ pub struct NodeProps {
     /// Children are rendered offset upward by this amount, producing the
     /// visual effect of scrolling down through content taller than the node.
     pub scroll_offset_y: Option<f32>,
+    /// Horizontal scroll offset in pixels (positive = scrolled toward the right). Setting it, even to 0,
+    /// makes a clipping node scroll sideways: its children shift left by this amount, clamped to the content
+    /// width, and it draws a horizontal scrollbar when the content is wider. Without it the node never
+    /// scrolls sideways, however wide its content.
+    pub scroll_offset_x: Option<f32>,
 
     //  Image €€€
     /// Native image resource identifier returned by `__glyx_createImage`.
@@ -1044,7 +1175,7 @@ pub struct NodeProps {
 
     //  Interaction 
     /// When true, the node does not respond to pointer / keyboard events.
-    /// Children inherit this behaviour.  The JS event dispatcher in events.js
+    /// Children inherit this behaviour.  The JS event dispatcher in events.ts
     /// checks a parallel `disabledRegistry` before firing callbacks.
     pub disabled: Option<bool>,
     /// `"auto"` (default) or `"none"`.  When `"none"`, the element is invisible
@@ -1165,6 +1296,61 @@ pub struct NodeProps {
     pub smooth_scroll: Option<bool>,
 }
 
+impl NodeProps {
+    /// The colour a border side falls back to when neither a per-side colour
+    /// nor `borderColor` is set. Kept in sync with `render.rs`'s historical
+    /// default so existing uniform borders keep their exact look.
+    pub const DEFAULT_BORDER_COLOR: [u8; 4] = [80, 80, 120, 255];
+
+    fn clean_width(w: Option<f32>) -> f32 {
+        match w {
+            Some(v) if v.is_finite() => v.max(0.0),
+            _ => 0.0,
+        }
+    }
+
+    /// Effective widths in CSS order: top, right, bottom, left.
+    /// `borderTopWidth` etc. override `borderWidth` per side.
+    pub fn effective_border_widths(&self) -> [f32; 4] {
+        let uniform = Self::clean_width(self.border_width);
+        [
+            self.border_top_width.map_or(uniform, |v| Self::clean_width(Some(v))),
+            self.border_right_width.map_or(uniform, |v| Self::clean_width(Some(v))),
+            self.border_bottom_width.map_or(uniform, |v| Self::clean_width(Some(v))),
+            self.border_left_width.map_or(uniform, |v| Self::clean_width(Some(v))),
+        ]
+    }
+
+    /// Effective colours in CSS order: top, right, bottom, left.
+    pub fn effective_border_colors(&self) -> [[u8; 4]; 4] {
+        let uniform = self.border_color.unwrap_or(Self::DEFAULT_BORDER_COLOR);
+        [
+            self.border_top_color.unwrap_or(uniform),
+            self.border_right_color.unwrap_or(uniform),
+            self.border_bottom_color.unwrap_or(uniform),
+            self.border_left_color.unwrap_or(uniform),
+        ]
+    }
+
+    /// Effective radii in CSS order: top-left, top-right, bottom-right,
+    /// bottom-left. Per-corner values override `borderRadius`.
+    pub fn effective_border_radii(&self) -> [f32; 4] {
+        let uniform = Self::clean_width(self.border_radius);
+        [
+            self.border_top_left_radius.map_or(uniform, |v| Self::clean_width(Some(v))),
+            self.border_top_right_radius.map_or(uniform, |v| Self::clean_width(Some(v))),
+            self.border_bottom_right_radius.map_or(uniform, |v| Self::clean_width(Some(v))),
+            self.border_bottom_left_radius.map_or(uniform, |v| Self::clean_width(Some(v))),
+        ]
+    }
+
+    /// Whether any side would draw something. A colour without a width is
+    /// not a border, matching the old `borderWidth > 0` test.
+    pub fn has_border(&self) -> bool {
+        self.effective_border_widths().iter().any(|w| *w > 0.0)
+    }
+}
+
 //  Canvas 2D draw commands
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -1188,6 +1374,87 @@ pub enum CanvasCmd {
     /// Clip every following command to this rect until the matching `PopClip`.
     PushClip   { x: f32, y: f32, w: f32, h: f32 },
     PopClip,
+
+    // ── Drawing state and richer drawing (the rest of the 2D canvas) ─────────────────────────────────────
+    /// Save the drawing state (transform, alpha, blend mode, line style, shadow, clips) for the matching `Restore`.
+    Save,
+    Restore,
+    /// Set the current transform, as the canvas's `setTransform(a, b, c, d, e, f)`: it applies to every drawing
+    /// command that follows (until changed or restored).
+    Transform { m: [f32; 6] },
+    /// Multiplies the opacity of everything drawn after it (0 to 1).
+    GlobalAlpha { alpha: f32 },
+    /// How the following drawing combines with what is already there: see [`BlendMode`].
+    Blend { mode: u8 },
+    /// Line caps / joins / dashes for the strokes that follow. `cap`: 0 butt, 1 round, 2 square. `join`: 0 miter,
+    /// 1 round, 2 bevel. `dashes` is the on/off pattern (empty = solid) starting `dash_offset` into it.
+    LineStyle {
+        cap: u8, join: u8,
+        #[serde(rename = "miterLimit")] miter_limit: f32,
+        #[serde(rename = "dashOffset")] dash_offset: f32,
+        dashes: Vec<f32>,
+    },
+    /// A soft shadow under what follows (`color` alpha 0 turns it off): `blur` is the blur radius in pixels.
+    Shadow { color: [u8; 4], blur: f32, dx: f32, dy: f32 },
+    /// Draw (part of) a decoded image: `src` = `[x, y, w, h]` in image pixels (w or h 0 = the whole image),
+    /// `dst` = `[x, y, w, h]` on the canvas.
+    DrawImage { image: u32, src: [f32; 4], dst: [f32; 4] },
+    /// A closed polygon filled with any brush.
+    FillPathBrush { points: Vec<f32>, brush: CanvasBrush },
+    /// A polyline stroked with any brush.
+    StrokePathBrush {
+        points: Vec<f32>,
+        #[serde(rename = "lineWidth")] line_width: f32,
+        #[serde(default)] closed: bool,
+        brush: CanvasBrush,
+    },
+    /// Clip everything after this to a shape (closed polygons, filled by the even-odd or non-zero rule), until
+    /// the matching `PopClip` or the `Restore` of the enclosing `Save`: the canvas's `clip()`.
+    ClipPath {
+        contours: Vec<Vec<f32>>,
+        #[serde(default, rename = "evenOdd")] even_odd: bool,
+    },
+    /// Several closed polygons filled together, so shapes can have holes (`even_odd`: the even-odd rule instead of
+    /// non-zero winding).
+    FillPaths {
+        contours: Vec<Vec<f32>>,
+        brush: CanvasBrush,
+        #[serde(default, rename = "evenOdd")] even_odd: bool,
+    },
+}
+
+/// A paint: a colour or a gradient (colours are RGBA bytes, offsets 0 to 1).
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct CanvasBrush {
+    /// 0 solid (`color`), 1 linear, 2 radial, 3 conic.
+    pub kind: u8,
+    #[serde(default)]
+    pub color: [u8; 4],
+    /// Linear: `[x0, y0, x1, y1]`. Radial (two circles, as the canvas's `createRadialGradient`):
+    /// `[x0, y0, r0, x1, y1, r1]`. Conic: `[cx, cy, startAngle]`.
+    #[serde(default)]
+    pub p: [f32; 6],
+    #[serde(default)]
+    pub stops: Vec<(f32, [u8; 4])>,
+}
+
+impl CanvasBrush {
+    pub fn solid(color: [u8; 4]) -> Self { Self { kind: 0, color, p: [0.0; 6], stops: Vec::new() } }
+}
+
+/// The values of `CanvasCmd::Blend::mode` (the canvas's `globalCompositeOperation`).
+pub mod blend_mode {
+    pub const SOURCE_OVER: u8 = 0;
+    pub const MULTIPLY: u8 = 1;
+    pub const SCREEN: u8 = 2;
+    pub const OVERLAY: u8 = 3;
+    pub const DARKEN: u8 = 4;
+    pub const LIGHTEN: u8 = 5;
+    pub const DIFFERENCE: u8 = 6;
+    pub const EXCLUSION: u8 = 7;
+    /// Erases what it covers (an eraser): `destination-out`.
+    pub const DESTINATION_OUT: u8 = 8;
+    pub const COUNT: u8 = 9;
 }
 
 //  Canvas 2D binary protocol 
@@ -1210,7 +1477,26 @@ mod canvas_op {
     pub const PUSH_CLIP:     u32 = 10; // [op, x, y, w, h]
     pub const POP_CLIP:      u32 = 11; // [op]
     pub const FILL_TEXT_BOLD: u32 = 12; // as FILL_TEXT, bold weight
+    pub const SAVE:          u32 = 13; // [op]
+    pub const RESTORE:       u32 = 14; // [op]
+    pub const TRANSFORM:     u32 = 15; // [op, a, b, c, d, e, f]
+    pub const GLOBAL_ALPHA:  u32 = 16; // [op, alpha]
+    pub const BLEND:         u32 = 17; // [op, mode]
+    pub const LINE_STYLE:    u32 = 18; // [op, cap, join, miterLimit, dashOffset, nDashes, d0,…]
+    pub const SHADOW:        u32 = 19; // [op, color, blur, dx, dy]
+    pub const DRAW_IMAGE:    u32 = 20; // [op, imageId, sx,sy,sw,sh, dx,dy,dw,dh]
+    // A brush is `[kind, color, p0..p5, nStops, (offset, color)×n]` (see `CanvasBrush`).
+    pub const FILL_PATH_BRUSH:   u32 = 21; // [op, count, <brush>, x0,y0,…]
+    pub const STROKE_PATH_BRUSH: u32 = 22; // [op, count, lineW, closed, <brush>, x0,y0,…]
+    pub const FILL_PATHS:        u32 = 23; // [op, evenOdd, nContours, <brush>, (count, x0,y0,…)×n]
+    pub const CLIP_PATH:         u32 = 24; // [op, evenOdd, nContours, (count, x0,y0,…)×n]
 }
+
+/// Limits on what one command may carry (the buffer is JS-controlled): dashes in a line pattern, colour stops in a
+/// gradient, and sub-paths in one fill.
+const MAX_DASHES: usize = 32;
+const MAX_STOPS: usize = 64;
+const MAX_CONTOURS: usize = 4096;
 
 /// Decode the binary command stream into `Vec<CanvasCmd>`.
 ///
@@ -1236,6 +1522,22 @@ pub(crate) fn decode_canvas_binary(cmd_bytes: &[u8], float_count: usize, str_byt
     // Read `n` point floats starting at slot `start`, guarding the bound.
     let read_points = |start: usize, n: usize| -> Vec<f32> {
         (0..n).map(|k| f32_at(start + k)).collect()
+    };
+
+    // `[kind, color, p0..p5, nStops, (offset, color)×n]` at slot `at`: the brush and the slot after it. `None` if
+    // it runs past the buffer or is malformed.
+    let read_brush = |at: usize| -> Option<(CanvasBrush, usize)> {
+        if at.checked_add(9)? > slots { return None; }
+        let kind = f32_at(at) as u8;
+        if kind > 3 { return None; }
+        let n = f32_at(at + 8) as usize;
+        if n > MAX_STOPS { return None; }
+        let stops_at = at + 9;
+        let end = stops_at.checked_add(n.checked_mul(2)?)?;
+        if end > slots { return None; }
+        let stops = (0..n).map(|k| (f32_at(stops_at + k * 2), color_at(stops_at + k * 2 + 1))).collect();
+        let p = [f32_at(at + 2), f32_at(at + 3), f32_at(at + 4), f32_at(at + 5), f32_at(at + 6), f32_at(at + 7)];
+        Some((CanvasBrush { kind, color: color_at(at + 1), p, stops }, end))
     };
 
     let mut cmds = Vec::new();
@@ -1352,6 +1654,111 @@ pub(crate) fn decode_canvas_binary(cmd_bytes: &[u8], float_count: usize, str_byt
                 i += 4;
             }
             canvas_op::POP_CLIP => cmds.push(CanvasCmd::PopClip),
+            canvas_op::SAVE => cmds.push(CanvasCmd::Save),
+            canvas_op::RESTORE => cmds.push(CanvasCmd::Restore),
+            canvas_op::TRANSFORM => {
+                if i + 6 > slots { break; }
+                cmds.push(CanvasCmd::Transform { m: [f32_at(i), f32_at(i + 1), f32_at(i + 2), f32_at(i + 3), f32_at(i + 4), f32_at(i + 5)] });
+                i += 6;
+            }
+            canvas_op::GLOBAL_ALPHA => {
+                if i + 1 > slots { break; }
+                cmds.push(CanvasCmd::GlobalAlpha { alpha: f32_at(i) });
+                i += 1;
+            }
+            canvas_op::BLEND => {
+                if i + 1 > slots { break; }
+                cmds.push(CanvasCmd::Blend { mode: f32_at(i) as u8 });
+                i += 1;
+            }
+            canvas_op::LINE_STYLE => {
+                // [cap, join, miterLimit, dashOffset, nDashes, d0,…]
+                if i + 5 > slots { break; }
+                let n = f32_at(i + 4) as usize;
+                let start = i + 5;
+                if n > MAX_DASHES || start.checked_add(n).map_or(true, |end| end > slots) { break; }
+                cmds.push(CanvasCmd::LineStyle {
+                    cap: f32_at(i) as u8, join: f32_at(i + 1) as u8,
+                    miter_limit: f32_at(i + 2), dash_offset: f32_at(i + 3),
+                    dashes: read_points(start, n),
+                });
+                i = start + n;
+            }
+            canvas_op::SHADOW => {
+                if i + 4 > slots { break; }
+                cmds.push(CanvasCmd::Shadow { color: color_at(i), blur: f32_at(i + 1), dx: f32_at(i + 2), dy: f32_at(i + 3) });
+                i += 4;
+            }
+            canvas_op::DRAW_IMAGE => {
+                if i + 9 > slots { break; }
+                cmds.push(CanvasCmd::DrawImage {
+                    image: f32_at(i) as u32,
+                    src: [f32_at(i + 1), f32_at(i + 2), f32_at(i + 3), f32_at(i + 4)],
+                    dst: [f32_at(i + 5), f32_at(i + 6), f32_at(i + 7), f32_at(i + 8)],
+                });
+                i += 9;
+            }
+            canvas_op::FILL_PATH_BRUSH => {
+                if i + 1 > slots { break; }
+                let count = f32_at(i) as usize;
+                let Some((brush, start)) = read_brush(i + 1) else { break };
+                let npts = match count.checked_mul(2) { Some(n) => n, None => break };
+                if start.checked_add(npts).map_or(true, |end| end > slots) { break; }
+                cmds.push(CanvasCmd::FillPathBrush { points: read_points(start, npts), brush });
+                i = start + npts;
+            }
+            canvas_op::STROKE_PATH_BRUSH => {
+                if i + 3 > slots { break; }
+                let count = f32_at(i) as usize;
+                let (lw, closed) = (f32_at(i + 1), f32_at(i + 2) != 0.0);
+                let Some((brush, start)) = read_brush(i + 3) else { break };
+                let npts = match count.checked_mul(2) { Some(n) => n, None => break };
+                if start.checked_add(npts).map_or(true, |end| end > slots) { break; }
+                cmds.push(CanvasCmd::StrokePathBrush { points: read_points(start, npts), line_width: lw, closed, brush });
+                i = start + npts;
+            }
+            canvas_op::CLIP_PATH => {
+                if i + 2 > slots { break; }
+                let even_odd = f32_at(i) != 0.0;
+                let n = f32_at(i + 1) as usize;
+                if n > MAX_CONTOURS { break; }
+                let mut at = i + 2;
+                let mut contours = Vec::with_capacity(n.min(64));
+                let mut ok = true;
+                for _ in 0..n {
+                    if at + 1 > slots { ok = false; break; }
+                    let count = f32_at(at) as usize;
+                    let npts = match count.checked_mul(2) { Some(n) => n, None => { ok = false; break; } };
+                    let start = at + 1;
+                    if start.checked_add(npts).map_or(true, |end| end > slots) { ok = false; break; }
+                    contours.push(read_points(start, npts));
+                    at = start + npts;
+                }
+                if !ok { break; }
+                cmds.push(CanvasCmd::ClipPath { contours, even_odd });
+                i = at;
+            }
+            canvas_op::FILL_PATHS => {
+                if i + 2 > slots { break; }
+                let even_odd = f32_at(i) != 0.0;
+                let n = f32_at(i + 1) as usize;
+                if n > MAX_CONTOURS { break; }
+                let Some((brush, mut at)) = read_brush(i + 2) else { break };
+                let mut contours = Vec::with_capacity(n.min(64));
+                let mut ok = true;
+                for _ in 0..n {
+                    if at + 1 > slots { ok = false; break; }
+                    let count = f32_at(at) as usize;
+                    let npts = match count.checked_mul(2) { Some(n) => n, None => { ok = false; break; } };
+                    let start = at + 1;
+                    if start.checked_add(npts).map_or(true, |end| end > slots) { ok = false; break; }
+                    contours.push(read_points(start, npts));
+                    at = start + npts;
+                }
+                if !ok { break; }
+                cmds.push(CanvasCmd::FillPaths { contours, brush, even_odd });
+                i = at;
+            }
             _ => break, // unknown opcode †’ corrupt/truncated stream
         }
     }
@@ -1384,6 +1791,12 @@ pub enum SceneCommand {
     /// `append=false` replaces the canvas's command list (normal flush);
     /// `append=true` extends it (overflow continuation chunk in binary mode).
     CanvasUpdate  { id: u32, cmds: Vec<CanvasCmd>, append: bool },
+    /// Render the canvas `id` (what its command list draws) to a PNG, `scale` times its size (or exactly
+    /// `width` x `height` when both are non-zero); the answer comes back as `InputEvent::CanvasExport` with the same
+    /// `req_id`.
+    /// With a non-empty `region` (`[x, y, w, h]` in output pixels) only that part is rendered, and with `raw` the
+    /// answer is its straight RGBA bytes instead of a PNG (`getImageData`).
+    CanvasExport { id: u32, req_id: u32, width: u32, height: u32, scale: f32, region: [u32; 4], raw: bool },
     #[cfg(feature = "canvas3d")]
     Canvas3DUpdate { id: u32, scene: glyx_3d::Scene3D },
     #[cfg(feature = "canvas3d")]
@@ -1392,20 +1805,22 @@ pub enum SceneCommand {
     /// `message` event) — the JS→page half of the postMessage bridge.
     #[cfg(feature = "webview")]
     WebviewPostMessage { id: u32, msg: String },
-    /// Open a camera device and start the capture loop in glyx-core.
+    /// Open a camera device and start the capture loop in glyx-core (a runtime built with the `camera` feature). `size_hint` is the size in
+    /// pixels the preview will be shown at, so the camera can be asked for a stream about that size.
     #[cfg(feature = "camera")]
-    OpenCamera  { handle_id: u32, device_index: u32 },
+    OpenCamera  { handle_id: u32, device_index: u32, size_hint: Option<(u32, u32)> },
+    /// A camera the camera capability library opened (the runtime has no camera of its own): glyx-core pulls its frames from the library
+    /// and draws and records them like any other. `cap` is the address of the library's static `CameraCap` vtable, which stays loaded
+    /// for the life of the process.
+    AttachCapCamera { handle_id: u32, cap: usize },
     /// Stop the capture loop and release the camera device.
-    #[cfg(feature = "camera")]
     CloseCamera { handle_id: u32 },
     /// Capture the current frame to a PNG file. Resolves with the file path.
-    #[cfg(feature = "camera")]
     CaptureCamera { handle_id: u32, tx: OneshotSender<Result<String, String>> },
-    /// Start recording the camera feed to an MP4 file via ffmpeg.
-    #[cfg(feature = "camera")]
-    StartCameraRecord { handle_id: u32, output_path: String },
+    /// Start recording the camera feed to an MP4 file: the glyx-media encoder (with the microphone as an audio track when `audio` is set and
+    /// the app has the `microphone` capability), or an `ffmpeg` executable (video only) when that is unavailable.
+    StartCameraRecord { handle_id: u32, output_path: String, audio: bool },
     /// Stop recording and flush the MP4. Resolves with the final file path.
-    #[cfg(feature = "camera")]
     StopCameraRecord { handle_id: u32, tx: OneshotSender<Result<String, String>> },
     //  Video player €€€
     /// Open a video file/URL for playback. glyx-core spawns a decode thread.
@@ -1540,11 +1955,11 @@ pub fn register_all(
         #[cfg(feature = "hid")]
         next_hid_id: std::sync::atomic::AtomicU32::new(1),
         #[cfg(feature = "ai")]
-        ai_embed_model:    Arc::new(Mutex::new(None)),
+        ai_embed_model:    glyx_ai::shared_embed(),
         #[cfg(feature = "ai")]
-        ai_generate_model: Arc::new(Mutex::new(None)),
+        ai_generate_model: glyx_ai::shared_generate(),
         #[cfg(feature = "ai")]
-        ai_whisper_model:  Arc::new(Mutex::new(None)),
+        ai_whisper_model:  glyx_ai::shared_whisper(),
         fs_watch_events:   Arc::new(Mutex::new(VecDeque::new())),
         fs_watchers:       std::cell::RefCell::new(HashMap::new()),
         next_fs_watch_id:  std::sync::atomic::AtomicU32::new(1),
@@ -1734,6 +2149,8 @@ pub fn register_all(
     register!("__glyx_menubar_set_enabled", menubar_set_enabled_callback);
     register!("__glyx_menubar_set_checked", menubar_set_checked_callback);
     register!("__glyx_menubar_supported",   menubar_supported_callback);
+    register!("__glyx_contextmenu_show",     contextmenu_show_callback);
+    register!("__glyx_contextmenu_supported", contextmenu_supported_callback);
 
     //  Shell (Tier 1: scoped exec)
     #[cfg(feature = "shell")]
@@ -1811,6 +2228,10 @@ pub fn register_all(
     register!("__glyx_window_close",    quit_callback);  // alias: close the window / app
     register!("__glyx_restart",         restart_callback);
     register!("__glyx_platform",        platform_callback);
+    register!("__glyx_settings_list",   settings_list_callback);
+    register!("__glyx_settings_set",    settings_set_callback);
+    register!("__glyx_settings_reset",  settings_reset_callback);
+    register!("__glyx_settings_poll",   settings_poll_callback);
     register!("__glyx_collect_memory",  collect_memory_callback);
     register!("__glyx_open_external",   open_external_callback);
 
@@ -1824,6 +2245,7 @@ pub fn register_all(
     //  Canvas 2D / 3D 
     register!("__glyx_canvas_update",   canvas_update_callback);
     register!("__glyx_canvas_flush",    canvas_flush_callback);
+    register!("__glyx_canvas_export", canvas_export_callback);
     #[cfg(feature = "canvas3d")]
     register!("__glyx_canvas3d_update", canvas3d_update_callback);
     #[cfg(feature = "canvas3d")]
@@ -1851,18 +2273,12 @@ pub fn register_all(
         register!("__glyx_ai_unload_transcribe", ai_unload_transcribe_callback);
     }
 
-    //  Camera + Microphone
-    #[cfg(feature = "camera")]
+    //  Camera + Microphone (the bindings exist with or without the `camera` feature: without it the camera is the capability library's)
     register!("__glyx_camera_list",         camera_list_callback);
-    #[cfg(feature = "camera")]
     register!("__glyx_camera_open",         camera_open_callback);
-    #[cfg(feature = "camera")]
     register!("__glyx_camera_close",        camera_close_callback);
-    #[cfg(feature = "camera")]
     register!("__glyx_camera_capture",      camera_capture_callback);
-    #[cfg(feature = "camera")]
     register!("__glyx_camera_record_start", camera_record_start_callback);
-    #[cfg(feature = "camera")]
     register!("__glyx_camera_record_stop",  camera_record_stop_callback);
     register!("__glyx_microphone_list",     microphone_list_callback);
     register!("__glyx_microphone_record",   microphone_record_callback);
@@ -1903,6 +2319,7 @@ pub fn register_all(
     register!("__glyx_splash_hide", splash_hide_callback);
     //  Backend command dispatch €€
     register!("__glyx_backend_call", backend_call_callback);
+    register!("__glyx_backend_call2", backend_call_value_callback);
 
     state_usize
 }
@@ -2376,11 +2793,18 @@ fn parse_props(
     props.width       = get_length_prop(scope, obj, "width");
     props.height      = get_length_prop(scope, obj, "height");
     props.font_size             = get_num_prop(scope, obj, "fontSize");
+    props.font_family           = get_str_prop(scope, obj, "fontFamily").map(|s| s.to_string());
+    props.font_variation_settings = get_str_prop(scope, obj, "fontVariationSettings").map(|s| s.to_string());
+    props.font_feature_settings   = get_str_prop(scope, obj, "fontFeatureSettings").map(|s| s.to_string());
     props.line_height           = get_num_prop(scope, obj, "lineHeight");
     props.font_weight           = get_str_prop(scope, obj, "fontWeight").map(|s| s.to_string());
     props.font_style            = get_str_prop(scope, obj, "fontStyle").map(|s| s.to_string());
     props.text_decoration_line  = get_str_prop(scope, obj, "textDecorationLine").map(|s| s.to_string());
     props.border_radius = get_num_prop(scope, obj, "borderRadius");
+    props.border_top_left_radius     = get_num_prop(scope, obj, "borderTopLeftRadius");
+    props.border_top_right_radius    = get_num_prop(scope, obj, "borderTopRightRadius");
+    props.border_bottom_left_radius  = get_num_prop(scope, obj, "borderBottomLeftRadius");
+    props.border_bottom_right_radius = get_num_prop(scope, obj, "borderBottomRightRadius");
     props.padding     = get_length_prop(scope, obj, "padding");
     props.gap         = get_length_prop(scope, obj, "gap");
     props.flex        = get_num_prop(scope, obj, "flex");
@@ -2430,9 +2854,18 @@ fn parse_props(
     props.text_align    = get_str_prop(scope, obj, "textAlign");
     props.border_width  = get_num_prop(scope, obj, "borderWidth");
     props.border_color  = get_color_prop(scope, obj, "borderColor");
+    props.border_top_width    = get_num_prop(scope, obj, "borderTopWidth");
+    props.border_right_width  = get_num_prop(scope, obj, "borderRightWidth");
+    props.border_bottom_width = get_num_prop(scope, obj, "borderBottomWidth");
+    props.border_left_width   = get_num_prop(scope, obj, "borderLeftWidth");
+    props.border_top_color    = get_color_prop(scope, obj, "borderTopColor");
+    props.border_right_color  = get_color_prop(scope, obj, "borderRightColor");
+    props.border_bottom_color = get_color_prop(scope, obj, "borderBottomColor");
+    props.border_left_color   = get_color_prop(scope, obj, "borderLeftColor");
 
     props.clip            = get_bool_prop(scope, obj, "clip");
     props.scroll_offset_y = get_num_prop(scope, obj, "scrollOffsetY");
+    props.scroll_offset_x = get_num_prop(scope, obj, "scrollOffsetX");
     props.image_id        = get_num_prop(scope, obj, "imageId").map(|v| v as u32);
     props.image_resize_mode = get_str_prop(scope, obj, "resizeMode");
     props.z_index         = get_num_prop(scope, obj, "zIndex").map(|v| v as i32);
@@ -2604,6 +3037,34 @@ fn throw_js_error(scope: &mut v8::PinScope<'_, '_, v8::Context>, msg: &str) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn per_side_and_per_corner_values_fall_back_to_the_uniform_props() {
+        let p = NodeProps {
+            border_width: Some(2.0),
+            border_left_width: Some(3.0),
+            border_color: Some([1, 2, 3, 255]),
+            border_top_color: Some([9, 9, 9, 255]),
+            border_radius: Some(4.0),
+            border_top_left_radius: Some(9.0),
+            ..Default::default()
+        };
+        assert_eq!(p.effective_border_widths(), [2.0, 2.0, 2.0, 3.0]);
+        assert_eq!(p.effective_border_colors(), [
+            [9, 9, 9, 255], [1, 2, 3, 255], [1, 2, 3, 255], [1, 2, 3, 255],
+        ]);
+        assert_eq!(p.effective_border_radii(), [9.0, 4.0, 4.0, 4.0]);
+        assert!(p.has_border());
+
+        let p = NodeProps {
+            border_width: Some(-2.0),
+            border_right_width: Some(f32::NAN),
+            ..Default::default()
+        };
+        assert_eq!(p.effective_border_widths(), [0.0, 0.0, 0.0, 0.0]);
+        assert!(!p.has_border());
+        assert_eq!(p.effective_border_colors()[0], NodeProps::DEFAULT_BORDER_COLOR);
+    }
+
     //  Canvas binary protocol 
     //
     // Mirrors what @glyx-dev/react's VeloxCanvasContext writes: f32 slots, with
@@ -2729,6 +3190,95 @@ mod tests {
     }
 
     #[test]
+    fn the_drawing_state_commands_decode_and_match_their_json_form() {
+        let from_binary = Stream::new()
+            .f(canvas_op::SAVE as f32)
+            .f(canvas_op::TRANSFORM as f32).f(1.0).f(0.0).f(0.0).f(1.0).f(10.0).f(20.0)
+            .f(canvas_op::GLOBAL_ALPHA as f32).f(0.5)
+            .f(canvas_op::BLEND as f32).f(blend_mode::MULTIPLY as f32)
+            .f(canvas_op::LINE_STYLE as f32).f(1.0).f(2.0).f(4.0).f(3.0).f(2.0).f(5.0).f(2.0)
+            .f(canvas_op::SHADOW as f32).color(RED).f(6.0).f(2.0).f(3.0)
+            .f(canvas_op::DRAW_IMAGE as f32).f(7.0).f(0.0).f(0.0).f(0.0).f(0.0).f(1.0).f(2.0).f(30.0).f(40.0)
+            .f(canvas_op::RESTORE as f32)
+            .decode(&[]);
+        let from_json: Vec<CanvasCmd> = serde_json::from_str(r#"[
+            { "type": "save" },
+            { "type": "transform", "m": [1,0,0,1,10,20] },
+            { "type": "globalAlpha", "alpha": 0.5 },
+            { "type": "blend", "mode": 1 },
+            { "type": "lineStyle", "cap": 1, "join": 2, "miterLimit": 4, "dashOffset": 3, "dashes": [5, 2] },
+            { "type": "shadow", "color": [255,0,0,255], "blur": 6, "dx": 2, "dy": 3 },
+            { "type": "drawImage", "image": 7, "src": [0,0,0,0], "dst": [1,2,30,40] },
+            { "type": "restore" }
+        ]"#).unwrap();
+        assert_eq!(from_binary, from_json);
+    }
+
+    #[test]
+    fn brush_fills_and_multi_contour_fills_decode() {
+        // A radial brush (kind 2) with two stops, filling a triangle; then two contours with the even-odd rule.
+        let from_binary = Stream::new()
+            .f(canvas_op::FILL_PATH_BRUSH as f32).f(3.0)
+                .f(2.0).color(RED).f(5.0).f(5.0).f(0.0).f(5.0).f(5.0).f(9.0).f(2.0).f(0.0).color(RED).f(1.0).color(RED)
+                .f(0.0).f(0.0).f(10.0).f(0.0).f(5.0).f(8.0)
+            .f(canvas_op::FILL_PATHS as f32).f(1.0).f(2.0)
+                .f(0.0).color(RED).f(0.0).f(0.0).f(0.0).f(0.0).f(0.0).f(0.0).f(0.0)
+                .f(3.0).f(0.0).f(0.0).f(10.0).f(0.0).f(5.0).f(8.0)
+                .f(3.0).f(2.0).f(1.0).f(8.0).f(1.0).f(5.0).f(6.0)
+            .decode(&[]);
+        assert_eq!(from_binary.len(), 2);
+        match &from_binary[0] {
+            CanvasCmd::FillPathBrush { points, brush } => {
+                assert_eq!(points.len(), 6);
+                assert_eq!((brush.kind, brush.p, brush.stops.len()), (2, [5.0, 5.0, 0.0, 5.0, 5.0, 9.0], 2));
+            }
+            other => panic!("expected FillPathBrush, got {other:?}"),
+        }
+        match &from_binary[1] {
+            CanvasCmd::FillPaths { contours, brush, even_odd } => {
+                assert!(*even_odd);
+                assert_eq!((brush.kind, brush.color), (0, RED));
+                assert_eq!(contours.len(), 2);
+                assert_eq!(contours[1], vec![2.0, 1.0, 8.0, 1.0, 5.0, 6.0]);
+            }
+            other => panic!("expected FillPaths, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_clip_path_decodes_and_matches_its_json_form_and_a_truncated_one_stops_cleanly() {
+        let from_binary = Stream::new()
+            .f(canvas_op::CLIP_PATH as f32).f(1.0).f(2.0)
+                .f(3.0).f(0.0).f(0.0).f(10.0).f(0.0).f(5.0).f(8.0)
+                .f(3.0).f(2.0).f(1.0).f(8.0).f(1.0).f(5.0).f(6.0)
+            .decode(&[]);
+        let from_json: Vec<CanvasCmd> = serde_json::from_str(r#"[
+            { "type": "clipPath", "evenOdd": true, "contours": [[0,0,10,0,5,8], [2,1,8,1,5,6]] }
+        ]"#).unwrap();
+        assert_eq!(from_binary, from_json);
+        // No contours at all is valid (it clips everything away); a contour count past the buffer is not.
+        assert_eq!(Stream::new().f(canvas_op::CLIP_PATH as f32).f(0.0).f(0.0).decode(&[]),
+            vec![CanvasCmd::ClipPath { contours: vec![], even_odd: false }]);
+        let cut = Stream::new().f(canvas_op::CLEAR as f32).f(canvas_op::CLIP_PATH as f32).f(0.0).f(2.0).f(3.0).f(0.0).f(0.0).decode(&[]);
+        assert_eq!(cut, vec![CanvasCmd::Clear]);
+    }
+
+    #[test]
+    fn malformed_new_commands_stop_decoding_without_panicking() {
+        // Too many dashes, a bad brush kind, a contour count past the buffer, a truncated brush: each stops cleanly.
+        for stream in [
+            Stream::new().f(canvas_op::CLEAR as f32).f(canvas_op::LINE_STYLE as f32).f(0.0).f(0.0).f(4.0).f(0.0).f(1000.0),
+            Stream::new().f(canvas_op::CLEAR as f32).f(canvas_op::FILL_PATH_BRUSH as f32).f(0.0).f(9.0).color(RED),
+            Stream::new().f(canvas_op::CLEAR as f32).f(canvas_op::FILL_PATHS as f32).f(0.0).f(3.0).f(0.0).color(RED)
+                .f(0.0).f(0.0).f(0.0).f(0.0).f(0.0).f(0.0).f(0.0).f(1000000.0),
+            Stream::new().f(canvas_op::CLEAR as f32).f(canvas_op::SHADOW as f32).color(RED),
+            Stream::new().f(canvas_op::CLEAR as f32).f(canvas_op::DRAW_IMAGE as f32).f(1.0).f(2.0),
+        ] {
+            assert_eq!(stream.decode(&[]), vec![CanvasCmd::Clear]);
+        }
+    }
+
+    #[test]
     fn binary_truncated_stream_stops_cleanly() {
         // FILL_RECT needs 5 args; only 2 are present †’ decode stops, no panic.
         let cmds = Stream::new()
@@ -2835,5 +3385,101 @@ mod tests {
         // url::Url parser returns the correct hostname.
         assert_eq!(extract_host("https://user:pass@api.example.com/x"), "api.example.com",
             "user:pass@ prefix must be stripped; host is api.example.com");
+    }
+}
+
+/// `resolve_binary`: a bare name becomes the absolute path of a program in an absolute `PATH` directory, never one in the working directory.
+#[cfg(all(test, feature = "shell"))]
+mod resolve_binary_tests {
+    use super::resolve_binary;
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("glyx_resolve_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A file the platform treats as a program, named `stem` (with `.exe` on Windows).
+    fn program(dir: &Path, stem: &str) -> PathBuf {
+        let name = if cfg!(windows) { format!("{stem}.exe") } else { stem.to_string() };
+        let path = dir.join(name);
+        std::fs::write(&path, b"x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
+    /// A path as the file system compares it (Windows ignores case, so `.EXE` and `.exe` are one file).
+    fn same(a: impl AsRef<Path>, b: impl AsRef<Path>) -> bool {
+        let (a, b) = (a.as_ref().to_string_lossy().into_owned(), b.as_ref().to_string_lossy().into_owned());
+        if cfg!(windows) { a.eq_ignore_ascii_case(&b) } else { a == b }
+    }
+
+    fn path_of(dirs: &[&Path]) -> OsString {
+        std::env::join_paths(dirs.iter().map(|d| d.as_os_str())).unwrap()
+    }
+
+    #[test]
+    fn a_bare_name_resolves_to_the_absolute_path_of_the_first_match_on_path() {
+        let (a, b) = (scratch("first_a"), scratch("first_b"));
+        let in_b = program(&b, "mytool");
+        assert!(same(resolve_binary("mytool", Some(&path_of(&[&a, &b])), None).unwrap(), &in_b));
+        let in_a = program(&a, "mytool");
+        assert!(same(resolve_binary("mytool", Some(&path_of(&[&a, &b])), None).unwrap(), &in_a), "the earlier directory wins");
+        assert!(resolve_binary("mytool", Some(&path_of(&[&a])), None).unwrap().is_absolute());
+        let _ = (std::fs::remove_dir_all(&a), std::fs::remove_dir_all(&b));
+    }
+
+    #[test]
+    fn a_program_in_the_working_directory_or_a_relative_path_entry_is_never_picked() {
+        // A program planted in the working directory (what `Command::new` on some systems would find) and PATH entries that mean "here".
+        let stem = format!("glyx_planted_{}", std::process::id());
+        let planted = program(&std::env::current_dir().unwrap(), &stem);
+        let path = std::env::join_paths([PathBuf::from(""), PathBuf::from("."), PathBuf::from("relative_dir")]).unwrap();
+        let found = resolve_binary(&stem, Some(&path), None);
+        let _ = std::fs::remove_file(&planted);
+        assert!(found.is_err(), "resolved {found:?} from the working directory");
+    }
+
+    #[test]
+    fn a_name_with_a_directory_part_must_be_absolute_and_a_real_program() {
+        let dir = scratch("abs");
+        let tool = program(&dir, "tool");
+        assert!(same(resolve_binary(tool.to_str().unwrap(), None, None).unwrap(), &tool), "an absolute path is used as it is");
+        let relative = format!("sub{}tool", std::path::MAIN_SEPARATOR);
+        assert!(resolve_binary(&relative, None, None).unwrap_err().contains("not an absolute path"));
+        assert!(resolve_binary("../tool", None, None).unwrap_err().contains("not an absolute path"));
+        let missing = dir.join("nothing_here");
+        assert!(resolve_binary(missing.to_str().unwrap(), None, None).unwrap_err().contains("not a file that can be run"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_program_and_an_empty_name_say_so() {
+        let dir = scratch("missing");
+        assert!(resolve_binary("nope", Some(&path_of(&[&dir])), None).unwrap_err().contains("was not found on PATH"));
+        assert!(resolve_binary("nope", None, None).unwrap_err().contains("was not found on PATH"));
+        assert!(resolve_binary("", Some(&path_of(&[&dir])), None).unwrap_err().contains("no program named"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_the_pathext_extensions_are_tried_in_order() {
+        let dir = scratch("pathext");
+        let cmd = dir.join("script.cmd");
+        std::fs::write(&cmd, b"@echo off").unwrap();
+        let exe = program(&dir, "script");
+        let path = path_of(&[&dir]);
+        assert!(same(resolve_binary("script", Some(&path), Some(".EXE;.CMD")).unwrap(), &exe));
+        assert!(same(resolve_binary("script", Some(&path), Some(".CMD;.EXE")).unwrap(), &cmd));
+        assert!(same(resolve_binary("script.cmd", Some(&path), None).unwrap(), &cmd), "a name with an extension is not extended");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

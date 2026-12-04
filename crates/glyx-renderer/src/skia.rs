@@ -11,6 +11,8 @@
 //! Each unique (font, size, glyph_id) alpha mask is rasterized via swash once
 //! and cached in `TinySkiaShared::glyph_cache`.  On subsequent frames the
 //! cached alpha bytes are colorized and blitted directly — no swash re-work.
+//! A colour glyph (an emoji) is cached as its own premultiplied RGBA and drawn untinted; the cache is
+//! limited by bytes as well as by count (`GLYPH_CACHE_BUDGET_BYTES`).
 //!
 //! ## Limitations (experiment branch)
 //! - `supports_caching()` returns `false` — Vello scene-fragment caching is disabled.
@@ -247,12 +249,13 @@ fn polyline_runs_near(pts: &[f32], l: f32, t: f32, r: f32, b: f32, reach: f32) -
     runs
 }
 
-/// Narrows a clip mask to the box `(l, t, r, b)` in place: everything outside
+/// Reference version of `mask_narrowed_copy`, kept for its tests: narrows a clip mask to the box `(l, t, r, b)` in place: everything outside
 /// is zeroed, and the edge pixels a fractional box only partly covers keep that
 /// fraction. What `Mask::intersect_path` does for a rectangle, without
 /// rasterizing a path and multiplying the whole buffer: a window-sized mask
 /// costs a few hundred microseconds this way instead of a couple of
 /// milliseconds, and a chart inside a rounded card pushes a clip or two per frame.
+#[cfg(test)]
 fn mask_intersect_rect(m: &mut tiny_skia::Mask, l: f32, t: f32, r: f32, b: f32) {
     let (w, h) = (m.width() as usize, m.height() as usize);
     let clamp_to = |v: f32, max: usize| (v.max(0.0) as usize).min(max);
@@ -277,6 +280,32 @@ fn mask_intersect_rect(m: &mut tiny_skia::Mask, l: f32, t: f32, r: f32, b: f32) 
     }
 }
 
+/// `parent` narrowed to the box `(l, t, r, b)`, as a new mask: the same as `parent.clone()` followed by `mask_intersect_rect`, but made from
+/// a fresh all-zero mask that only the box's rows are copied into, so it costs the box and not the window (a scroller inside a rounded card
+/// pushes one of these per frame; a window-sized clone and sweep was a few hundred microseconds each).
+fn mask_narrowed_copy(parent: &tiny_skia::Mask, l: f32, t: f32, r: f32, b: f32) -> Option<tiny_skia::Mask> {
+    let (w, h) = (parent.width() as usize, parent.height() as usize);
+    let mut m = tiny_skia::Mask::new(parent.width(), parent.height())?;
+    let clamp_to = |v: f32, max: usize| (v.max(0.0) as usize).min(max);
+    let (x0, x1) = (clamp_to(l.floor(), w), clamp_to(r.ceil(), w));
+    let (y0, y1) = (clamp_to(t.floor(), h), clamp_to(b.ceil(), h));
+    if x1 <= x0 || y1 <= y0 { return Some(m); }
+    let cov = |i: usize, lo: f32, hi: f32| (hi.min(i as f32 + 1.0) - lo.max(i as f32)).clamp(0.0, 1.0);
+    let (src, dst) = (parent.data(), m.data_mut());
+    for row in y0..y1 {
+        let line = &mut dst[row * w..(row + 1) * w];
+        line[x0..x1].copy_from_slice(&src[row * w + x0..row * w + x1]);
+        let cy = cov(row, t, b);
+        if cy < 1.0 {
+            for v in line[x0..x1].iter_mut() { *v = (*v as f32 * cy + 0.5) as u8; }
+        }
+        let (cl, cr) = (cov(x0, l, r), cov(x1 - 1, l, r));
+        if cl < 1.0 { line[x0] = (line[x0] as f32 * cl + 0.5) as u8; }
+        if cr < 1.0 && (x1 - 1 != x0 || cl >= 1.0) { line[x1 - 1] = (line[x1 - 1] as f32 * cr + 0.5) as u8; }
+    }
+    Some(m)
+}
+
 // ── Glyph cache ───────────────────────────────────────────────────────────────
 
 /// Cache key for a rasterized glyph alpha mask.
@@ -288,11 +317,15 @@ struct GlyphKey {
     font_index: u32,
     glyph_id:   u16,
     size_class: u16,    // (font_size * 4.0) as u16 — quarter-pixel precision
+    /// Hash of the run's variable-font axis values (0 for a font used as it is), so each setting has its own glyphs.
+    coords:     u64,
 }
 
 struct CachedAlphaGlyph {
-    /// Raw swash alpha coverage — one byte per pixel.
+    /// Raw swash alpha coverage — one byte per pixel; for a colour glyph (`color`), premultiplied RGBA — four bytes per pixel.
     alpha:  Vec<u8>,
+    /// A colour glyph (an emoji): `alpha` already holds its colours, so it is drawn as it is and not tinted with the text colour.
+    color:  bool,
     width:  u32,
     height: u32,
     left:   i32,   // placement.left
@@ -309,6 +342,9 @@ struct TinySkiaShared {
     /// or emoji sets) can't grow CPU memory without limit. UIs with a small set
     /// of text sizes never hit the cap.
     glyph_cache: lru::LruCache<GlyphKey, CachedAlphaGlyph>,
+    /// Bytes held by `glyph_cache`. A colour glyph is four bytes a pixel (a 128 px emoji is 64 KB), so the count limit alone says nothing
+    /// about memory; `GLYPH_CACHE_BUDGET_BYTES` does.
+    glyph_bytes: usize,
     /// Reusable pixel buffer — avoids a fresh 8 MB allocation every frame.
     pixmap:      Option<tiny_skia::Pixmap>,
     /// sRGB-converted copies of `peniko::ImageData` bytes, keyed by the source
@@ -322,7 +358,76 @@ struct TinySkiaShared {
     /// showing stale frames interleaved with live ones (and frames from before
     /// a camera stop reappearing after restart). `Blob::id` comes from a global
     /// counter and is never reused.
-    image_cache: lru::LruCache<u64, Vec<u8>>,
+    image_cache: ByteBudgetCache,
+}
+
+/// Memory the glyph cache may hold, in bytes. Plain text is far under it (about 1 MB); it is there for colour emoji at large sizes.
+const GLYPH_CACHE_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+
+/// Whether colour glyphs (emoji) are drawn in colour: the `render.colorEmoji` setting (on unless `GLYX_COLOR_EMOJI` is `0`, `false` or
+/// `off`); off draws them as one-colour shapes in the text colour (or nothing, where a font has only a bitmap for them) and keeps the colour
+/// tables unread. The setting is read at startup, so it is read once.
+pub(crate) fn color_emoji_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| glyx_settings::global().bool("render.colorEmoji"))
+}
+
+/// Memory the converted-image cache may hold, in bytes. Each entry is a full sRGB RGBA copy of an image, so a count
+/// limit said nothing about memory (256 large images is gigabytes); the budget does.
+const CONVERTED_IMAGE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+/// A least-recently-used cache of converted image bytes that evicts by total size, not by entry count.
+struct ByteBudgetCache {
+    lru: lru::LruCache<u64, Vec<u8>>,
+    bytes: usize,
+    budget: usize,
+}
+
+impl ByteBudgetCache {
+    fn new(budget: usize) -> Self { Self { lru: lru::LruCache::unbounded(), bytes: 0, budget } }
+    fn get(&mut self, key: &u64) -> Option<&Vec<u8>> { self.lru.get(key) }
+    #[allow(dead_code)]
+    fn len(&self) -> usize { self.lru.len() }
+    #[allow(dead_code)]
+    fn bytes(&self) -> usize { self.bytes }
+    fn clear(&mut self) { self.lru.clear(); self.bytes = 0; }
+    /// Keeps `value` unless it alone is over the budget, evicting the least recently used until it fits.
+    fn put(&mut self, key: u64, value: Vec<u8>) {
+        if value.len() > self.budget { return; }
+        if let Some(old) = self.lru.pop(&key) { self.bytes -= old.len(); }
+        while self.bytes + value.len() > self.budget {
+            match self.lru.pop_lru() { Some((_, v)) => self.bytes -= v.len(), None => break }
+        }
+        self.bytes += value.len();
+        self.lru.put(key, value);
+    }
+}
+
+/// Moves the rows of the `w` x `h` region at `(x, y)` up by `dy` (down when `dy` is negative), within the pixmap: the rows that slide past
+/// the region's edge are dropped and the `|dy|` rows at the other edge are left as they were (the caller redraws them). The region is clamped to
+/// the pixmap; the region actually moved is returned, or `None` when there was nothing to move.
+fn shift_rows(pixmap: &mut tiny_skia::Pixmap, x: i32, y: i32, w: i32, h: i32, dy: i32) -> Option<(u32, u32, u32, u32)> {
+    let (pw, ph) = (pixmap.width() as i32, pixmap.height() as i32);
+    let (x0, y0) = (x.max(0), y.max(0));
+    let (x1, y1) = ((x + w).min(pw), (y + h).min(ph));
+    let (w, h) = (x1 - x0, y1 - y0);
+    if w <= 0 || h <= 0 || dy == 0 || dy.abs() >= h { return None; }
+    let stride = pw as usize * 4;
+    let (cols_from, cols_to) = (x0 as usize * 4, x1 as usize * 4);
+    let data = pixmap.data_mut();
+    let n = (h - dy.abs()) as usize;
+    for i in 0..n {
+        // Moving up, a row is read from below it: top to bottom. Moving down, bottom to top.
+        let (dst, src) = if dy > 0 {
+            let row = y0 as usize + i;
+            (row, row + dy as usize)
+        } else {
+            let row = (y1 - 1) as usize - i;
+            (row, row - (-dy) as usize)
+        };
+        data.copy_within(src * stride + cols_from..src * stride + cols_to, dst * stride + cols_from);
+    }
+    Some((x0 as u32, y0 as u32, w as u32, h as u32))
 }
 
 /// `peniko::ImageData` bytes are linear-premultiplied (`glyx-core/src/scene.rs`'s
@@ -465,11 +570,16 @@ pub struct TinySkiaFrame {
     /// Damage region for partial redraw (`None` = full frame).  Draws are
     /// clipped to these rects via the base mask AND bbox-culled for speed.
     damage:       Option<RectSet>,
+    /// Regions whose pixels were moved (a scroll's shift) rather than redrawn: they are part of what changed on screen even though nothing
+    /// is drawn in them, so `damage()` reports them for the presenter.
+    shifted:      Vec<(u32, u32, u32, u32)>,
     /// Current transform (node `transform` props, composed down the tree),
     /// applied to every draw and clip. Identity keeps tiny-skia's fast paths.
     xf:           tiny_skia::Transform,
     /// Saved transforms, see `push_transform` / `pop_transform`.
     xf_stack:     Vec<tiny_skia::Transform>,
+    /// How draws combine with the pixels under them (see `set_blend`); source-over unless a canvas changed it.
+    blend:        tiny_skia::BlendMode,
     /// Persistent state moved from TinySkiaRenderer for the frame duration.
     shared:       TinySkiaShared,
 }
@@ -478,7 +588,7 @@ impl TinySkiaFrame {
     fn new(width: u32, height: u32, bg: peniko::Color, shared: TinySkiaShared)
         -> Option<Self>
     {
-        Self::new_damaged(width, height, bg, shared, None)
+        Self::new_damaged(width, height, bg, shared, None, None)
     }
 
     /// Create a frame, optionally restricted to a damage rect.
@@ -491,6 +601,9 @@ impl TinySkiaFrame {
     fn new_damaged(
         width: u32, height: u32, bg: peniko::Color, mut shared: TinySkiaShared,
         damage: Option<&[(f64, f64, f64, f64)]>,
+        // A region of the last frame to scroll by whole rows before the damage is cleared and redrawn: `([x, y, w, h], dy)`, rows moving up for a
+        // positive `dy`. Applied only to a partial frame; the damage is then what the shift exposed.
+        shift: Option<([i32; 4], i32)>,
     ) -> Option<Self> {
         // Partial redraw needs last frame's pixels — only valid when the
         // pooled pixmap exists at the same size.
@@ -542,6 +655,12 @@ impl TinySkiaFrame {
             RectSet::from_slice(&out)
         });
 
+        // The scroll happens before anything is cleared: the rows that move are the ones the damage is about to erase.
+        let mut shifted = Vec::new();
+        if let (Some(([x, y, w, h], dy)), Some(_)) = (shift, &damage_set) {
+            if let Some(region) = shift_rows(&mut pixmap, x, y, w, h, dy) { shifted.push(region); }
+        }
+
         let q = bg.to_rgba8();
         let bg_color = tiny_skia::Color::from_rgba8(q.r, q.g, q.b, q.a);
         match &damage_set {
@@ -567,19 +686,48 @@ impl TinySkiaFrame {
             mask_is_rects: false,
             pending_base: damage_set,
             damage:       damage_set,
+            shifted,
             xf:           tiny_skia::Transform::identity(),
             xf_stack:     Vec::new(),
+            blend:        tiny_skia::BlendMode::SourceOver,
             shared,
         })
     }
 
     /// The clamped damage rects this frame was created with (`None` = full).
     pub fn damage(&self) -> Option<Vec<(u32, u32, u32, u32)>> {
-        self.damage.map(|set| set.iter().map(|d| {
-            (d.left() as u32, d.top() as u32,
-             (d.right() - d.left()) as u32, (d.bottom() - d.top()) as u32)
-        }).collect())
+        self.damage.map(|set| {
+            let mut out: Vec<_> = set.iter().map(|d| {
+                (d.left() as u32, d.top() as u32,
+                 (d.right() - d.left()) as u32, (d.bottom() - d.top()) as u32)
+            }).collect();
+            out.extend(self.shifted.iter().copied());
+            out
+        })
     }
+
+    /// Whether this frame repaints only part of the window.
+    pub fn is_partial(&self) -> bool { self.damage.is_some() }
+
+    /// Whether nothing is transforming what is drawn now (no `push_transform` open), so a bitmap can be placed at whole pixels.
+    pub fn is_untransformed(&self) -> bool { self.xf.is_identity() }
+
+    /// Blits premultiplied RGBA8 pixels (`w` x `h`, the layout of this frame's own pixmap) with their top-left at `(x, y)`,
+    /// source-over and clipped like any draw (the damage, open layers). Used to put back a canvas drawn earlier.
+    pub fn draw_premul_pixels(&mut self, px: &[u8], w: u32, h: u32, x: i32, y: i32) {
+        if self.culled(x as f64, y as f64, w as f64, h as f64) { return; }
+        let Some(src) = tiny_skia::PixmapRef::from_bytes(px, w, h) else { return };
+        let paint = tiny_skia::PixmapPaint { opacity: 1.0, blend_mode: self.blend, quality: tiny_skia::FilterQuality::Nearest };
+        self.ensure_mask();
+        let mask = self.current_mask.as_ref();
+        self.pixmap.draw_pixmap(x, y, src, &paint, self.xf, mask);
+    }
+
+    /// Whether a box (in the current coordinates) lies wholly outside this
+    /// frame's damage, so drawing it would change nothing. Lets a caller skip
+    /// the work of *preparing* a drawing, not just rasterizing it. Always
+    /// false on a full-window frame.
+    pub fn is_outside_damage(&self, x: f64, y: f64, w: f64, h: f64) -> bool { self.culled(x, y, w, h) }
 
     /// True when a draw with the given bbox lies entirely outside the damage
     /// region and can be skipped (the base mask would zero it anyway; this
@@ -726,7 +874,7 @@ impl TinySkiaFrame {
                               radius: f64, color: peniko::Color) {
         if self.culled(x, y, w, h) { return; }
         if let Some(set) = self.damage_clipped_fill(x, y, w, h, radius) {
-            let paint = solid_paint(color);
+            let paint = self.solid(color);
             for rect in set.iter() {
                 // The rect IS inside the damage, so only a pushed clip layer matters.
                 let needs = !self.clip_stack.is_empty()
@@ -739,7 +887,7 @@ impl TinySkiaFrame {
         }
         let Some(path) = rrect_path(x as f32, y as f32, w as f32, h as f32, radius as f32)
             else { return };
-        let paint = solid_paint(color);
+        let paint = self.solid(color);
         // A big rounded rect is mostly flat interior, and what makes filling it
         // slow is the clip mask, not the shape: through the damage mask a panel
         // takes ~19x longer than without one. So fill an integer-aligned inner
@@ -796,7 +944,8 @@ impl TinySkiaFrame {
         let Some(path) = rrect_path(x as f32, y as f32, w as f32, h as f32, radius as f32)
             else { return };
         let strip = self.gradient_strip(brush);
-        let Some(paint) = brush_paint(brush, &strip) else { return };
+        let Some(mut paint) = brush_paint(brush, &strip) else { return };
+        paint.blend_mode = self.blend;
         let mask = if self.mask_needed(x, y, w, h) { self.current_mask.as_ref() } else { None };
         self.pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding,
                               self.xf, mask);
@@ -804,7 +953,7 @@ impl TinySkiaFrame {
 
     pub fn fill_rect(&mut self, x: f64, y: f64, w: f64, h: f64, color: peniko::Color) {
         if self.culled(x, y, w, h) { return; }
-        let paint = solid_paint(color);
+        let paint = self.solid(color);
         // A damage-clipped rect is inside the damage by construction, so only
         // a pushed clip layer can still matter.
         if let Some(set) = self.damage_clipped_fill(x, y, w, h, 0.0) {
@@ -830,7 +979,7 @@ impl TinySkiaFrame {
         if self.culled(x - sw, y - sw, w + sw * 2.0, h + sw * 2.0) { return; }
         let Some(path) = rrect_path(x as f32, y as f32, w as f32, h as f32, radius as f32)
             else { return };
-        let paint  = solid_paint(color);
+        let paint  = self.solid(color);
         let stroke = tiny_skia::Stroke { width: sw as f32, ..Default::default() };
         let mask   = if self.mask_needed(x - sw, y - sw, w + sw * 2.0, h + sw * 2.0) { self.current_mask.as_ref() } else { None };
         self.pixmap.stroke_path(&path, &paint, &stroke,
@@ -841,7 +990,7 @@ impl TinySkiaFrame {
         if self.culled(cx - r, cy - r, r * 2.0, r * 2.0) { return; }
         let Some(path) = tiny_skia::PathBuilder::from_circle(cx as f32, cy as f32, r as f32)
             else { return };
-        let paint = solid_paint(color);
+        let paint = self.solid(color);
         let mask  = if self.mask_needed(cx - r, cy - r, r * 2.0, r * 2.0) { self.current_mask.as_ref() } else { None };
         self.pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding,
                               self.xf, mask);
@@ -852,7 +1001,7 @@ impl TinySkiaFrame {
         if self.culled(cx - rr, cy - rr, rr * 2.0, rr * 2.0) { return; }
         let Some(path) = tiny_skia::PathBuilder::from_circle(cx as f32, cy as f32, r as f32)
             else { return };
-        let paint  = solid_paint(color);
+        let paint  = self.solid(color);
         let stroke = tiny_skia::Stroke { width: width as f32, ..Default::default() };
         let mask   = if self.mask_needed(cx - rr, cy - rr, rr * 2.0, rr * 2.0) { self.current_mask.as_ref() } else { None };
         self.pixmap.stroke_path(&path, &paint, &stroke,
@@ -871,7 +1020,7 @@ impl TinySkiaFrame {
         pb.move_to(x0 as f32, y0 as f32);
         pb.line_to(x1 as f32, y1 as f32);
         let Some(path) = pb.finish() else { return };
-        let paint  = solid_paint(color);
+        let paint  = self.solid(color);
         let stroke = tiny_skia::Stroke {
             width:    width as f32,
             line_cap: tiny_skia::LineCap::Round,
@@ -926,7 +1075,7 @@ impl TinySkiaFrame {
         let clipped = self.clip_fill_to_damage(pts);
         let pts = match &clipped { Some(c) if c.len() < 6 => return, Some(c) => c.as_slice(), None => pts };
         let Some(path) = poly_path(pts, true) else { return };
-        let paint = solid_paint(color);
+        let paint = self.solid(color);
         let needs = Self::points_box(pts, 0.0).map_or(true, |(x, y, w, h)| self.mask_needed(x, y, w, h));
         let mask  = if needs { self.current_mask.as_ref() } else { None };
         self.pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding,
@@ -950,10 +1099,60 @@ impl TinySkiaFrame {
         let pts = match &clipped { Some(c) if c.len() < 6 => return, Some(c) => c.as_slice(), None => pts };
         let Some(path) = poly_path(pts, true) else { return };
         let strip = self.gradient_strip(brush);
-        let Some(paint) = brush_paint(brush, &strip) else { return };
+        let Some(mut paint) = brush_paint(brush, &strip) else { return };
+        paint.blend_mode = self.blend;
         let needs = Self::points_box(pts, 0.0).map_or(true, |(x, y, w, h)| self.mask_needed(x, y, w, h));
         let mask = if needs { self.current_mask.as_ref() } else { None };
         self.pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, self.xf, mask);
+    }
+
+    /// A solid paint that composites with the current blend mode.
+    fn solid(&self, color: peniko::Color) -> tiny_skia::Paint<'static> {
+        let mut p = solid_paint(color);
+        p.blend_mode = self.blend;
+        p
+    }
+
+    /// Composite what is drawn next with `kind` (see `AnyFrame::set_blend`).
+    pub fn set_blend(&mut self, kind: crate::BlendKind) {
+        use crate::BlendKind::*;
+        self.blend = match kind {
+            SourceOver => tiny_skia::BlendMode::SourceOver,
+            Multiply => tiny_skia::BlendMode::Multiply,
+            Screen => tiny_skia::BlendMode::Screen,
+            Overlay => tiny_skia::BlendMode::Overlay,
+            Darken => tiny_skia::BlendMode::Darken,
+            Lighten => tiny_skia::BlendMode::Lighten,
+            Difference => tiny_skia::BlendMode::Difference,
+            Exclusion => tiny_skia::BlendMode::Exclusion,
+            DestinationOut => tiny_skia::BlendMode::DestinationOut,
+        };
+    }
+
+    /// Fill several closed polygons together (shapes with holes), with any brush.
+    pub fn fill_contours(&mut self, contours: &[Vec<f32>], brush: &peniko::Brush, even_odd: bool) {
+        let mut pb = tiny_skia::PathBuilder::new();
+        for c in contours.iter().filter(|c| c.len() >= 6) {
+            pb.move_to(c[0], c[1]);
+            for p in c[2..].chunks_exact(2) { pb.line_to(p[0], p[1]); }
+            pb.close();
+        }
+        let Some(path) = pb.finish() else { return };
+        let b = path.bounds();
+        let (x, y, w, h) = (b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64);
+        if self.culled(x, y, w, h) { return; }
+        let strip = self.gradient_strip(brush);
+        let Some(mut paint) = brush_paint(brush, &strip) else { return };
+        paint.blend_mode = self.blend;
+        let needs = self.mask_needed(x, y, w, h);
+        let mask = if needs { self.current_mask.as_ref() } else { None };
+        let rule = if even_odd { tiny_skia::FillRule::EvenOdd } else { tiny_skia::FillRule::Winding };
+        self.pixmap.fill_path(&path, &paint, rule, self.xf, mask);
+    }
+
+    /// `draw_image_with_transform` at `alpha` opacity (0 to 1).
+    pub fn draw_image_alpha(&mut self, image: &peniko::ImageData, transform: Affine, alpha: f32) {
+        self.draw_image_transformed_alpha(image, transform, true, alpha);
     }
 
     pub fn stroke_path(&mut self, pts: &[f32], width: f64, closed: bool, color: peniko::Color) {
@@ -976,7 +1175,7 @@ impl TinySkiaFrame {
     /// Strokes the polyline exactly as given (`stroke_path` decides which parts).
     fn stroke_polyline(&mut self, pts: &[f32], width: f64, closed: bool, color: peniko::Color) {
         let Some(path) = poly_path(pts, closed) else { return };
-        let paint  = solid_paint(color);
+        let paint  = self.solid(color);
         let stroke = tiny_skia::Stroke {
             width: width as f32,
             line_cap:  tiny_skia::LineCap::Round,
@@ -994,7 +1193,8 @@ impl TinySkiaFrame {
 
     /// Rasterize a Parley text layout at `(x, y)` using swash glyph outlines.
     ///
-    /// Alpha masks are cached in `shared.glyph_cache` (color-independent).
+    /// Alpha masks are cached in `shared.glyph_cache` (color-independent); a colour glyph (an emoji) is cached as its own RGBA and drawn
+    /// untinted.
     /// On a cache hit the mask is colorized in ~O(pixels) arithmetic and blitted
     /// directly — no swash rasterization at all.
     pub fn draw_text(&mut self, layout: &glyx_text::TextLayout, x: f64, y: f64,
@@ -1007,6 +1207,7 @@ impl TinySkiaFrame {
 
         let q   = color.to_rgba8();
         let (cr, cg, cb) = (q.r, q.g, q.b);
+        let color_emoji = color_emoji_enabled();
         let xf  = self.xf;
         // Same slack as the cull above.
         let text_mask_needed = self.mask_needed(x - 2.0, y - 2.0,
@@ -1025,12 +1226,20 @@ impl TinySkiaFrame {
                 let font_index = font.index;
                 let data_ptr   = font_data.as_ptr() as usize;
                 let size_class = (size * 4.0) as u16;
+                // The axes of a variable font (`fontVariationSettings`, a numeric weight): part of the glyph's identity.
+                let coords = run.normalized_coords();
+                let coords_hash = if coords.iter().all(|c| *c == 0) { 0 } else {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    coords.hash(&mut h);
+                    h.finish() | 1
+                };
 
                 let Some(font_ref) = FontRef::from_index(font_data, font_index as usize)
                     else { continue };
 
                 let glyph_key = |glyph_id: swash::GlyphId| GlyphKey {
-                    data_ptr, font_index, glyph_id, size_class,
+                    data_ptr, font_index, glyph_id, size_class, coords: coords_hash,
                 };
 
                 // Pass 1: rasterize whatever this run is missing, in one go with
@@ -1047,27 +1256,60 @@ impl TinySkiaFrame {
                         .builder(font_ref)
                         .size(size)
                         .hint(true)
+                        .normalized_coords(coords)
                         .build();
                     for g in gr.glyphs() {
                         let glyph_id: swash::GlyphId = g.id as u16;
                         let key = glyph_key(glyph_id);
                         if self.shared.glyph_cache.contains(&key) { continue; }
-                        let rendered = Render::new(&[Source::Outline])
+                        // Colour sources first (layered colour outlines, then embedded colour bitmaps scaled to the size), so an emoji
+                        // comes out in its own colours; a font with neither gives its plain outline as before.
+                        let sources: &[Source] = if color_emoji {
+                            &[Source::ColorOutline(0), Source::ColorBitmap(swash::scale::StrikeWith::BestFit), Source::Outline]
+                        } else {
+                            &[Source::Outline]
+                        };
+                        let rendered = Render::new(sources)
                             .format(Format::Alpha)
                             .render(&mut scaler, glyph_id)
                             .filter(|img| img.placement.width > 0 && img.placement.height > 0);
                         let entry = match rendered {
+                            // A colour glyph: swash gives straight-alpha RGBA; kept premultiplied, ready to draw.
+                            Some(image) if image.content == swash::scale::image::Content::Color
+                                && image.data.len() == image.placement.width as usize * image.placement.height as usize * 4 => {
+                                let mut px = image.data.to_vec();
+                                for p in px.chunks_exact_mut(4) {
+                                    let a = p[3] as u32;
+                                    p[0] = ((p[0] as u32 * a + 127) / 255) as u8;
+                                    p[1] = ((p[1] as u32 * a + 127) / 255) as u8;
+                                    p[2] = ((p[2] as u32 * a + 127) / 255) as u8;
+                                }
+                                CachedAlphaGlyph {
+                                    alpha: px, color: true,
+                                    width: image.placement.width, height: image.placement.height,
+                                    left: image.placement.left, top: image.placement.top,
+                                }
+                            }
                             // Raw alpha, color-independent: colorized at draw time.
                             Some(image) => CachedAlphaGlyph {
                                 alpha:  image.data.to_vec(),
+                                color:  false,
                                 width:  image.placement.width,
                                 height: image.placement.height,
                                 left:   image.placement.left,
                                 top:    image.placement.top,
                             },
-                            None => CachedAlphaGlyph { alpha: Vec::new(), width: 0, height: 0, left: 0, top: 0 },
+                            None => CachedAlphaGlyph { alpha: Vec::new(), color: false, width: 0, height: 0, left: 0, top: 0 },
                         };
-                        self.shared.glyph_cache.put(key, entry);
+                        self.shared.glyph_bytes += entry.alpha.len();
+                        if let Some((_, old)) = self.shared.glyph_cache.push(key, entry) { self.shared.glyph_bytes -= old.alpha.len(); }
+                        // Over the byte budget: drop the least recently used, but never the glyph just added.
+                        while self.shared.glyph_bytes > GLYPH_CACHE_BUDGET_BYTES && self.shared.glyph_cache.len() > 1 {
+                            match self.shared.glyph_cache.pop_lru() {
+                                Some((_, old)) => self.shared.glyph_bytes -= old.alpha.len(),
+                                None => break,
+                            }
+                        }
                     }
                 }
 
@@ -1089,14 +1331,18 @@ impl TinySkiaFrame {
                     if cached.width == 0 || cached.height == 0 { continue; } // a space
                     let draw_x = bx + cached.left;
                     let draw_y = by - cached.top;
-                    // Colorize cached alpha into premultiplied RGBA.
+                    // Colorize cached alpha into premultiplied RGBA (a colour glyph already is, and keeps its own colours).
                     let mut rgba = Vec::with_capacity((cached.width * cached.height * 4) as usize);
-                    for &alpha in &cached.alpha {
-                        let a = alpha as u32;
-                        rgba.push((cr as u32 * a / 255) as u8);
-                        rgba.push((cg as u32 * a / 255) as u8);
-                        rgba.push((cb as u32 * a / 255) as u8);
-                        rgba.push(alpha);
+                    if cached.color {
+                        rgba.extend_from_slice(&cached.alpha);
+                    } else {
+                        for &alpha in &cached.alpha {
+                            let a = alpha as u32;
+                            rgba.push((cr as u32 * a / 255) as u8);
+                            rgba.push((cg as u32 * a / 255) as u8);
+                            rgba.push((cb as u32 * a / 255) as u8);
+                            rgba.push(alpha);
+                        }
                     }
                     if let Some(glyph_pm) = tiny_skia::PixmapRef::from_bytes(
                         &rgba, cached.width, cached.height,
@@ -1162,9 +1408,18 @@ impl TinySkiaFrame {
     }
 
     fn draw_image_transformed(&mut self, image: &peniko::ImageData, transform: Affine, cache: bool) {
+        self.draw_image_transformed_alpha(image, transform, cache, 1.0);
+    }
+
+    fn draw_image_transformed_alpha(&mut self, image: &peniko::ImageData, transform: Affine, cache: bool, alpha: f32) {
         let (iw, ih) = (image.width, image.height);
         if iw == 0 || ih == 0 { return; }
-        let bytes = self.srgb_bytes(image, cache);
+        // A live camera or video frame (`cache` off, straight-alpha RGBA) comes from the decoder already sRGB-encoded and opaque: it is
+        // drawn as it is. The linear-to-sRGB pass below is for the images the loader made linear (`rgba_to_peniko`); run over a frame
+        // it lifted every tone (a mid gray, 128, came out 188) and cost a copy and a pass over every pixel of every frame.
+        let live = !cache && image.format == peniko::ImageFormat::Rgba8 && image.alpha_type == peniko::ImageAlphaType::Alpha;
+        let converted;
+        let bytes: &[u8] = if live { image.data.data() } else { converted = self.srgb_bytes(image, cache); &converted };
 
         // kurbo Affine [a,b,c,d,e,f]:  x'=ax+cy+e, y'=bx+dy+f
         // tiny-skia from_row(sx,ky,kx,sy,tx,ty): x'=sx*x+kx*y+tx, y'=ky*x+sy*y+ty
@@ -1173,6 +1428,51 @@ impl TinySkiaFrame {
             a as f32, b as f32, c as f32, d as f32, e as f32, f as f32,
         ));
 
+        // A live frame the decoder already made the size it is shown at, put at whole pixels with no clip edge crossing it, is copied row
+        // by row: the shader below samples every pixel through a pipeline, several times the cost of the copy (about 5 ms against 0.3 for
+        // a 1280 x 720 frame).
+        if live && alpha >= 1.0 && self.blend == tiny_skia::BlendMode::SourceOver
+            && (ts.sx - 1.0).abs() < 1e-4 && (ts.sy - 1.0).abs() < 1e-4 && ts.kx.abs() < 1e-4 && ts.ky.abs() < 1e-4
+            && (ts.tx - ts.tx.round()).abs() < 1e-3 && (ts.ty - ts.ty.round()).abs() < 1e-3
+            && !self.clip_needs_mask_with(ts.tx.round(), ts.ty.round(), ts.tx.round() + iw as f32, ts.ty.round() + ih as f32, 0.0)
+        {
+            let (x0, y0) = (ts.tx.round() as i64, ts.ty.round() as i64);
+            let (pw, ph) = (i64::from(self.pixmap.width()), i64::from(self.pixmap.height()));
+            let (cx0, cx1) = (x0.max(0), (x0 + i64::from(iw)).min(pw));
+            let (cy0, cy1) = (y0.max(0), (y0 + i64::from(ih)).min(ph));
+            if cx1 > cx0 && cy1 > cy0 {
+                let (stride_src, stride_dst) = (iw as usize * 4, pw as usize * 4);
+                let n = (cx1 - cx0) as usize * 4;
+                let dst = self.pixmap.data_mut();
+                for y in cy0..cy1 {
+                    let s0 = (y - y0) as usize * stride_src + (cx0 - x0) as usize * 4;
+                    let d0 = y as usize * stride_dst + cx0 as usize * 4;
+                    dst[d0..d0 + n].copy_from_slice(&bytes[s0..s0 + n]);
+                }
+            }
+            return;
+        }
+
+        // A live frame shown at another size, upright (a camera preview, a video the decoder could not scale): scaled by a plain two-tap
+        // filter straight into the pixmap rows, a fraction of what the general image shader costs (9.4 ms against about 3 for a 1280 x 720
+        // camera frame in a 960 x 540 rectangle). The same filter quality (bilinear) as the shader, for the same upright, opaque case.
+        if live && alpha >= 1.0 && self.blend == tiny_skia::BlendMode::SourceOver
+            && ts.kx.abs() < 1e-4 && ts.ky.abs() < 1e-4 && ts.sx > 0.0 && ts.sy > 0.0
+        {
+            let (dx, dy) = (ts.tx.round() as i64, ts.ty.round() as i64);
+            let (dw, dh) = ((iw as f32 * ts.sx).round() as i64, (ih as f32 * ts.sy).round() as i64);
+            if dw > 0 && dh > 0 && !self.clip_needs_mask_with(dx as f32, dy as f32, (dx + dw) as f32, (dy + dh) as f32, 0.0) {
+                let (pw, ph) = (i64::from(self.pixmap.width()), i64::from(self.pixmap.height()));
+                let clip = (dx.max(0), dy.max(0), (dx + dw).min(pw), (dy + dh).min(ph));
+                if clip.2 > clip.0 && clip.3 > clip.1 {
+                    let stride = pw as usize * 4;
+                    scale_rgba_into(bytes, iw as usize, ih as usize, self.pixmap.data_mut(), stride, (dx, dy, dw, dh), clip);
+                }
+                return;
+            }
+        }
+
+        let blend = self.blend;
         let apply = |src: &[u8], pixmap: &mut tiny_skia::Pixmap,
                      mask: Option<&tiny_skia::Mask>| {
             if let Some(pm) = tiny_skia::PixmapRef::from_bytes(src, iw, ih) {
@@ -1180,14 +1480,23 @@ impl TinySkiaFrame {
                     pm,
                     tiny_skia::SpreadMode::Pad,
                     tiny_skia::FilterQuality::Bilinear,
-                    1.0,
+                    alpha.clamp(0.0, 1.0),
                     ts,
                 );
-                let paint = tiny_skia::Paint { shader, anti_alias: true, ..Default::default() };
-                let pw = pixmap.width() as f32;
-                let ph = pixmap.height() as f32;
-                if let Some(r) = tiny_skia::Rect::from_xywh(0.0, 0.0, pw, ph) {
-                    pixmap.fill_rect(r, &paint, tiny_skia::Transform::identity(), mask);
+                let paint = tiny_skia::Paint { shader, anti_alias: true, blend_mode: blend, ..Default::default() };
+                // Only where the image lands: the shader (a bilinear sample per pixel) runs over every pixel of the rectangle it fills,
+                // and with the whole window filled and a clip mask hiding all but the image that was the cost of the window, not the
+                // image (about 12 ms of a 1280 x 800 window per frame, whatever the picture's size).
+                let corners = [(0.0, 0.0), (iw as f32, 0.0), (0.0, ih as f32), (iw as f32, ih as f32)].map(|(x, y)| {
+                    (ts.sx * x + ts.kx * y + ts.tx, ts.ky * x + ts.sy * y + ts.ty)
+                });
+                let (mut l, mut t, mut r, mut b) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                for (x, y) in corners { l = l.min(x); t = t.min(y); r = r.max(x); b = b.max(y); }
+                let (pw, ph) = (pixmap.width() as f32, pixmap.height() as f32);
+                // A pixel of margin for the filtered edge.
+                let (l, t, r, b) = ((l - 1.0).max(0.0).floor(), (t - 1.0).max(0.0).floor(), (r + 1.0).min(pw).ceil(), (b + 1.0).min(ph).ceil());
+                if let Some(rect) = tiny_skia::Rect::from_ltrb(l, t, r, b) {
+                    pixmap.fill_rect(rect, &paint, tiny_skia::Transform::identity(), mask);
                 }
             }
         };
@@ -1197,7 +1506,7 @@ impl TinySkiaFrame {
         // would undo it.
         self.ensure_mask();
         let mask = self.current_mask.as_ref();
-        apply(&bytes, &mut self.pixmap, mask);
+        apply(bytes, &mut self.pixmap, mask);
     }
 
     /// Scale and blit `src` (RGBA, iw×ih) to fill the destination rect.
@@ -1265,6 +1574,24 @@ impl TinySkiaFrame {
     // ── Layers / clipping ─────────────────────────────────────────────────────
 
     fn push_clip_path(&mut self, path: &tiny_skia::Path) {
+        self.push_clip_path_rule(path, tiny_skia::FillRule::Winding);
+    }
+
+    /// Clip to closed polygons (see `AnyFrame::push_clip_contours`); a shape with no area clips everything away.
+    pub fn push_clip_contours(&mut self, contours: &[Vec<f32>], even_odd: bool) {
+        let mut pb = tiny_skia::PathBuilder::new();
+        for c in contours.iter().filter(|c| c.len() >= 6) {
+            pb.move_to(c[0], c[1]);
+            for p in c[2..].chunks_exact(2) { pb.line_to(p[0], p[1]); }
+            pb.close();
+        }
+        match pb.finish() {
+            Some(path) => self.push_clip_path_rule(&path, if even_odd { tiny_skia::FillRule::EvenOdd } else { tiny_skia::FillRule::Winding }),
+            None => self.push_layer(0.0, 0.0, 0.0, 0.0),
+        }
+    }
+
+    fn push_clip_path_rule(&mut self, path: &tiny_skia::Path, rule: tiny_skia::FillRule) {
         self.ensure_mask();
         // The new mask folds in whatever rect clip is pending, so from here the
         // clip is the mask alone; the rect set and mask are saved to restore.
@@ -1272,17 +1599,13 @@ impl TinySkiaFrame {
         let saved_pending = self.pending_base.take();
         let saved_flag = std::mem::replace(&mut self.mask_is_rects, false);
         let new_mask = match saved.as_ref() {
-            Some(parent) => {
-                let mut m = parent.clone();
-                m.intersect_path(path, tiny_skia::FillRule::Winding, true, self.xf);
-                Some(m)
-            }
+            Some(parent) => intersect_mask(parent, path, rule, self.xf),
             None => {
                 let w = self.pixmap.width();
                 let h = self.pixmap.height();
                 let xf = self.xf;
                 tiny_skia::Mask::new(w, h).map(|mut m| {
-                    m.fill_path(path, tiny_skia::FillRule::Winding, true, xf);
+                    m.fill_path(path, rule, true, xf);
                     m
                 })
             }
@@ -1305,8 +1628,7 @@ impl TinySkiaFrame {
             // copy of it to this rect directly instead of rasterizing a path.
             if !(r > l && b > t) { return false; }
             let Some(parent) = self.current_mask.take() else { return false };
-            let mut narrowed = parent.clone();
-            mask_intersect_rect(&mut narrowed, l, t, r, b);
+            let Some(narrowed) = mask_narrowed_copy(&parent, l, t, r, b) else { self.current_mask = Some(parent); return false };
             self.clip_stack.push((Some(parent), self.pending_base.take(), false));
             self.current_mask = Some(narrowed);
             return true;
@@ -1356,6 +1678,69 @@ impl TinySkiaFrame {
         self.current_mask = mask;
         self.pending_base = pending;
         self.mask_is_rects = rects;
+    }
+}
+
+/// `parent` narrowed to `path`: the same mask as `parent.clone()` followed by `intersect_path`, but made from a fresh (all zero) mask that the
+/// path is filled into and the parent's coverage multiplied in over the path's own box only. `intersect_path` walks the whole window-sized
+/// mask for every nested clip (a rounded card inside a rounded card, a list inside a rounded table), which cost about a millisecond each on a
+/// 1280 x 800 window; this costs what the path's box does, and touches (so commits) only those pages.
+fn intersect_mask(parent: &tiny_skia::Mask, path: &tiny_skia::Path, rule: tiny_skia::FillRule, xf: tiny_skia::Transform) -> Option<tiny_skia::Mask> {
+    let (w, h) = (parent.width(), parent.height());
+    let mut m = tiny_skia::Mask::new(w, h)?;
+    m.fill_path(path, rule, true, xf);
+    let b = path.bounds().transform(xf)?;
+    // A pixel of margin for the anti-aliased edge.
+    let (x0, y0) = ((b.left().floor() as i64 - 1).clamp(0, i64::from(w)) as usize, (b.top().floor() as i64 - 1).clamp(0, i64::from(h)) as usize);
+    let (x1, y1) = ((b.right().ceil() as i64 + 1).clamp(0, i64::from(w)) as usize, (b.bottom().ceil() as i64 + 1).clamp(0, i64::from(h)) as usize);
+    let stride = w as usize;
+    let (pd, md) = (parent.data(), m.data_mut());
+    for y in y0..y1 {
+        let row = y * stride;
+        for (c, p) in md[row + x0..row + x1].iter_mut().zip(&pd[row + x0..row + x1]) {
+            // (c * p) / 255, rounded.
+            let v = u32::from(*c) * u32::from(*p) + 128;
+            *c = ((v + (v >> 8)) >> 8) as u8;
+        }
+    }
+    Some(m)
+}
+
+/// Bilinear scaling of opaque RGBA8 `src` (`sw` x `sh`) into the rectangle `(dx, dy, dw, dh)` of `dst` (rows `stride` bytes apart), writing
+/// only inside `clip` `(x0, y0, x1, y1)` (in `dst` coordinates, inside the rectangle). Done in two passes a row at a time: the two source
+/// rows a destination row falls between are blended into one line, which is then sampled across: about eight multiply-adds a pixel, which
+/// the compiler vectorizes, instead of the general shader's pipeline of stages for every pixel.
+fn scale_rgba_into(src: &[u8], sw: usize, sh: usize, dst: &mut [u8], stride: usize, rect: (i64, i64, i64, i64), clip: (i64, i64, i64, i64)) {
+    let (dx, dy, dw, dh) = rect;
+    if sw == 0 || sh == 0 || dw <= 0 || dh <= 0 { return; }
+    // For each destination column in the clip: the two source pixels it falls between and the weight of the second (0 to 256).
+    let ratio_x = sw as f32 / dw as f32;
+    let cols: Vec<(usize, usize, u32)> = (clip.0..clip.2).map(|x| {
+        let fx = ((x - dx) as f32 + 0.5) * ratio_x - 0.5;
+        let x0 = fx.floor().max(0.0);
+        let w = ((fx - x0).clamp(0.0, 1.0) * 256.0) as u32;
+        let i0 = (x0 as usize).min(sw - 1);
+        (i0, (i0 + 1).min(sw - 1), if fx < 0.0 { 0 } else { w })
+    }).collect();
+    let ratio_y = sh as f32 / dh as f32;
+    let mut line = vec![0u8; sw * 4];
+    for y in clip.1..clip.3 {
+        let fy = ((y - dy) as f32 + 0.5) * ratio_y - 0.5;
+        let y0 = fy.floor().max(0.0);
+        let wy = if fy < 0.0 { 0 } else { ((fy - y0).clamp(0.0, 1.0) * 256.0) as u32 };
+        let r0 = (y0 as usize).min(sh - 1);
+        let r1 = (r0 + 1).min(sh - 1);
+        let (a, b) = (&src[r0 * sw * 4..(r0 + 1) * sw * 4], &src[r1 * sw * 4..(r1 + 1) * sw * 4]);
+        if wy == 0 {
+            line.copy_from_slice(a);
+        } else {
+            for ((l, &p), &q) in line.iter_mut().zip(a).zip(b) { *l = ((u32::from(p) * (256 - wy) + u32::from(q) * wy) >> 8) as u8; }
+        }
+        let out = &mut dst[y as usize * stride + clip.0 as usize * 4..y as usize * stride + clip.2 as usize * 4];
+        for (px, &(i0, i1, w)) in out.chunks_exact_mut(4).zip(&cols) {
+            let (p, q) = (&line[i0 * 4..i0 * 4 + 4], &line[i1 * 4..i1 * 4 + 4]);
+            for c in 0..4 { px[c] = ((u32::from(p[c]) * (256 - w) + u32::from(q[c]) * w) >> 8) as u8; }
+        }
     }
 }
 
@@ -1434,8 +1819,9 @@ impl TinySkiaRenderer {
             // 2048 entries ≈ ~1 MB for typical UI text; ample headroom for
             // several font sizes' worth of Latin glyphs without thrashing.
             glyph_cache: lru::LruCache::new(std::num::NonZeroUsize::new(2048).unwrap()),
+            glyph_bytes: 0,
             pixmap:      None,
-            image_cache: lru::LruCache::new(std::num::NonZeroUsize::new(256).unwrap()),
+            image_cache: ByteBudgetCache::new(CONVERTED_IMAGE_BUDGET_BYTES),
         })
     }
 
@@ -1479,6 +1865,15 @@ impl TinySkiaRenderer {
     /// Finalize a frame for software present: hands the premultiplied RGBA8
     /// pixel data (plus the frame's damage rect, `None` = full) to `write`,
     /// then returns the pixmap to the pool.  No GPU work.
+    /// The pixels (premultiplied RGBA8) of the last finished frame, when it is still held: what an overlay layer hands to the
+    /// presenter after `finish_frame_soft`.
+    pub fn retained_pixels(&self) -> Option<&[u8]> {
+        self.shared.as_ref()?.pixmap.as_ref().map(|p| p.data())
+    }
+
+    /// The size this renderer draws at.
+    pub fn size(&self) -> (u32, u32) { (self.width, self.height) }
+
     pub fn finish_frame_soft(
         &mut self,
         frame: TinySkiaFrame,
@@ -1524,7 +1919,19 @@ impl TinySkiaRenderer {
     /// when no pooled pixmap is available — first frame or just-resized).
     pub fn begin_frame_damaged(&mut self, damage: Option<&[(f64, f64, f64, f64)]>) -> TinySkiaFrame {
         let shared = self.shared.take().expect("skia: frame already in progress");
-        TinySkiaFrame::new_damaged(self.width, self.height, self.background_color, shared, damage)
+        TinySkiaFrame::new_damaged(self.width, self.height, self.background_color, shared, damage, None)
+            .expect("Pixmap creation failed — zero-sized window?")
+    }
+
+    /// `begin_frame_damaged` for a scroll: the pixels of `region` (`[x, y, w, h]` in whole pixels) are first moved up by `dy` rows (down when
+    /// negative) in the last frame, and `damage` should be just the rows that exposed (plus anything else that changed, such as a scrollbar). What
+    /// was moved is reported by `TinySkiaFrame::damage()` so it is presented too. A frame that turns out to be a full one needs no shift and gets
+    /// none.
+    pub fn begin_frame_scrolled(
+        &mut self, damage: &[(f64, f64, f64, f64)], region: [i32; 4], dy: i32,
+    ) -> TinySkiaFrame {
+        let shared = self.shared.take().expect("skia: frame already in progress");
+        TinySkiaFrame::new_damaged(self.width, self.height, self.background_color, shared, Some(damage), Some((region, dy)))
             .expect("Pixmap creation failed — zero-sized window?")
     }
 
@@ -1673,11 +2080,35 @@ impl TinySkiaRenderer {
     pub fn trim_resources(&mut self) {
         if let Some(shared) = self.shared.as_mut() {
             shared.glyph_cache.clear();
+            shared.glyph_bytes = 0;
             shared.image_cache.clear();
         }
     }
 
     pub fn try_save_pipeline_cache(&self) {}
+}
+
+#[cfg(test)]
+mod byte_budget_cache_tests {
+    use super::*;
+
+    #[test]
+    fn it_evicts_the_least_recently_used_by_size_and_refuses_what_alone_is_too_big() {
+        let mut c = ByteBudgetCache::new(100);
+        c.put(1, vec![0; 40]);
+        c.put(2, vec![0; 40]);
+        assert_eq!((c.len(), c.bytes()), (2, 80));
+        assert!(c.get(&1).is_some()); // 1 is now more recent than 2
+        c.put(3, vec![0; 40]);         // 120 > 100: the least recent (2) goes
+        assert!(c.get(&2).is_none() && c.get(&1).is_some() && c.get(&3).is_some());
+        assert_eq!(c.bytes(), 80);
+        c.put(4, vec![0; 101]);        // bigger than the whole budget: not stored, nothing evicted
+        assert_eq!((c.len(), c.bytes()), (2, 80));
+        c.put(1, vec![0; 10]);         // replacing an entry swaps its size
+        assert_eq!(c.bytes(), 50);
+        c.clear();
+        assert_eq!((c.len(), c.bytes()), (0, 0));
+    }
 }
 
 #[cfg(test)]
@@ -1821,6 +2252,91 @@ mod transform_tests {
     }
 
     #[test]
+    fn a_box_outside_the_damage_can_be_skipped_before_it_is_built() {
+        let mut r = TinySkiaRenderer::new_cpu_only(64, 16);
+        let seed = r.begin_frame();
+        r.finish_frame_soft(seed, |_, _, _, _| {});
+        let frame = r.begin_frame_damaged(Some(&[(20.0, 0.0, 20.0, 16.0)]));
+        assert!(frame.is_outside_damage(0.0, 0.0, 10.0, 16.0));
+        assert!(frame.is_outside_damage(45.0, 0.0, 15.0, 16.0));
+        assert!(!frame.is_outside_damage(10.0, 0.0, 15.0, 16.0), "straddling the edge still draws");
+        assert!(!frame.is_outside_damage(25.0, 2.0, 4.0, 4.0));
+        drop(frame);
+        let mut r = TinySkiaRenderer::new_cpu_only(64, 16);
+        let full = r.begin_frame();
+        assert!(!full.is_outside_damage(0.0, 0.0, 10.0, 16.0), "a full frame draws everything");
+    }
+
+    /// A list drawn at scroll offset `off` inside the window region `[0, 8, 96, 64]`: striped rows with a circle and a line each, so edges and
+    /// anti-aliasing cross the rows' boundaries.
+    fn draw_list(frame: &mut TinySkiaFrame, off: i32) {
+        frame.push_layer(0.0, 8.0, 96.0, 64.0);
+        for i in 0..14i32 {
+            let y = 8.0 + (i * 13 - off) as f64;
+            let shade = (40 + i * 13) as u8;
+            frame.fill_rect(2.0, y, 80.0, 11.0, peniko::Color::from_rgba8(shade, 120, 255 - shade, 255));
+            frame.fill_circle(88.0, y + 5.5, 4.0, peniko::Color::from_rgba8(250, 200, shade, 255));
+            frame.stroke_line(4.0, y + 12.0, 70.0, y + 12.0, 1.5, peniko::Color::from_rgba8(255, 255, 255, 200));
+        }
+        frame.pop_layer();
+    }
+
+    fn pixels(r: &mut TinySkiaRenderer, f: TinySkiaFrame) -> (Vec<u8>, Option<Vec<(u32, u32, u32, u32)>>) {
+        let mut out = Vec::new();
+        let mut dmg = None;
+        r.finish_frame_soft(f, |px, _, _, d| { out = px.to_vec(); dmg = d.map(|d| d.to_vec()); });
+        (out, dmg)
+    }
+
+    /// The scroll blit: the last frame's rows are moved and only the rows that came into view are drawn. The result must be the pixels a full
+    /// render at the new offset gives (whole-pixel offsets), whichever way the list moves, apart from a unit of rounding on anti-aliased edges
+    /// that a clip edge cuts (a few bytes of 30,000).
+    #[test]
+    fn a_scrolled_frame_matches_a_full_render_to_within_rounding() {
+        let region = [0, 8, 96, 64];
+        for (from, to) in [(0, 9), (9, 22), (40, 31), (22, 0), (5, 6)] {
+            let dy = to - from;
+            // Last frame, at `from`.
+            let mut r = TinySkiaRenderer::new_cpu_only(96, 80);
+            let mut f = r.begin_frame();
+            draw_list(&mut f, from);
+            let _ = pixels(&mut r, f);
+
+            // This frame: shift, then draw only the exposed rows.
+            let strip = if dy > 0 { (0.0, (8 + 64 - dy) as f64, 96.0, dy as f64) } else { (0.0, 8.0, 96.0, (-dy) as f64) };
+            let mut f = r.begin_frame_scrolled(&[strip], region, dy);
+            draw_list(&mut f, to);
+            let (scrolled, damage) = pixels(&mut r, f);
+            let damage = damage.expect("a partial frame");
+            assert!(damage.contains(&(0, 8, 96, 64)), "the moved region is presented: {damage:?}");
+
+            // The same offset rendered whole.
+            let mut full = TinySkiaRenderer::new_cpu_only(96, 80);
+            let mut f = full.begin_frame();
+            draw_list(&mut f, to);
+            let (whole, _) = pixels(&mut full, f);
+            // A shape clipped by the layer's edge in this frame and not in the last (or the other way round) is rasterized through a mask the other
+            // way, so an anti-aliased edge pixel can differ by a unit; anything more would be a real error.
+            let worst = scrolled.iter().zip(&whole).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
+            let differing = scrolled.iter().zip(&whole).filter(|(a, b)| a != b).count();
+            assert!(worst <= 2 && differing <= 160, "scroll {from} -> {to}: worst channel difference {worst}, {differing} differing bytes");
+        }
+    }
+
+    #[test]
+    fn shifting_rows_clamps_to_the_pixmap_and_ignores_a_shift_that_moves_everything_out() {
+        let mut pm = tiny_skia::Pixmap::new(4, 4).unwrap();
+        for y in 0..4u32 { for x in 0..4u32 { pm.pixels_mut()[(y * 4 + x) as usize] = tiny_skia::PremultipliedColorU8::from_rgba(y as u8 * 10, 0, 0, 255).unwrap(); } }
+        assert_eq!(shift_rows(&mut pm, 0, 0, 4, 4, 4), None, "as many rows as the region has: nothing stays in view");
+        assert_eq!(shift_rows(&mut pm, 0, 0, 4, 4, 0), None);
+        assert_eq!(shift_rows(&mut pm, 9, 9, 4, 4, 1), None, "outside the pixmap");
+        assert_eq!(shift_rows(&mut pm, -2, 0, 4, 4, 1), Some((0, 0, 2, 4)), "clamped to the pixmap");
+        // Rows moved up by one: row 0 now holds what was row 1 (in the two columns that were moved).
+        assert_eq!(pm.pixel(0, 0).unwrap().red(), 10);
+        assert_eq!(pm.pixel(3, 0).unwrap().red(), 0, "a column outside the region is untouched");
+    }
+
+    #[test]
     fn partial_redraw_never_touches_pixels_outside_the_damage() {
         // The damage clip mask is built lazily; draws straddling the damage
         // edge must still be clipped to it (a fill, a stroke, and text-free
@@ -1894,6 +2410,52 @@ mod text_cost {
         assert_eq!(r.shared.as_ref().unwrap().glyph_cache.len(), cached);
     }
 
+    /// An emoji is drawn in its own colours, not in the text colour. Needs a system font with colour glyphs (Segoe UI Emoji, Apple Color
+    /// Emoji, Noto Color Emoji), so it checks nothing on a machine that has none.
+    #[test]
+    fn an_emoji_is_drawn_in_colour_not_in_the_text_colour() {
+        let mut ts = glyx_text::TextSystem::new();
+        let label = ts.label("\u{1F600}\u{2764}\u{FE0F}\u{1F34E}", 32.0);
+        let mut r = TinySkiaRenderer::new_cpu_only(160, 48);
+        let mut frame = r.begin_frame();
+        frame.draw_text(&label, 4.0, 4.0, WHITE);
+        // Pixels that are clearly not white or gray: red, yellow, green, ...
+        let colourful = frame.pixmap.pixels().iter().filter(|p| {
+            let (r, g, b) = (p.red() as i32, p.green() as i32, p.blue() as i32);
+            p.alpha() > 200 && (r.max(g).max(b) - r.min(g).min(b)) > 60
+        }).count();
+        let has_font = std::path::Path::new("C:/Windows/Fonts/seguiemj.ttf").exists()
+            || std::path::Path::new("/System/Library/Fonts/Apple Color Emoji.ttc").exists()
+            || std::path::Path::new("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf").exists();
+        if has_font && color_emoji_enabled() {
+            assert!(colourful > 100, "an emoji shows its own colours: {colourful} coloured pixels");
+        }
+        r.finish_frame_soft(frame, |_, _, _, _| {});
+        if has_font && color_emoji_enabled() {
+            let bytes = r.shared.as_ref().unwrap().glyph_bytes;
+            assert!(bytes > 0 && bytes <= GLYPH_CACHE_BUDGET_BYTES, "the cache is counted in bytes: {bytes}");
+        }
+    }
+
+    /// A red heart typed the usual way (U+2764 U+FE0F) is drawn as a red heart: it used to be a missing-glyph box in the text colour.
+    #[test]
+    fn a_heart_with_a_variation_selector_is_drawn_red() {
+        let has_font = std::path::Path::new("C:/Windows/Fonts/seguiemj.ttf").exists()
+            || std::path::Path::new("/System/Library/Fonts/Apple Color Emoji.ttc").exists()
+            || std::path::Path::new("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf").exists();
+        if !has_font || !color_emoji_enabled() { return; }
+        let mut ts = glyx_text::TextSystem::new();
+        let label = ts.label("\u{2764}\u{FE0F}", 32.0);
+        let mut r = TinySkiaRenderer::new_cpu_only(64, 48);
+        let mut frame = r.begin_frame();
+        frame.draw_text(&label, 4.0, 4.0, WHITE);
+        let red = frame.pixmap.pixels().iter().filter(|p| {
+            p.alpha() > 200 && p.red() as i32 > 150 && (p.red() as i32 - p.green() as i32) > 80 && (p.red() as i32 - p.blue() as i32) > 60
+        }).count();
+        r.finish_frame_soft(frame, |_, _, _, _| {});
+        assert!(red > 100, "the heart shows red: {red} red pixels");
+    }
+
     /// What drawing already-shaped text costs per call once its glyphs are
     /// cached: a chart redraws a couple of dozen axis labels on every frame.
     /// Prints the numbers; run with
@@ -1963,6 +2525,175 @@ mod canvas_cost {
 
     /// Prints what a frame of two chart canvases costs on the CPU renderer,
     /// with the whole window repainted and with only the charts' region.
+    /// A live frame shown at another size is scaled by the fast path to within a level or two of what the general shader makes of it.
+    #[test]
+    fn a_scaled_live_frame_matches_the_shader_closely() {
+        let (fw, fh) = (64u32, 40u32);
+        let data: Vec<u8> = (0..fw * fh).flat_map(|i| { let (x, y) = (i % fw, i / fw); [(x * 4) as u8, (y * 6) as u8, ((x + y) * 2) as u8, 255] }).collect();
+        let img = peniko::ImageData { data: peniko::Blob::from(data), format: peniko::ImageFormat::Rgba8, alpha_type: peniko::ImageAlphaType::Alpha, width: fw, height: fh };
+        let draw = |scale: (f64, f64), shader: bool| -> Vec<u8> {
+            let mut r = TinySkiaRenderer::new_cpu_only(140, 100);
+            let mut f = r.begin_frame();
+            f.push_layer(0.0, 0.0, 140.0, 100.0);
+            let tf = Affine::new([scale.0, 0.0, 0.0, scale.1, 5.0, 4.0]);
+            if shader {
+                // Force the general path with a transform that is not upright by a whisker.
+                let tf = Affine::new([scale.0, 1e-3, 0.0, scale.1, 5.0, 4.0]);
+                f.draw_frame_image(&img, tf);
+            } else {
+                f.draw_frame_image(&img, tf);
+            }
+            f.pop_layer();
+            let mut out = Vec::new();
+            r.finish_frame_soft(f, |p, _, _, _| out = p.to_vec());
+            out
+        };
+        for scale in [(0.5, 0.5), (0.75, 0.75), (1.5, 1.5), (0.6, 0.9)] {
+            let (fast, general) = (draw(scale, false), draw(scale, true));
+            let (dw, dh) = ((64.0 * scale.0).round() as usize, (40.0 * scale.1).round() as usize);
+            let mut worst = 0i32;
+            for y in 3..dh - 3 { for x in 3..dw - 3 {
+                let o = ((y + 4) * 140 + x + 5) * 4;
+                for c in 0..3 { worst = worst.max((i32::from(fast[o + c]) - i32::from(general[o + c])).abs()); }
+            } }
+            assert!(worst <= 6, "scale {scale:?}: worst difference {worst}");
+        }
+    }
+
+    /// A live frame at whole pixels is copied, and the copy is what the sampling path gives (here: the same pixels, clipped the same way).
+    #[test]
+    fn a_live_frame_at_whole_pixels_is_copied_exactly_and_respects_its_clip() {
+        let (fw, fh) = (24u32, 16u32);
+        let data: Vec<u8> = (0..fw * fh).flat_map(|i| [(i * 7 % 256) as u8, (i * 13 % 256) as u8, (i * 29 % 256) as u8, 255]).collect();
+        let img = peniko::ImageData { data: peniko::Blob::from(data.clone()), format: peniko::ImageFormat::Rgba8, alpha_type: peniko::ImageAlphaType::Alpha, width: fw, height: fh };
+        let mut r = TinySkiaRenderer::new_cpu_only(64, 48);
+        let mut f = r.begin_frame();
+        // Clipped to a smaller box on one side, and partly off the window on the other.
+        f.push_layer(0.0, 0.0, 64.0, 48.0);
+        f.draw_frame_image(&img, Affine::translate((10.0, 8.0)));
+        f.pop_layer();
+        let mut out = Vec::new();
+        r.finish_frame_soft(f, |p, _, _, _| out = p.to_vec());
+        for y in 0..fh as usize {
+            for x in 0..fw as usize {
+                let (ox, oy) = (x + 10, y + 8);
+                assert_eq!(&out[(oy * 64 + ox) * 4..(oy * 64 + ox) * 4 + 3], &data[(y * fw as usize + x) * 4..(y * fw as usize + x) * 4 + 3], "pixel {x},{y}");
+            }
+        }
+        // Outside the frame nothing was drawn.
+        assert_ne!(&out[(8 * 64 + 9) * 4..(8 * 64 + 9) * 4 + 3], &data[0..3]);
+    }
+
+    /// A live frame is drawn as it is; the loader's linear images are turned back to sRGB.
+    #[test]
+    fn a_live_video_frame_keeps_its_tones_and_a_loaded_image_is_converted_back_to_srgb() {
+        let draw = |alpha_type: peniko::ImageAlphaType, value: u8, live: bool| -> u8 {
+            let mut r = TinySkiaRenderer::new_cpu_only(40, 30);
+            let mut f = r.begin_frame();
+            let data: Vec<u8> = (0..40 * 30).flat_map(|_| [value, value, value, 255]).collect();
+            let img = peniko::ImageData { data: peniko::Blob::from(data), format: peniko::ImageFormat::Rgba8, alpha_type, width: 40, height: 30 };
+            if live { f.draw_frame_image(&img, Affine::IDENTITY); } else { f.draw_image_with_transform(&img, Affine::IDENTITY); }
+            let mut px = 0u8;
+            r.finish_frame_soft(f, |p, _, _, _| px = p[(15 * 40 + 20) * 4]);
+            px
+        };
+        let live = draw(peniko::ImageAlphaType::Alpha, 128, true);
+        assert!((i32::from(live) - 128).abs() <= 1, "a mid gray frame came out {live}");
+        // The same bytes as a loaded image mean linear light: 128 linear is 188 in sRGB.
+        let loaded = draw(peniko::ImageAlphaType::AlphaPremultiplied, 128, false);
+        assert!((i32::from(loaded) - 188).abs() <= 2, "a loaded image came out {loaded}");
+    }
+
+    /// What drawing one decoded video frame costs: a frame of `fw x fh` shown in a `dw x dh` rectangle of a 1280 x 800 window, as a live frame
+    /// (drawn as it is) and as a loaded image (converted first).
+    /// `cargo test --release -p glyx-renderer video_frame_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark: prints timings"]
+    fn video_frame_cost() {
+        use std::time::Instant;
+        let mut r = TinySkiaRenderer::new_cpu_only(1280, 800);
+        let seed = r.begin_frame();
+        r.finish_frame_soft(seed, |_, _, _, _| {});
+        for (fw, fh, dw, dh) in [(1280u32, 720u32, 1280.0, 720.0), (1920, 1080, 1280.0, 720.0), (3840, 2160, 1280.0, 720.0), (1920, 1080, 640.0, 360.0)] {
+            let data: Vec<u8> = (0..fw * fh).flat_map(|i| [(i % 251) as u8, (i % 241) as u8, (i % 239) as u8, 255]).collect();
+            let img = peniko::ImageData { data: peniko::Blob::from(data), format: peniko::ImageFormat::Rgba8, alpha_type: peniko::ImageAlphaType::Alpha, width: fw, height: fh };
+            let tf = Affine::new([dw / f64::from(fw), 0.0, 0.0, dh / f64::from(fh), 0.0, 0.0]);
+            for (label, live) in [("live frame", true), ("converted image", false)] {
+                let frames = 30;
+                let t0 = Instant::now();
+                for _ in 0..frames {
+                    let mut f = r.begin_frame();
+                    f.push_layer(0.0, 0.0, dw, dh);
+                    if live { f.draw_frame_image(&img, tf); } else { f.draw_image_with_transform(&img, tf); }
+                    f.pop_layer();
+                    r.finish_frame_soft(f, |_, _, _, _| {});
+                }
+                println!("{fw}x{fh} into {dw}x{dh}: {label:<16} {:6.2} ms", t0.elapsed().as_secs_f64() * 1000.0 / f64::from(frames));
+            }
+        }
+    }
+
+    #[test]
+    fn narrowing_a_mask_to_a_rect_matches_the_in_place_version() {
+        let mut parent = tiny_skia::Mask::new(300, 200).unwrap();
+        parent.fill_path(&rrect_path(20.0, 10.0, 240.0, 170.0, 30.0).unwrap(), tiny_skia::FillRule::Winding, true, tiny_skia::Transform::identity());
+        for (l, t, r, b) in [(10.0, 5.0, 110.5, 85.25), (200.0, 120.0, 400.0, 300.0), (-20.0, -20.0, 0.4, 0.6), (50.0, 50.0, 50.0, 90.0), (60.2, 70.2, 60.7, 70.9)] {
+            let mut want = parent.clone();
+            mask_intersect_rect(&mut want, l, t, r, b);
+            let got = mask_narrowed_copy(&parent, l, t, r, b).unwrap();
+            assert_eq!(want.data(), got.data(), "{l},{t},{r},{b}");
+        }
+    }
+
+    #[test]
+    fn narrowing_a_mask_matches_intersect_path() {
+        let mut parent = tiny_skia::Mask::new(300, 200).unwrap();
+        parent.fill_path(&rrect_path(20.0, 10.0, 240.0, 170.0, 30.0).unwrap(), tiny_skia::FillRule::Winding, true, tiny_skia::Transform::identity());
+        for (x, y, w, h, r) in [(10.0, 5.0, 100.0, 80.0, 12.0), (200.0, 120.0, 150.0, 120.0, 8.0), (-20.0, -20.0, 80.0, 60.0, 0.0), (400.0, 300.0, 10.0, 10.0, 2.0)] {
+            let path = rrect_path(x, y, w, h, r).unwrap();
+            let mut want = parent.clone();
+            want.intersect_path(&path, tiny_skia::FillRule::Winding, true, tiny_skia::Transform::identity());
+            let got = intersect_mask(&parent, &path, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity()).unwrap();
+            let worst = want.data().iter().zip(got.data()).map(|(a, b)| (i32::from(*a) - i32::from(*b)).abs()).max().unwrap();
+            assert!(worst <= 1, "{x},{y},{w},{h}: worst difference {worst}");
+        }
+    }
+
+    /// What a rounded clip costs on a full-size window: a mask the size of the window is made for each. 30 cards with rounded corners
+    /// (the usual shape of a dashboard) against the same 30 with square corners.
+    /// `cargo test --release -p glyx-renderer rounded_clip_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark: prints timings"]
+    fn rounded_clip_cost() {
+        use std::time::Instant;
+        let ink = peniko::Color::from_rgba8(129, 140, 248, 255);
+        for (w, h) in [(1280u32, 800u32), (1920, 1080)] {
+            let mut r = TinySkiaRenderer::new_cpu_only(w, h);
+            let seed = r.begin_frame();
+            r.finish_frame_soft(seed, |_, _, _, _| {});
+            let mut time = |label: &str, radius: f64, nested: bool| {
+                let frames = 60;
+                let t0 = Instant::now();
+                for _ in 0..frames {
+                    let mut f = r.begin_frame();
+                    if nested { f.push_rounded_layer(4.0, 4.0, f64::from(w) - 8.0, f64::from(h) - 8.0, 12.0); }
+                    for i in 0..30 {
+                        let (x, y) = (10.0 + f64::from(i % 5) * 240.0, 10.0 + f64::from(i / 5) * 120.0);
+                        if radius > 0.0 { f.push_rounded_layer(x, y, 220.0, 100.0, radius); } else { f.push_layer(x, y, 220.0, 100.0); }
+                        f.fill_rect(x, y, 220.0, 100.0, ink);
+                        f.pop_layer();
+                    }
+                    if nested { f.pop_layer(); }
+                    r.finish_frame_soft(f, |_, _, _, _| {});
+                }
+                println!("{w}x{h} {label:<34} {:6.2} ms", t0.elapsed().as_secs_f64() * 1000.0 / f64::from(frames));
+            };
+            time("30 square clips", 0.0, false);
+            time("30 rounded clips", 12.0, false);
+            time("30 rounded clips in a rounded clip", 12.0, true);
+        }
+    }
+
     /// `cargo test -p glyx-renderer canvas_cost -- --ignored --nocapture`
     #[test]
     #[ignore = "benchmark: prints timings"]

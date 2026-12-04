@@ -128,10 +128,11 @@ pub enum ShellEvent {
     MouseInput { window_handle: u32, button: u8, pressed: bool },
     /// Cursor moved to physical pixel position.
     CursorMoved { window_handle: u32, x: f64, y: f64 },
-    /// Vertical scroll (positive = scroll down).
+    /// Scroll by `delta_x` / `delta_y` pixels, in the web's convention (`WheelEvent.deltaX` / `deltaY`):
+    /// positive scrolls right / down, so the content moves left / up. See [`wheel_deltas`].
     /// `precise`: a touchpad / pixel-delta device, whose deltas are already
     /// smooth (a wheel's line notches are not).
-    Scroll { window_handle: u32, delta_y: f32, precise: bool },
+    Scroll { window_handle: u32, delta_x: f32, delta_y: f32, precise: bool },
     /// Window became occluded (hidden/minimised) or visible again.
     /// `occluded = true` means the window is no longer visible on screen.
     Occluded { window_handle: u32, occluded: bool },
@@ -243,6 +244,12 @@ pub struct ShellConfig {
     /// Optional explicit V8 heap cap in MB.  `None` = auto-calculated from bundle size.
     /// Controlled by `maxJsHeapMb` in `glyx.config.json`.
     pub max_js_heap_mb: Option<u32>,
+    /// Pin the shaped-label cache to this many entries (16 to 1,000,000). `None` = it sizes itself: it starts
+    /// small, grows while it thrashes (up to a memory budget) and shrinks when quiet.
+    /// Controlled by `labelCacheEntries` in `glyx.config.json` (the `GLYX_LABEL_CACHE` variable overrides it).
+    pub label_cache_entries: Option<u32>,
+    /// `canvasCacheMb`: the byte budget (in MB) of the pixel cache for canvases repainted unchanged; 0 turns it off.
+    pub canvas_cache_mb: Option<u32>,
     /// Upper bound on frames per second for continuous redraws (animation,
     /// video, drags). `None` = the monitor's refresh rate. Controlled by
     /// `window.maxFps` in `glyx.config.json`; e.g. 60 halves animation cost
@@ -291,12 +298,32 @@ impl Default for ShellConfig {
             background_color: [0x14, 0x14, 0x1A, 0xFF],
             render_mode:  RenderMode::Auto,
             max_js_heap_mb: None,
+            label_cache_entries: None,
+            canvas_cache_mb: None,
             max_fps: None,
             canvas_protocol: "binary".into(),
             canvas_buffer_kb: None,
             locales:         vec!["en".to_string()],
             splash_window:   None,
         }
+    }
+}
+
+/// `GLYX_STARTUP_TRACE=1`: print how long after the process reached `main` each startup phase finished (`[startup]  12.3 ms  what`), to
+/// see where a launch goes. Costs one atomic load per mark when off.
+///
+/// The marks are kept in memory and printed together when the mark that starts with `core: first frame rendered` arrives: printing as
+/// they happen costs about 12 ms each to a redirected stderr, which would be most of what it measures.
+pub fn startup_mark(what: &str) {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static MARKS: std::sync::Mutex<Vec<(f64, String)>> = std::sync::Mutex::new(Vec::new());
+    let t0 = *T0.get_or_init(std::time::Instant::now);
+    if !*ON.get_or_init(|| std::env::var_os("GLYX_STARTUP_TRACE").is_some()) { return; }
+    let Ok(mut marks) = MARKS.lock() else { return };
+    marks.push((t0.elapsed().as_secs_f64() * 1000.0, what.to_string()));
+    if what.starts_with("core: first frame rendered") {
+        for (ms, w) in marks.drain(..) { eprintln!("[startup] {ms:>7.1} ms  {w}"); }
     }
 }
 
@@ -309,9 +336,11 @@ pub fn run<F>(config: ShellConfig, handler: F) -> bool
 where
     F: FnMut(ShellEvent) + 'static,
 {
+    startup_mark("shell: run() entered");
     let event_loop = EventLoop::<GlyxUserEvent>::with_user_event()
         .build()
         .expect("Failed to create EventLoop");
+    startup_mark("shell: event loop built");
 
     let control_flow = if config.continuous {
         ControlFlow::Poll
@@ -345,6 +374,7 @@ where
         a11y_tx,
     };
 
+    startup_mark("shell: running the event loop");
     event_loop.run_app(&mut app).expect("Event loop error");
     app.restart_requested
 }
@@ -448,8 +478,10 @@ impl ShellApp {
         #[cfg(feature = "a11y")]
         let attrs = attrs.with_visible(false);
 
+        startup_mark("shell: creating the window");
         match event_loop.create_window(attrs) {
             Ok(w) => {
+                startup_mark("shell: window created");
                 let window = Arc::new(w);
                 self.windows.insert(window.id(), handle);
                 self.window_arcs.insert(handle, Arc::clone(&window));
@@ -471,6 +503,7 @@ impl ShellApp {
                     A11yUpdateFn(Arc::new(move |update| { let _ = tx.send((handle, update)); }))
                 };
 
+                startup_mark("shell: calling the handler with WindowReady");
                 (self.handler)(ShellEvent::WindowReady {
                     window_handle: handle,
                     window,
@@ -488,6 +521,7 @@ impl ApplicationHandler<GlyxUserEvent> for ShellApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         // Only create the main window on the first resume.
         if !self.windows.is_empty() { return; }
+        startup_mark("shell: resumed (first)");
 
         // Pre-init splash window: created (and shown) FIRST, before any of
         // the main window's GPU/backend/JS setup — see `ShellEvent::SplashWindowReady`'s
@@ -799,12 +833,8 @@ impl ApplicationHandler<GlyxUserEvent> for ShellApp {
             }
 
             WindowEvent::MouseWheel { delta, .. } => {
-                let precise = matches!(delta, MouseScrollDelta::PixelDelta(_));
-                let delta_y = match delta {
-                    MouseScrollDelta::LineDelta(_, y)   => y * 40.0,
-                    MouseScrollDelta::PixelDelta(pos)   => pos.y as f32,
-                };
-                (self.handler)(ShellEvent::Scroll { window_handle: handle, delta_y, precise });
+                let (delta_x, delta_y, precise) = wheel_deltas(&delta);
+                (self.handler)(ShellEvent::Scroll { window_handle: handle, delta_x, delta_y, precise });
                 if let Some(w) = self.window_arcs.get(&handle) {
                     w.request_redraw();
                 }
@@ -842,5 +872,48 @@ impl ApplicationHandler<GlyxUserEvent> for ShellApp {
 
             _ => {}
         }
+    }
+}
+
+/// Pixels a wheel notch ("line") scrolls.
+const WHEEL_LINE_PX: f32 = 40.0;
+
+/// winit's wheel delta as `(delta_x, delta_y, precise)` in the web's convention: positive scrolls right /
+/// down (the content moves left / up).
+///
+/// winit says the opposite: its positive values mean the *content* should move right / down, so the
+/// view scrolls left / up. Passing them through unchanged made every scroll view scroll the wrong way
+/// with a real wheel or touchpad (and made the charts' Ctrl+wheel zoom go the wrong way): the scroll
+/// handlers and the charts all expect the web's convention.
+fn wheel_deltas(delta: &MouseScrollDelta) -> (f32, f32, bool) {
+    match delta {
+        MouseScrollDelta::LineDelta(x, y) => (-x * WHEEL_LINE_PX, -y * WHEEL_LINE_PX, false),
+        MouseScrollDelta::PixelDelta(pos) => (-pos.x as f32, -pos.y as f32, true),
+    }
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::*;
+    use winit::dpi::PhysicalPosition;
+
+    #[test]
+    fn a_wheel_turned_toward_you_scrolls_down() {
+        // On Windows that is a negative winit line delta (the content should move up).
+        assert_eq!(wheel_deltas(&MouseScrollDelta::LineDelta(0.0, -1.0)), (0.0, 40.0, false));
+        assert_eq!(wheel_deltas(&MouseScrollDelta::LineDelta(0.0, 2.0)), (0.0, -80.0, false));
+    }
+
+    #[test]
+    fn a_wheel_tilted_right_scrolls_right() {
+        // winit's x is positive when the content should move right, so a view scrolling right is negative.
+        assert_eq!(wheel_deltas(&MouseScrollDelta::LineDelta(-1.0, 0.0)), (40.0, 0.0, false));
+    }
+
+    #[test]
+    fn a_touchpad_is_precise_and_follows_the_same_convention() {
+        // Fingers moving down drag the content down (positive for winit): the view scrolls up.
+        assert_eq!(wheel_deltas(&MouseScrollDelta::PixelDelta(PhysicalPosition::new(3.0, 12.0))), (-3.0, -12.0, true));
+        assert_eq!(wheel_deltas(&MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -5.0))), (0.0, 5.0, true));
     }
 }

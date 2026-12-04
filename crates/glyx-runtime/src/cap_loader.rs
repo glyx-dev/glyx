@@ -274,12 +274,40 @@ fn load_audio() -> Option<&'static AudioCap> {
     unsafe { try_load_dynamic::<AudioCap>("audio", "glyx_cap_audio", SYM_AUDIO) }
 }
 
-fn load_ai() -> Option<&'static AiCap> {
-    #[cfg(feature = "ai")]
-    { return Some(glyx_cap_ai::static_cap()); }
-    #[cfg(not(feature = "ai"))]
-    unsafe { try_load_dynamic::<AiCap>("ai", "glyx_cap_ai", SYM_AI) }
+/// Whether this CPU can run the `ai` module built with AVX2, FMA and F16C (candle's 4-bit kernels choose their SIMD when they are compiled,
+/// so `ai.generate` runs about 3x faster in that build: 0.38 to 0.13 s per token on an i7-8650U). Most x86-64 CPUs since 2013 can; some
+/// Pentium and Celeron parts have it switched off, which is why the module is shipped twice and chosen here, at run time.
+#[cfg(not(feature = "ai"))]
+fn cpu_runs_avx2_build() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    { std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") && std::is_x86_feature_detected!("f16c") }
+    #[cfg(not(target_arch = "x86_64"))]
+    { false }
 }
+
+fn load_ai() -> Option<&'static AiCap> {
+    // Asked for by every runtime and by the streaming command: the module is loaded (and its signature checked) once.
+    static AI: std::sync::OnceLock<Option<&'static AiCap>> = std::sync::OnceLock::new();
+    *AI.get_or_init(|| {
+        #[cfg(feature = "ai")]
+        { return Some(glyx_cap_ai::static_cap()); }
+        #[cfg(not(feature = "ai"))]
+        unsafe {
+            // The AVX2 build first when the CPU can run it and the file is there and verifies (`try_load_dynamic` says nothing when the file is
+            // missing, which is how an older release or a non-x86 platform lands on the plain module).
+            if cpu_runs_avx2_build() {
+                if let Some(cap) = try_load_dynamic::<AiCap>("ai", "glyx_cap_ai_avx2", SYM_AI) {
+                    return Some(cap);
+                }
+            }
+            try_load_dynamic::<AiCap>("ai", "glyx_cap_ai", SYM_AI)
+        }
+    })
+}
+
+/// The loaded `ai` module, for the streaming command (a build with `ai` compiled in reaches the model directly instead).
+#[cfg(not(feature = "ai"))]
+pub(crate) fn ai_cap() -> Option<&'static AiCap> { load_ai() }
 
 fn load_camera() -> Option<&'static CameraCap> {
     #[cfg(feature = "camera")]

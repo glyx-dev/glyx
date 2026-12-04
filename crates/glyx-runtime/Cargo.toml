@@ -1,6 +1,6 @@
 [package]
 name    = "glyx-runtime"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 
 [dependencies]
@@ -15,6 +15,8 @@ parking_lot    = { workspace = true }
 thiserror      = { workspace = true }
 anyhow         = { workspace = true }
 glyx-security = { path = "../glyx-security" }
+globset       = "0.4"
+glyx-settings = { path = "../glyx-settings", features = ["json"] }
 glyx-db       = { path = "../glyx-db" }
 glyx-tray     = { path = "../glyx-tray" }
 serde_json     = { workspace = true }
@@ -91,7 +93,7 @@ glyx-v8 = []
 embed-icu = []
 dev = ["websocket"]      # dev overlay, hot-reload, CDP inspector (needs WS transport)
 full     = ["audio", "gamepad", "canvas3d", "ai", "hid", "updater", "fetch", "websocket", "shell"]
-fetch     = ["dep:reqwest"]
+fetch     = ["dep:reqwest", "dep:futures-util"]
 websocket = ["dep:tokio-tungstenite", "dep:futures-util"]
 audio    = ["dep:rodio", "dep:glyx-cap-audio", "dep:symphonia"]
 gamepad  = ["dep:gilrs", "dep:glyx-cap-gamepad"]

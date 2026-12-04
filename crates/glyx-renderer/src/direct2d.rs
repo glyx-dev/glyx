@@ -53,7 +53,10 @@ fn to_d2d_color(c: peniko::Color) -> D2D1_COLOR_F {
 struct Direct2DFontCache {
     dwrite_factory: IDWriteFactory5,
     mem_loader:     IDWriteInMemoryFontFileLoader,
-    faces:          HashMap<(usize, u32), IDWriteFontFace>,
+    /// Each face with whether it has colour glyphs (an emoji font), asked of DirectWrite once.
+    faces:          HashMap<(usize, u32), (IDWriteFontFace, bool)>,
+    /// A variable font's face with axis values applied, by (font, index, the axes text's address): the text is a leaked constant per font id.
+    axis_faces:     HashMap<(usize, u32, usize), IDWriteFontFace>,
 }
 
 impl Direct2DFontCache {
@@ -63,7 +66,7 @@ impl Direct2DFontCache {
                 DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
             let mem_loader = dwrite_factory.CreateInMemoryFontFileLoader().ok()?;
             dwrite_factory.RegisterFontFileLoader(&mem_loader).ok()?;
-            Some(Self { dwrite_factory, mem_loader, faces: HashMap::new() })
+            Some(Self { dwrite_factory, mem_loader, faces: HashMap::new(), axis_faces: HashMap::new() })
         }
     }
 
@@ -71,10 +74,29 @@ impl Direct2DFontCache {
     /// TinySkia's `GlyphKey` already uses (`skia.rs`'s `data_ptr: usize`),
     /// valid because Parley/Vello's `FontData` blob is a stable,
     /// reference-counted allocation for the lifetime it's referenced.
-    fn get_or_create(&mut self, font_bytes: &[u8], font_index: u32) -> Option<IDWriteFontFace> {
+    /// The face for a variable font with `axes` applied (`"'wght' 650"`); `base` itself when the font has no axes or they cannot be set.
+    fn with_axes(&mut self, font_bytes: &[u8], font_index: u32, base: &IDWriteFontFace, axes: &'static str) -> IDWriteFontFace {
+        let key = (font_bytes.as_ptr() as usize, font_index, axes.as_ptr() as usize);
+        if let Some(f) = self.axis_faces.get(&key) { return f.clone(); }
+        let made = (|| unsafe {
+            let f5: IDWriteFontFace5 = base.cast().ok()?;
+            if !f5.HasVariations().as_bool() { return None; }
+            let values: Vec<DWRITE_FONT_AXIS_VALUE> = glyx_text::parse_axes(axes).into_iter()
+                .map(|(t, v)| DWRITE_FONT_AXIS_VALUE { axisTag: DWRITE_FONT_AXIS_TAG(u32::from_le_bytes(t)), value: v })
+                .collect();
+            if values.is_empty() { return None; }
+            let face5 = f5.GetFontResource().ok()?.CreateFontFace(DWRITE_FONT_SIMULATIONS_NONE, &values).ok()?;
+            face5.cast::<IDWriteFontFace>().ok()
+        })();
+        let face = made.unwrap_or_else(|| base.clone());
+        self.axis_faces.insert(key, face.clone());
+        face
+    }
+
+    fn get_or_create(&mut self, font_bytes: &[u8], font_index: u32) -> Option<(IDWriteFontFace, bool)> {
         let key = (font_bytes.as_ptr() as usize, font_index);
-        if let Some(face) = self.faces.get(&key) {
-            return Some(face.clone());
+        if let Some(entry) = self.faces.get(&key) {
+            return Some(entry.clone());
         }
         unsafe {
             let font_file = self
@@ -105,8 +127,9 @@ impl Direct2DFontCache {
                     DWRITE_FONT_SIMULATIONS_NONE,
                 ))
                 .ok()?;
-            self.faces.insert(key, face.clone());
-            Some(face)
+            let is_color = face.cast::<IDWriteFontFace2>().map(|f| f.IsColorFont().as_bool()).unwrap_or(false);
+            self.faces.insert(key, (face.clone(), is_color));
+            Some((face, is_color))
         }
     }
 }
@@ -173,7 +196,7 @@ impl Direct2DImageCache {
         if let Some(bmp) = self.bitmaps.get(&key) {
             return Some(bmp.clone());
         }
-        let bmp = Self::create(rt, image)?;
+        let bmp = Self::create(rt, image, false)?;
         self.bitmaps.insert(key, bmp.clone());
         Some(bmp)
     }
@@ -181,9 +204,13 @@ impl Direct2DImageCache {
     /// Build a bitmap for `image` without caching it — for live camera/video
     /// frames, each shown once. Caching those grew this (unbounded) map by one
     /// GPU bitmap per frame.
-    fn create(rt: &ID2D1RenderTarget, image: &peniko::ImageData) -> Option<ID2D1Bitmap> {
+    ///
+    /// `live` is a camera or video frame: straight-alpha RGBA the decoder made sRGB-encoded and opaque, which is used as it is (the loader's
+    /// images are linear, and the pass below turns those back to sRGB; run over a frame it lifted every tone).
+    fn create(rt: &ID2D1RenderTarget, image: &peniko::ImageData, live: bool) -> Option<ID2D1Bitmap> {
         let bytes = image.data.data();
         let rgba: Vec<u8> = match image.format {
+            peniko::ImageFormat::Rgba8 if live && image.alpha_type == peniko::ImageAlphaType::Alpha => bytes.to_vec(),
             peniko::ImageFormat::Bgra8 => {
                 let mut b = bytes.to_vec();
                 for px in b.chunks_exact_mut(4) { px.swap(0, 2); }
@@ -510,12 +537,54 @@ impl Direct2DFrame {
     /// `fill_path` with any brush. Linear gradients are native D2D brushes;
     /// other gradient kinds fall back to their first stop's colour.
     pub fn fill_path_with_brush(&mut self, pts: &[f32], brush: &peniko::Brush) {
+        let Some(geometry) = self.build_path_geometry(pts, true) else { return };
+        self.fill_geometry_with_brush(&geometry, brush);
+    }
+
+    /// Fill several closed polygons together (shapes with holes), with any brush.
+    pub fn fill_contours(&mut self, contours: &[Vec<f32>], brush: &peniko::Brush, even_odd: bool) {
+        unsafe {
+            let Ok(factory) = self.rt.GetFactory() else { return };
+            let factory: ID2D1Factory = factory;
+            let Ok(geometry) = factory.CreatePathGeometry() else { return };
+            let Ok(sink) = geometry.Open() else { return };
+            sink.SetFillMode(if even_odd { D2D1_FILL_MODE_ALTERNATE } else { D2D1_FILL_MODE_WINDING });
+            let mut any = false;
+            for c in contours.iter().filter(|c| c.len() >= 6) {
+                sink.BeginFigure(windows_numerics::Vector2 { X: c[0], Y: c[1] }, D2D1_FIGURE_BEGIN_FILLED);
+                for p in c[2..].chunks_exact(2) { sink.AddLine(windows_numerics::Vector2 { X: p[0], Y: p[1] }); }
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                any = true;
+            }
+            if sink.Close().is_err() || !any { return; }
+            self.fill_geometry_with_brush(&geometry, brush);
+        }
+    }
+
+    /// `draw_image_with_transform` at `alpha` opacity: drawn through a layer that carries the opacity.
+    pub fn draw_image_alpha(&mut self, image: &peniko::ImageData, transform: kurbo::Affine, alpha: f32) {
+        if alpha >= 1.0 { return self.draw_image_with_transform(image, transform); }
+        if image.width == 0 || image.height == 0 { return; }
+        let Some(bitmap) = self.image_cache.get_or_create(&self.rt, image) else { return };
+        let matrix = d2d_matrix(self.xf * transform);
+        let dest = D2D_RECT_F { left: 0.0, top: 0.0, right: image.width as f32, bottom: image.height as f32 };
+        unsafe {
+            self.rt.SetTransform(&matrix as *const _);
+            self.rt.DrawBitmap(&bitmap, Some(&dest as *const _), alpha.clamp(0.0, 1.0), D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            self.rt.SetTransform(&d2d_matrix(self.xf) as *const _);
+        }
+    }
+
+    fn fill_geometry_with_brush(&mut self, geometry: &ID2D1PathGeometry, brush: &peniko::Brush) {
         let grad = match brush {
-            peniko::Brush::Solid(c) => return self.fill_path(pts, *c),
+            peniko::Brush::Solid(c) => {
+                let Some(b) = self.solid_brush(*c) else { return };
+                unsafe { self.rt.FillGeometry(geometry, &b, None); }
+                return;
+            }
             peniko::Brush::Gradient(g) => g,
             _ => return,
         };
-        let Some(geometry) = self.build_path_geometry(pts, true) else { return };
         match &grad.kind {
             peniko::GradientKind::Linear(pos) => {
                 let Some(stops) = self.gradient_stops(grad) else { return };
@@ -524,12 +593,28 @@ impl Direct2DFrame {
                     endPoint:   windows_numerics::Vector2 { X: pos.end.x   as f32, Y: pos.end.y   as f32 },
                 };
                 let Ok(gb) = (unsafe { self.rt.CreateLinearGradientBrush(&props as *const _, None, &stops) }) else { return };
-                unsafe { self.rt.FillGeometry(&geometry, &gb, None); }
+                unsafe { self.rt.FillGeometry(geometry, &gb, None); }
+            }
+            // Two circles, as the canvas's `createRadialGradient`: Direct2D's radial brush has one radius (the outer
+            // circle's) and an origin offset for the inner centre, so an inner radius above zero is ignored.
+            peniko::GradientKind::Radial(pos) => {
+                let Some(stops) = self.gradient_stops(grad) else { return };
+                let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                    center: windows_numerics::Vector2 { X: pos.end_center.x as f32, Y: pos.end_center.y as f32 },
+                    gradientOriginOffset: windows_numerics::Vector2 {
+                        X: (pos.start_center.x - pos.end_center.x) as f32,
+                        Y: (pos.start_center.y - pos.end_center.y) as f32,
+                    },
+                    radiusX: pos.end_radius,
+                    radiusY: pos.end_radius,
+                };
+                let Ok(gb) = (unsafe { self.rt.CreateRadialGradientBrush(&props as *const _, None, &stops) }) else { return };
+                unsafe { self.rt.FillGeometry(geometry, &gb, None); }
             }
             _ => {
                 if let Some(first) = grad.stops.first() {
                     let Some(b) = self.solid_brush(first.color.to_alpha_color()) else { return };
-                    unsafe { self.rt.FillGeometry(&geometry, &b, None); }
+                    unsafe { self.rt.FillGeometry(geometry, &b, None); }
                 }
             }
         }
@@ -556,6 +641,9 @@ impl Direct2DFrame {
             Ok(b) => b,
             Err(_) => return,
         };
+        // For colour glyphs (emoji): the device context that can draw bitmap glyph runs. Only asked for when colour is on.
+        let color_emoji = crate::skia::color_emoji_enabled();
+        let dc4: Option<ID2D1DeviceContext4> = if color_emoji { self.rt.cast().ok() } else { None };
 
         for line in layout.inner.lines() {
             for item in line.items() {
@@ -568,7 +656,9 @@ impl Direct2DFrame {
 
                 let font_bytes = font.data.data();
                 let font_index = font.index;
-                let Some(face) = cache.get_or_create(font_bytes, font_index) else { continue };
+                let Some((mut face, is_color)) = cache.get_or_create(font_bytes, font_index) else { continue };
+                // A variable font drawn with axes (`fontVariationSettings`, a numeric weight): the face with those values applied.
+                if let Some(axes) = layout.variations { face = cache.with_axes(font_bytes, font_index, &face, axes); }
 
                 let mut pen_x = run_off;
                 let mut indices  = Vec::new();
@@ -601,6 +691,11 @@ impl Direct2DFrame {
                     bidiLevel: 0,
                 };
                 let baseline_origin = windows_numerics::Vector2 { X: (x + run_off) as f32, Y: (y + baseline) as f32 };
+                // A colour font (an emoji): its glyphs come as coloured layers or as bitmaps, each drawn in its own colours. Anything
+                // DirectWrite cannot split into colour pieces (and every ordinary font) is the plain run below.
+                if is_color && color_emoji && Self::draw_color_run(&self.rt, dc4.as_ref(), &cache.dwrite_factory, baseline_origin, &glyph_run, &brush) {
+                    continue;
+                }
                 unsafe {
                     self.rt.DrawGlyphRun(
                         baseline_origin,
@@ -610,6 +705,48 @@ impl Direct2DFrame {
                     );
                 }
             }
+        }
+    }
+
+    /// Draw one glyph run of a colour font in colour: layered colour glyphs (COLR) layer by layer, each in its palette colour (the text
+    /// brush where a layer uses the foreground), and embedded colour bitmaps (PNG, JPEG, TIFF, premultiplied BGRA) through the device
+    /// context. False when DirectWrite has no colour form of this run, so the caller draws it plainly.
+    fn draw_color_run(rt: &ID2D1RenderTarget, dc4: Option<&ID2D1DeviceContext4>, factory: &IDWriteFactory5,
+                      origin: windows_numerics::Vector2, run: &DWRITE_GLYPH_RUN, foreground: &ID2D1Brush) -> bool {
+        let formats = DWRITE_GLYPH_IMAGE_FORMATS_COLR
+            | DWRITE_GLYPH_IMAGE_FORMATS_PNG
+            | DWRITE_GLYPH_IMAGE_FORMATS_JPEG
+            | DWRITE_GLYPH_IMAGE_FORMATS_TIFF
+            | DWRITE_GLYPH_IMAGE_FORMATS_PREMULTIPLIED_B8G8R8A8;
+        unsafe {
+            let Ok(layers) = factory.TranslateColorGlyphRun(origin, run, None, formats, DWRITE_MEASURING_MODE_NATURAL, None, 0) else {
+                return false;
+            };
+            let mut drew = false;
+            while layers.MoveNext().map(|b| b.as_bool()).unwrap_or(false) {
+                let Ok(current) = layers.GetCurrentRun() else { break };
+                if current.is_null() { break; }
+                let cur = &*current;
+                let layer_origin = windows_numerics::Vector2 { X: cur.Base.baselineOriginX, Y: cur.Base.baselineOriginY };
+                let bitmap_formats = DWRITE_GLYPH_IMAGE_FORMATS_PNG | DWRITE_GLYPH_IMAGE_FORMATS_JPEG
+                    | DWRITE_GLYPH_IMAGE_FORMATS_TIFF | DWRITE_GLYPH_IMAGE_FORMATS_PREMULTIPLIED_B8G8R8A8;
+                if (cur.glyphImageFormat & bitmap_formats).0 != 0 {
+                    if let Some(dc) = dc4 {
+                        dc.DrawColorBitmapGlyphRun(cur.glyphImageFormat, layer_origin, &cur.Base.glyphRun,
+                            cur.measuringMode, D2D1_COLOR_BITMAP_GLYPH_SNAP_OPTION_DEFAULT);
+                        drew = true;
+                    }
+                    continue;
+                }
+                // A layer: its palette colour, or the text colour when the font says "foreground" (palette index 0xFFFF).
+                if cur.Base.paletteIndex == 0xFFFF {
+                    rt.DrawGlyphRun(layer_origin, &cur.Base.glyphRun, foreground, cur.measuringMode);
+                } else if let Ok(layer_brush) = rt.CreateSolidColorBrush(&cur.Base.runColor as *const _ as *const D2D1_COLOR_F, None) {
+                    rt.DrawGlyphRun(layer_origin, &cur.Base.glyphRun, &layer_brush, cur.measuringMode);
+                }
+                drew = true;
+            }
+            drew
         }
     }
 
@@ -685,7 +822,7 @@ impl Direct2DFrame {
     /// bitmap is built for this draw and dropped, not cached.
     pub fn draw_frame_image(&mut self, image: &peniko::ImageData, transform: kurbo::Affine) {
         if image.width == 0 || image.height == 0 { return; }
-        let Some(bitmap) = Direct2DImageCache::create(&self.rt, image) else { return };
+        let Some(bitmap) = Direct2DImageCache::create(&self.rt, image, true) else { return };
         self.draw_bitmap_transformed(&bitmap, image, transform);
     }
 
@@ -746,6 +883,44 @@ impl Direct2DFrame {
 
     pub fn push_layer(&mut self, x: f64, y: f64, w: f64, h: f64) {
         self.push_layer_impl(x, y, w, h, 0.0, 1.0);
+    }
+
+    /// Clip to closed polygons (see `AnyFrame::push_clip_contours`): a layer with a geometric mask.
+    pub fn push_clip_contours(&mut self, contours: &[Vec<f32>], even_odd: bool) {
+        let geometry: Option<ID2D1Geometry> = unsafe {
+            (|| {
+                let factory: ID2D1Factory = self.rt.GetFactory().ok()?;
+                let geometry = factory.CreatePathGeometry().ok()?;
+                let sink = geometry.Open().ok()?;
+                sink.SetFillMode(if even_odd { D2D1_FILL_MODE_ALTERNATE } else { D2D1_FILL_MODE_WINDING });
+                let mut any = false;
+                for c in contours.iter().filter(|c| c.len() >= 6) {
+                    sink.BeginFigure(windows_numerics::Vector2 { X: c[0], Y: c[1] }, D2D1_FIGURE_BEGIN_FILLED);
+                    for p in c[2..].chunks_exact(2) { sink.AddLine(windows_numerics::Vector2 { X: p[0], Y: p[1] }); }
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    any = true;
+                }
+                sink.Close().ok()?;
+                if !any { return None; }
+                geometry.cast::<ID2D1Geometry>().ok()
+            })()
+        };
+        let Some(geometry) = geometry else {
+            // Nothing to show through: clip everything away (and keep the layers balanced).
+            return self.push_layer_impl(0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+        };
+        let big = D2D_RECT_F { left: -1.0e6, top: -1.0e6, right: 1.0e6, bottom: 1.0e6 };
+        let identity = windows_numerics::Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 };
+        let params = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: big,
+            geometricMask: std::mem::ManuallyDrop::new(Some(geometry)),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: identity,
+            opacity: 1.0,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        unsafe { self.ctx.PushLayer(&params as *const _, None); }
     }
 
     pub fn push_rounded_layer(&mut self, x: f64, y: f64, w: f64, h: f64, radius: f64) {

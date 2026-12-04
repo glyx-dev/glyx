@@ -144,6 +144,61 @@ mod menubar_api;
 pub use glyx_tray::set_app_icon;
 pub mod bindings;
 pub mod print;
+mod ai_stream;
+pub mod update_guard;
+mod streams;
+mod walk;
+
+// ── Which window is calling a backend command ─────────────────────────────────
+//
+// A backend command is a plain `Fn(String) -> Future` with no idea who called it. Anything a command opens that belongs to a window
+// (a file stream, say) has to be closed when that window closes, so the dispatchers run each command's future inside
+// `as_window(window, ..)` and the command asks `current_window()`.
+
+tokio::task_local! {
+    static CURRENT_WINDOW: u32;
+}
+
+/// Run `fut` as work done for window `window`: inside it, [`current_window`] is `Some(window)`.
+pub(crate) fn as_window<F: std::future::Future>(window: u32, fut: F) -> impl std::future::Future<Output = F::Output> {
+    CURRENT_WINDOW.scope(window, fut)
+}
+
+/// The window whose call this backend command is serving, if it was dispatched through [`as_window`].
+pub(crate) fn current_window() -> Option<u32> {
+    CURRENT_WINDOW.try_with(|w| *w).ok()
+}
+
+#[cfg(feature = "quickjs")]
+thread_local! {
+    /// The window of the QuickJS runtime that is making a backend call right now (QuickJS runs on the window's own thread, and the call is
+    /// synchronous up to the point where the command's future is spawned, so a thread-local is enough to carry it there).
+    static CALLER_WINDOW: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Run `f` (a synchronous backend call from window `window`'s QuickJS runtime) with [`caller_window`] set.
+#[cfg(feature = "quickjs")]
+pub(crate) fn with_caller_window<R>(window: u32, f: impl FnOnce() -> R) -> R {
+    struct Restore(u32);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CALLER_WINDOW.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(CALLER_WINDOW.with(|c| c.replace(window)));
+    f()
+}
+
+#[cfg(feature = "quickjs")]
+pub(crate) fn caller_window() -> u32 {
+    CALLER_WINDOW.with(|c| c.get())
+}
+
+/// Close the file streams a window opened and left open (when the window closes, or its JavaScript is reloaded). A reader's file is
+/// released; a writer's queued chunks are still written, in the background. Returns how many were open.
+pub fn close_window_streams(window: u32) -> usize {
+    streams::close_window_global(window)
+}
 pub mod cap_loader;
 #[cfg(feature = "v8")]
 pub mod runtime;
@@ -164,6 +219,8 @@ pub mod profiler;
 pub mod icu;
 #[cfg(feature = "quickjs")]
 pub mod quickjs_runtime;
+#[cfg(feature = "quickjs")]
+mod quickjs_json;
 #[cfg(feature = "quickjs")]
 mod quickjs_props;
 #[cfg(feature = "quickjs")]
@@ -226,6 +283,144 @@ pub use glyx_cap_abi::CapSet;
 #[cfg(feature = "v8")]
 pub(crate) type Scope<'s, 'i> = v8::PinScope<'s, 'i, v8::Context>;
 
+// ── Benchmark of the two backend-call paths (run by hand, see the tests that use it) ──────────────
+
+/// The plugin used by the backend-call benchmarks: it returns its argument.
+#[cfg(test)]
+pub(crate) const BENCH_PLUGIN_JS: &str =
+    "globalThis.__glyx_plugin_bench = { echo: async function(a) { return a; } };";
+
+/// Calls the plugin `n` times through the old path (stringify, call, parse the result, as the JS
+/// wrapper did before `__glyx_backend_call2`) or the new one (the value itself), with `mk(i)` as the
+/// argument. `globalThis.__done` counts the calls that have finished.
+#[cfg(test)]
+pub(crate) fn bench_script(new_path: bool, n: u32, large: bool, command: &str, rust: bool) -> String {
+    let call = if new_path && rust {
+        // what the wrapper's `_parseRaw` does: QuickJS hands an object / array result over already parsed
+        "(name, a) => __glyx_backend_call2(name, a).then(raw => typeof raw === 'string' ? JSON.parse(raw) : raw)"
+    } else if new_path {
+        "(name, a) => __glyx_backend_call2(name, a)"
+    } else {
+        "(name, a) => __glyx_backend_call(name, JSON.stringify(a)).then(raw => { try { return JSON.parse(raw); } catch (e) { return raw; } })"
+    };
+    let mk = if large {
+        "(i) => Array.from({ length: 1000 }, (_, k) => ({ id: k + i, name: 'item ' + k, tags: ['a', 'b'], ok: true }))"
+    } else {
+        "(i) => ({ id: i, title: 'hello', done: false })"
+    };
+    format!(
+        "globalThis.__done = 0; (() => {{ const call = {call}; const mk = {mk}; \
+         for (let i = 0; i < {n}; i++) {{ call('{command}', mk(i)).then(() => {{ __done++; }}); }} }})();"
+    )
+}
+
+// ── Binary command results ─────────────────────────────────────────────────────
+//
+// A promise is settled from a completion queue whose entries carry `Result<String, String>`. A binary
+// command's result is bytes, so its completion carries a marker plus an id instead, the bytes wait in
+// this table, and the engine's settle step swaps them for an `ArrayBuffer`.
+
+/// Starts the `Ok` string of a completion whose value is bytes in the side table (a NUL first, so no
+/// ordinary command result can start with it by accident).
+pub(crate) const BINARY_RESULT_MARKER: &str = "\u{0}glyx:bytes:";
+
+fn binary_results() -> &'static parking_lot::Mutex<std::collections::HashMap<u64, Vec<u8>>> {
+    static TABLE: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashMap<u64, Vec<u8>>>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Run a binary command and turn its answer into a completion value: the marker and the id of the
+/// bytes it parked in the side table, or the error message.
+pub(crate) async fn run_binary_command(f: BinaryCommandFn, input: Vec<u8>) -> Result<String, String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let bytes = f(input).await?;
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    binary_results().lock().insert(id, bytes);
+    Ok(format!("{BINARY_RESULT_MARKER}{id}"))
+}
+
+/// If `completion` is a binary marker, the bytes it stands for (taken out of the side table).
+pub(crate) fn take_binary_result(completion: &str) -> Option<Option<Vec<u8>>> {
+    let id: u64 = completion.strip_prefix(BINARY_RESULT_MARKER)?.parse().ok()?;
+    Some(binary_results().lock().remove(&id))
+}
+
+#[cfg(test)]
+mod binary_result_tests {
+    use super::*;
+
+    #[test]
+    fn a_binary_result_goes_through_the_side_table_exactly_once() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let f: BinaryCommandFn = std::sync::Arc::new(|v| Box::pin(async move { Ok(v.into_iter().rev().collect()) }));
+        let completion = rt.block_on(run_binary_command(f, vec![1, 2, 3])).unwrap();
+        assert!(completion.starts_with(BINARY_RESULT_MARKER));
+        assert_eq!(take_binary_result(&completion), Some(Some(vec![3, 2, 1])));
+        assert_eq!(take_binary_result(&completion), Some(None), "taken: a second look finds nothing");
+    }
+
+    #[test]
+    fn an_ordinary_result_is_not_mistaken_for_bytes() {
+        assert_eq!(take_binary_result("{\"a\":1}"), None);
+        assert_eq!(take_binary_result(""), None);
+    }
+
+    #[test]
+    fn a_failing_binary_command_returns_its_error() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let f: BinaryCommandFn = std::sync::Arc::new(|_| Box::pin(async { Err("no good".to_string()) }));
+        assert_eq!(rt.block_on(run_binary_command(f, vec![])), Err("no good".to_string()));
+    }
+
+    #[test]
+    fn add_bytes_registers_a_binary_command_whose_json_handler_only_rejects() {
+        let mut b = BackendRegistryBuilder::new();
+        b.add_bytes("rev", |v| async move { Ok(v) });
+        b.add("plain", |a| async move { Ok(a) });
+        let reg = b.build();
+        assert!(reg["rev"].binary.is_some());
+        assert!(reg["plain"].binary.is_none());
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let err = rt.block_on((reg["rev"].handler)("{}".to_string())).unwrap_err();
+        assert!(err.contains("binary command"), "{err}");
+    }
+}
+
+// ── fs.watch events ───────────────────────────────────────────────────────────
+
+/// One `fs.watch` event as JSON: `{"id":1,"path":"...","type":"modify"}`. The path goes through a real
+/// JSON encoder: a file name can hold quotes, backslashes, newlines and other control characters, and
+/// escaping only `\` and `"` produced invalid JSON for those (the JS side then dropped the event).
+pub(crate) fn fs_watch_event_json(id: u32, path: &str, kind: &str) -> String {
+    let path = serde_json::to_string(path).unwrap_or_else(|_| "\"\"".to_string());
+    let kind = serde_json::to_string(kind).unwrap_or_else(|_| "\"\"".to_string());
+    format!(r#"{{"id":{id},"path":{path},"type":{kind}}}"#)
+}
+
+#[cfg(test)]
+mod fs_watch_event_tests {
+    use super::fs_watch_event_json;
+
+    #[test]
+    fn an_event_is_valid_json_whatever_the_file_name_holds() {
+        for path in [
+            "C:\\Users\\me\\notes.txt",
+            "say \"hi\".txt",
+            "line one\nline two",
+            "tab\there",
+            "bell\u{7}and\u{1b}escape",
+            "ünïcode — 日本語.md",
+            "",
+        ] {
+            let json = fs_watch_event_json(7, path, "modify");
+            let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{path:?}: {e}: {json}"));
+            assert_eq!(v["id"], 7);
+            assert_eq!(v["path"], path);
+            assert_eq!(v["type"], "modify");
+        }
+    }
+}
+
 // ── JS plugin type ────────────────────────────────────────────────────────────
 
 /// A bundled JS plugin ready to be evaluated in the V8 context.
@@ -264,15 +459,29 @@ pub type BackendCommandFn = std::sync::Arc<
         + Sync,
 >;
 
+/// The handler of a binary command (`add_bytes`): the argument bytes in, the result bytes out, with
+/// no JSON on either side. Reaches JS as an `ArrayBuffer`.
+pub type BinaryCommandFn = std::sync::Arc<
+    dyn Fn(Vec<u8>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// A registered command's handler plus the capability names (if any) a
 /// caller's app must have declared in `glyx.config.json` to invoke it.
 /// Native `GlyxExtension` commands have no capability enforcement built in
 /// otherwise — unlike JS plugins, which get a load-time capability-subset
 /// check — so `add_gated` exists specifically to let an extension opt a
 /// command into the same named-capability model.
+///
+/// `binary` is set for a command registered with `add_bytes`/`add_bytes_gated`, which takes and
+/// returns raw bytes instead of JSON; its `handler` is then only a stub that rejects.
 pub struct RegisteredCommand {
     pub capabilities: Vec<String>,
     pub handler: BackendCommandFn,
+    /// Set for a command registered with `add_bytes`: it takes and returns raw bytes, and `handler`
+    /// is a stub that only rejects (a JSON caller reached a binary command).
+    pub binary: Option<BinaryCommandFn>,
 }
 
 /// Immutable registry of named backend commands. Built once at startup from the
@@ -310,6 +519,47 @@ impl BackendRegistryBuilder {
         self.commands.insert(name.into(), RegisteredCommand {
             capabilities: capabilities.iter().map(|s| s.to_string()).collect(),
             handler: std::sync::Arc::new(move |args| Box::pin(f(args))),
+            binary: None,
+        });
+    }
+
+    /// Register a **binary** command: it receives the bytes of an `ArrayBuffer` or typed array and
+    /// returns bytes, which reach JS as an `ArrayBuffer`. No JSON on either side, so bulk data (pixels,
+    /// audio, tables of numbers) crosses as a copy instead of as text.
+    ///
+    /// ```ignore
+    /// cmds.add_bytes("invert", |mut pixels: Vec<u8>| async move {
+    ///     for p in pixels.iter_mut() { *p = 255 - *p; }
+    ///     Ok(pixels)
+    /// });
+    /// // JS: const out = await backend.invert(new Uint8Array(pixels));   // out is an ArrayBuffer
+    /// ```
+    ///
+    /// Call it from JS with an `ArrayBuffer` or any typed array / `DataView` (only the bytes the view
+    /// covers are sent); anything else rejects. Only the `__glyx_backend_call2` path can reach it.
+    pub fn add_bytes<F, Fut>(&mut self, name: impl Into<String>, f: F)
+    where
+        F:   Fn(Vec<u8>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<Vec<u8>, String>> + Send + 'static,
+    {
+        self.add_bytes_gated(name, &[], f);
+    }
+
+    /// `add_bytes` that also requires the named capabilities, like `add_gated`.
+    pub fn add_bytes_gated<F, Fut>(&mut self, name: impl Into<String>, capabilities: &[&str], f: F)
+    where
+        F:   Fn(Vec<u8>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<Vec<u8>, String>> + Send + 'static,
+    {
+        let name = name.into();
+        let stub_name = name.clone();
+        self.commands.insert(name, RegisteredCommand {
+            capabilities: capabilities.iter().map(|s| s.to_string()).collect(),
+            handler: std::sync::Arc::new(move |_| {
+                let n = stub_name.clone();
+                Box::pin(async move { Err(format!("backend.{n} is a binary command: call it with an ArrayBuffer or a typed array")) })
+            }),
+            binary: Some(std::sync::Arc::new(move |bytes| Box::pin(f(bytes)))),
         });
     }
 
@@ -347,6 +597,7 @@ mod backend_registry_tests {
         builder.build().get("test").map(|c| RegisteredCommand {
             capabilities: c.capabilities.clone(),
             handler: c.handler.clone(),
+            binary: c.binary.clone(),
         }).unwrap()
     }
 
@@ -383,6 +634,13 @@ mod backend_registry_tests {
 /// Collect commands from all extensions and build a single shared registry.
 pub fn build_backend_registry(extensions: &[Box<dyn GlyxExtension>]) -> BackendRegistry {
     let mut builder = BackendRegistryBuilder::new();
+    // Built in: file streams (`glyx_stream.*`), which the `fs` stream API in JavaScript calls.
+    streams::register(&mut builder);
+    // The AI models unload themselves when idle (`ai.idleUnloadSecs`). The unloading thread lives in `glyx-ai`, also when it is loaded as a
+    // separate module, so the value travels in the environment variable that setting reads from.
+    if std::env::var_os("GLYX_AI_IDLE_UNLOAD_SECS").is_none() {
+        std::env::set_var("GLYX_AI_IDLE_UNLOAD_SECS", glyx_settings::global().int("ai.idleUnloadSecs").to_string());
+    }
     for ext in extensions {
         ext.register_commands(&mut builder);
     }

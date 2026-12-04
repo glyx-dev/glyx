@@ -403,8 +403,49 @@ impl V8Runtime {
 
     // ── Script execution ──────────────────────────────────────────────────────
 
+    /// Compiles `source` as `eval` would and returns V8's code cache for it, which `eval_with_cache` hands back so a launch skips parsing and
+    /// compiling it. Made with the very runner the app is embedded in (`glyx-runner --glyx-compile-js`): V8 only accepts a cache from the same
+    /// build and flags, and falls back to compiling the source when it does not.
+    ///
+    /// `snapshot` is the V8 snapshot the app runs on, when it has one: V8 checks a code cache against the read-only data it was made with, so
+    /// one made in a plain isolate is rejected by an isolate restored from a custom snapshot.
+    pub fn compile_to_code_cache(source: &str, snapshot: Option<&[u8]>) -> Result<Vec<u8>, String> {
+        crate::init_v8();
+        let mut isolate = v8::Isolate::new(glyx_create_params(snapshot.filter(|s| !s.is_empty()).map(|s| s.to_vec()), 64));
+        v8::scope!(let scope, &mut isolate);
+        let context = v8::Context::new(&scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let code = v8::String::new(scope, source).ok_or("could not create the source string")?;
+        // The same origin `eval` uses: it is part of what V8 checks the cache against.
+        let name = source.trim_end().rsplit_once('\n')
+            .map_or(source.trim_end(), |(_, last)| last)
+            .strip_prefix("//# sourceURL=").unwrap_or("app.js");
+        let resource_name: v8::Local<v8::Value> = v8::String::new(scope, name).ok_or("bad script name")?.into();
+        let source_map_url: v8::Local<v8::Value> = v8::String::new(scope, "").ok_or("bad map url")?.into();
+        let origin = v8::ScriptOrigin::new(scope, resource_name, 0, 0, false, -1, Some(source_map_url), false, false, false, None);
+        let mut src = v8::script_compiler::Source::new(code, Some(&origin));
+        let unbound = v8::script_compiler::compile_unbound_script(
+            scope, &mut src,
+            v8::script_compiler::CompileOptions::NoCompileOptions,
+            v8::script_compiler::NoCacheReason::NoReason,
+        ).ok_or("compile error")?;
+        let cache = unbound.create_code_cache().ok_or("V8 could not make a code cache for this script")?;
+        Ok(cache.to_vec())
+    }
+
     pub fn eval(&mut self, source: &str) -> Result<String, RuntimeError> {
+        self.eval_with_cache(source, None)
+    }
+
+    /// `eval`, compiling from V8's code cache for `source` when one is given (made by `compile_to_code_cache` in the same V8 build with the
+    /// same flags). A cache V8 does not accept (another V8 version or flag set, a damaged blob) costs nothing but the usual compile: V8 reports
+    /// it as rejected and compiles the source, so the script still runs.
+    pub fn eval_with_cache(&mut self, source: &str, cache: Option<&[u8]>) -> Result<String, RuntimeError> {
         let _entered = self.enter();
+        // Timing for `GLYX_STARTUP_TRACE=1`, for the app's own (large) script only.
+        let trace = std::env::var_os("GLYX_STARTUP_TRACE").is_some() && source.len() > 100_000;
+        let t_start = std::time::Instant::now();
+        let t_compiled: std::time::Instant;
         // All V8 handle-scope work is in a nested block so every borrow of
         // `self.isolate` is released before `low_memory_notification()` runs.
         let result = {
@@ -416,7 +457,7 @@ impl V8Runtime {
             v8::tc_scope!(let try_catch, scope);
 
             // Set a script origin so V8 labels stack frames as "app.js" instead
-            // of "vm".  With --source-map=inline in bun and --enable_source_maps
+            // of "vm".  With the bundler's source map and --enable_source_maps
             // in V8 (dev builds), positions are automatically translated back to
             // the original .jsx/.tsx source file and line.
             // A trailing `//# sourceURL=` names the script instead (DevTools
@@ -438,15 +479,32 @@ impl V8Runtime {
                 None,
             );
 
-            let script = v8::Script::compile(try_catch, code, Some(&origin))
-                .ok_or_else(|| {
-                    let exc = try_catch.exception().unwrap();
-                    let msg = exc
-                        .to_string(try_catch)
-                        .map(|s| s.to_rust_string_lossy(try_catch.as_ref()))
+            macro_rules! compile_error {
+                ($tc:expr) => {{
+                    let msg = $tc.exception()
+                        .and_then(|exc| exc.to_string($tc))
+                        .map(|s| s.to_rust_string_lossy($tc.as_ref()))
                         .unwrap_or_else(|| "Compile error".into());
                     RuntimeError::CompileError(msg)
-                })?;
+                }};
+            }
+            let script = match cache {
+                None => v8::Script::compile(try_catch, code, Some(&origin)).ok_or_else(|| compile_error!(try_catch))?,
+                Some(bytes) => {
+                    let mut src = v8::script_compiler::Source::new_with_cached_data(
+                        code, Some(&origin), v8::script_compiler::CachedData::new(bytes));
+                    let unbound = v8::script_compiler::compile_unbound_script(
+                        try_catch, &mut src,
+                        v8::script_compiler::CompileOptions::ConsumeCodeCache,
+                        v8::script_compiler::NoCacheReason::NoReason,
+                    ).ok_or_else(|| compile_error!(try_catch))?;
+                    if src.get_cached_data().map_or(false, |c| c.rejected()) {
+                        log::warn!("V8 rejected the app's code cache; compiled the source instead.");
+                    }
+                    unbound.bind_to_current_context(try_catch)
+                }
+            };
+            t_compiled = std::time::Instant::now();
 
             match script.run(try_catch) {
                 Some(val) => {
@@ -477,9 +535,17 @@ impl V8Runtime {
                 }
             }
         };
+        let t_ran = std::time::Instant::now();
         // Release parse-time garbage (AST nodes, bytecode, temp strings).
         // Notify on both success and error -- V8 trims what it can regardless.
         self.isolate.low_memory_notification();
+        if trace {
+            let ms = |a: std::time::Instant, b: std::time::Instant| b.duration_since(a).as_secs_f64() * 1000.0;
+            let now = std::time::Instant::now();
+            eprintln!("[startup]           V8 eval of {} KB ({}): compile {:.1} ms, run {:.1} ms, low-memory GC {:.1} ms",
+                source.len() / 1024, if cache.is_some() { "with code cache" } else { "from source" },
+                ms(t_start, t_compiled), ms(t_compiled, t_ran), ms(t_ran, now));
+        }
         result
     }
 
@@ -578,6 +644,19 @@ impl V8Runtime {
             let resolver = v8::Local::new(&scope, &resolver_global);
 
             match result {
+                // A binary command's answer: swap the marker for an ArrayBuffer of its bytes.
+                Ok(content) if content.starts_with(crate::BINARY_RESULT_MARKER) => match crate::take_binary_result(&content).flatten() {
+                    Some(bytes) => {
+                        let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+                        let buffer = v8::ArrayBuffer::with_backing_store(&scope, &store);
+                        resolver.resolve(&scope, buffer.into());
+                    }
+                    None => {
+                        let msg = v8::String::new(&scope, "binary result lost").unwrap();
+                        let exc = v8::Exception::error(&scope, msg);
+                        resolver.reject(&scope, exc);
+                    }
+                },
                 Ok(content) => {
                     let s = v8::String::new(&scope, &content)
                         .unwrap_or_else(|| v8::String::empty(&scope));
@@ -749,6 +828,10 @@ impl JsRuntime for V8Runtime {
         self.eval(source)
     }
 
+    fn eval_precompiled(&mut self, compiled: &[u8], source: &str) -> Option<Result<(), RuntimeError>> {
+        Some(self.eval_with_cache(source, Some(compiled)).map(|_| ()))
+    }
+
     fn init_canvas_buffers(&mut self, protocol: &str, buffer_kb: usize) {
         self.init_canvas_buffers(protocol, buffer_kb);
     }
@@ -845,10 +928,6 @@ mod tests {
     use super::*;
     use crate::JsPlugin;
 
-    /// Same shape as `QuickJsRuntime::new_runtime_with_plugin` (quickjs_runtime.rs)
-    /// — one JS plugin loaded, for exercising `register_all`/`__glyx_backend_call`'s
-    /// JS-command path end to end on the V8 side, which (unlike QuickJS) had no
-    /// plugin-specific test coverage at all before this.
     /// Two windows: each runtime works in its own isolate whatever order they
     /// were made in, and they can be dropped in any order. (Before, after a
     /// second window opened, calls into the first ran in the second's isolate:
@@ -868,6 +947,40 @@ mod tests {
         assert_eq!(second.eval("who").unwrap(), "second");
     }
 
+    /// The app compiled to a code cache runs from it, and gives the result the source gives; a cache V8 does not accept (damaged, empty,
+    /// not V8's at all) still runs the app, by compiling the source.
+    #[test]
+    fn an_app_runs_from_its_code_cache_and_from_a_bad_one() {
+        crate::init_v8();
+        let src = "globalThis.__cc = (function () { var n = 0; for (var i = 0; i < 100; i++) n += i; return n; })(); __cc + 1;";
+        let cache = V8Runtime::compile_to_code_cache(src, None).expect("a code cache");
+        assert!(cache.len() > 16, "a real blob");
+
+        let mut with = new_runtime_with_plugin(None, "", "__unused_cc1");
+        assert_eq!(with.eval_with_cache(src, Some(&cache)).unwrap(), "4951");
+        assert_eq!(with.eval("__cc").unwrap(), "4950");
+
+        for bad in [vec![], vec![0u8; 64], b"not a V8 code cache at all".to_vec(), cache[..cache.len() / 2].to_vec()] {
+            let mut rt = new_runtime_with_plugin(None, "", "__unused_cc2");
+            assert_eq!(rt.eval_with_cache(src, Some(&bad)).unwrap(), "4951", "rejected cache {} bytes", bad.len());
+        }
+
+        // A cache for other source is not trusted for this one: it is rejected, and the source it was handed is what runs.
+        let other = V8Runtime::compile_to_code_cache("globalThis.__other = 7; 7;", None).unwrap();
+        let mut rt = new_runtime_with_plugin(None, "", "__unused_cc3");
+        assert_eq!(rt.eval_with_cache(src, Some(&other)).unwrap(), "4951");
+        assert!(matches!(rt.eval("typeof __other").unwrap().as_str(), "undefined"), "the other script did not run");
+    }
+
+    /// A scroll reaches JS with both deltas, in the web's convention.
+    #[test]
+    fn a_scroll_event_carries_delta_x_and_delta_y() {
+        let mut rt = new_runtime_with_plugin(None, "", "__unused_s");
+        rt.push_event(InputEvent::Scroll { delta_x: 12.0, delta_y: -40.0 });
+        let out = rt.eval("const e = __glyx_pollEvents()[0]; JSON.stringify([e.type, e.deltaX, e.deltaY])").unwrap();
+        assert_eq!(out, r#"["scroll",12,-40]"#);
+    }
+
     /// The DevTools CPU profiler samples JS and names the functions it saw.
     #[cfg(feature = "dev")]
     #[test]
@@ -884,7 +997,24 @@ mod tests {
         assert!(rt.profile_stop().is_err(), "not recording any more");
     }
 
+    /// Same shape as `QuickJsRuntime::new_runtime_with_plugin` (quickjs_runtime.rs): one JS plugin
+    /// loaded, for exercising `register_all` and the backend-call JS-command path end to end.
     fn new_runtime_with_plugin(prefix: Option<&str>, bundled_js: &str, global_name: &str) -> V8Runtime {
+        new_runtime_with_registry(prefix, bundled_js, global_name, Arc::new(std::collections::HashMap::new())).1
+    }
+
+    /// A runtime with one JS plugin and a registry of Rust commands. The Tokio runtime is returned
+    /// too: Rust commands run on it, so it has to outlive the calls.
+    fn new_runtime_with_registry(
+        prefix: Option<&str>, bundled_js: &str, global_name: &str, backend_commands: BackendRegistry,
+    ) -> (tokio::runtime::Runtime, V8Runtime) {
+        new_runtime_for_window(0, prefix, bundled_js, global_name, backend_commands)
+    }
+
+    /// The same, as the runtime of window `window` (what backend commands are told about their caller).
+    fn new_runtime_for_window(
+        window: u32, prefix: Option<&str>, bundled_js: &str, global_name: &str, backend_commands: BackendRegistry,
+    ) -> (tokio::runtime::Runtime, V8Runtime) {
         // Must run exactly once per process before any V8Runtime/isolate is
         // created — safe to call repeatedly (see `crate::init_v8`'s doc
         // comment), which is what makes it safe here even though multiple
@@ -894,7 +1024,6 @@ mod tests {
         let perf_state = Arc::new(parking_lot::Mutex::new(glyx_perf::PerfState::new()));
         let ipc_bus = new_ipc_bus();
         let next_window_id = Arc::new(std::sync::atomic::AtomicU32::new(1));
-        let backend_commands: BackendRegistry = Arc::new(std::collections::HashMap::new());
         let js_plugins: crate::JsPlugins = Arc::new(vec![JsPlugin {
             prefix: prefix.map(String::from),
             bundled_js: bundled_js.to_string(),
@@ -902,10 +1031,11 @@ mod tests {
             capabilities: vec![],
             entry: None,
         }]);
-        V8Runtime::new_with_ipc(
-            tokio_rt.handle().clone(), None, ipc_bus, 0, next_window_id, perf_state,
+        let rt = V8Runtime::new_with_ipc(
+            tokio_rt.handle().clone(), None, ipc_bus, window, next_window_id, perf_state,
             backend_commands, js_plugins, 256,
-        )
+        );
+        (tokio_rt, rt)
     }
 
     #[test]
@@ -939,6 +1069,304 @@ mod tests {
         rt.tick();
         let out = rt.eval("globalThis.__out").expect("eval should succeed");
         assert!(out.contains("pong"), "got: {out}");
+    }
+
+    // ── __glyx_backend_call2: no JSON round trip for JS plugins ──────────────
+    // The same cases as the QuickJS tests (quickjs_runtime.rs): the two engines must behave alike.
+
+    const PLUGIN_JS: &str = "globalThis.__glyx_plugin_notes = { \
+        touch:  async function(a) { a.touched = true; return a; }, \
+        digits: async function() { return '123'; }, \
+        truth:  async function() { return 'true'; }, \
+        plain:  function() { return 42; }, \
+        size:   async function(u8) { return u8.byteLength; }, \
+        kind:   async function(a) { return typeof a; }, \
+        boom:   function() { throw new Error('sync failure'); } \
+    };";
+
+    fn call2_runtime() -> (tokio::runtime::Runtime, V8Runtime) {
+        let mut b = crate::BackendRegistryBuilder::new();
+        b.add("echo", |args| async move { Ok(args) });
+        b.add("fails", |_| async move { Err("nope".to_string()) });
+        b.add_bytes("rev", |mut v| async move { v.reverse(); Ok(v) });
+        b.add_bytes("boom", |_| async move { Err("bytes failed".to_string()) });
+        b.add_bytes_gated("secret", &["fs"], |v| async move { Ok(v) });
+        new_runtime_with_registry(Some("notes"), PLUGIN_JS, "__glyx_plugin_notes", b.build())
+    }
+
+    #[test]
+    fn a_command_is_told_which_window_called_it() {
+        let mut b = crate::BackendRegistryBuilder::new();
+        b.add("whoami", |_| async move { Ok(format!("{{\"window\":{}}}", crate::current_window().map_or("null".to_string(), |w| w.to_string()))) });
+        b.add_bytes("whoami_bytes", |_| async move { Ok(vec![crate::current_window().map_or(255, |w| w as u8)]) });
+        let registry = b.build();
+        for window in [5u32, 9] {
+            let (_t, mut rt) = new_runtime_for_window(window, Some("notes"), PLUGIN_JS, "__glyx_plugin_notes", registry.clone());
+            rt.eval(
+                "globalThis.__out = []; \
+                 const w = (r) => (typeof r === 'string' ? JSON.parse(r) : r).window; \
+                 __glyx_backend_call2('whoami', {}).then(r => __out.push('call2:' + w(r))); \
+                 __glyx_backend_call('whoami', '{}').then(r => __out.push('call:' + w(r))); \
+                 __glyx_backend_call2('whoami_bytes', new Uint8Array(0)).then(r => __out.push('bytes:' + new Uint8Array(r)[0]));"
+            ).unwrap();
+            for _ in 0..50 { rt.tick(); std::thread::sleep(std::time::Duration::from_millis(5)); }
+            let out = rt.eval("__out.sort().join('|')").unwrap();
+            for expected in [format!("call2:{window}"), format!("call:{window}"), format!("bytes:{window}")] {
+                assert!(out.contains(&expected), "missing {expected} in: {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn call2_hands_a_js_plugin_the_very_object_it_was_given() {
+        let (_t, mut rt) = call2_runtime();
+        rt.eval(
+            "globalThis.__arg = { n: 1 }; globalThis.__same = null; \
+             __glyx_backend_call2('notes.touch', globalThis.__arg).then(r => { globalThis.__same = (r === globalThis.__arg); });"
+        ).unwrap();
+        rt.tick();
+        assert_eq!(rt.eval("String(globalThis.__same)").unwrap(), "true", "the plugin must get and return the same object, not a copy");
+        assert_eq!(rt.eval("String(globalThis.__arg.touched)").unwrap(), "true", "its change is visible to the caller");
+    }
+
+    #[test]
+    fn call2_keeps_what_json_cannot_carry() {
+        let (_t, mut rt) = call2_runtime();
+        rt.eval(
+            "globalThis.__size = null; globalThis.__kind = null; \
+             __glyx_backend_call2('notes.size', new Uint8Array(5)).then(r => { globalThis.__size = r; }); \
+             __glyx_backend_call2('notes.kind', undefined).then(r => { globalThis.__kind = r; });"
+        ).unwrap();
+        rt.tick();
+        assert_eq!(rt.eval("String(globalThis.__size)").unwrap(), "5", "a typed array arrives as a typed array");
+        assert_eq!(rt.eval("String(globalThis.__kind)").unwrap(), "undefined", "no argument stays undefined");
+    }
+
+    #[test]
+    fn call2_leaves_a_plugins_result_alone() {
+        let (_t, mut rt) = call2_runtime();
+        rt.eval(
+            "globalThis.__r = []; \
+             __glyx_backend_call2('notes.digits').then(r => { __r.push(typeof r + ':' + r); }); \
+             __glyx_backend_call2('notes.truth').then(r => { __r.push(typeof r + ':' + r); }); \
+             globalThis.__plain = __glyx_backend_call2('notes.plain');"
+        ).unwrap();
+        rt.tick();
+        assert_eq!(rt.eval("__r.join(',')").unwrap(), "string:123,string:true", "string results stay strings");
+        assert_eq!(rt.eval("String(__plain)").unwrap(), "42", "a plugin function that is not async returns its value as-is");
+    }
+
+    #[test]
+    fn call2_a_plugin_that_throws_synchronously_throws_to_the_caller() {
+        let (_t, mut rt) = call2_runtime();
+        let out = rt.eval("try { __glyx_backend_call2('notes.boom'); 'no throw' } catch (e) { 'threw: ' + e.message }").unwrap();
+        assert_eq!(out, "threw: sync failure");
+    }
+
+    #[test]
+    fn call2_stringifies_arguments_for_a_rust_command_and_marks_the_promise() {
+        let (_t, mut rt) = call2_runtime();
+        rt.eval(
+            "globalThis.__out = []; \
+             const p = __glyx_backend_call2('echo', { a: [1, 2], b: 'x' }); \
+             __out.push('marked:' + p.__glyxRaw); \
+             p.then(r => { __out.push(typeof r + ':' + r); }); \
+             __glyx_backend_call2('echo').then(r => { __out.push('noarg:' + r); });"
+        ).unwrap();
+        for _ in 0..50 { rt.tick(); std::thread::sleep(std::time::Duration::from_millis(5)); }
+        let out = rt.eval("__out.join('|')").unwrap();
+        assert!(out.contains("marked:true"), "got: {out}");
+        assert!(out.contains(r#"string:{"a":[1,2],"b":"x"}"#), "got: {out}");
+        assert!(out.contains("noarg:{}"), "got: {out}");
+    }
+
+    #[test]
+    fn call2_a_plugin_promise_is_not_marked_and_unknown_or_failing_commands_reject() {
+        let (_t, mut rt) = call2_runtime();
+        rt.eval(
+            "globalThis.__out = []; \
+             __out.push('plugin-marked:' + __glyx_backend_call2('notes.digits').__glyxRaw); \
+             __glyx_backend_call2('missing').catch(e => { __out.push('missing:' + e.message); }); \
+             __glyx_backend_call2('fails').catch(e => { __out.push('fails:' + e.message + ':' + (e instanceof Error)); });"
+        ).unwrap();
+        for _ in 0..50 { rt.tick(); std::thread::sleep(std::time::Duration::from_millis(5)); }
+        let out = rt.eval("__out.join('|')").unwrap();
+        assert!(out.contains("plugin-marked:undefined"), "got: {out}");
+        assert!(out.contains("no such command"), "got: {out}");
+        // Both engines reject with a real Error, so `e.message` works on either.
+        assert!(out.contains("fails:nope:true"), "got: {out}");
+    }
+
+    /// Old path against new path, for a small and a large argument. Run by hand:
+    ///   cargo test -p glyx-runtime --release -- --ignored --nocapture bench_backend
+    #[test]
+    #[ignore]
+    fn bench_backend_call_paths() {
+        let mut b = crate::BackendRegistryBuilder::new();
+        b.add("echo", |args| async move { Ok(args) });
+        b.add_bytes("echo_bytes", |v| async move { Ok(v) });
+        let (_t, mut rt) = new_runtime_with_registry(Some("bench"), crate::BENCH_PLUGIN_JS, "__glyx_plugin_bench", b.build());
+        // The same loop with NO native call: build the object and settle a promise on it. This is the
+        // engine alone, the floor under every number below.
+        {
+            let n = 100_000u32;
+            let start = std::time::Instant::now();
+            rt.eval(&format!(
+                "globalThis.__done = 0; (() => {{ for (let i = 0; i < {n}; i++) {{ Promise.resolve({{ id: i, title: 'hello', done: false }}).then(() => {{ __done++; }}); }} }})();"
+            )).unwrap();
+            let mut spins = 0u32;
+            while rt.eval("String(__done)").unwrap() != n.to_string() {
+                rt.tick();
+                spins += 1;
+                assert!(spins < 2_000_000, "promises did not settle");
+            }
+            let secs = start.elapsed().as_secs_f64();
+            println!("V8 plain JavaScript, no native call (object + promise): {:>9.2} ms total, {:>8.2} us/iteration  ({n})", secs * 1000.0, secs * 1e6 / n as f64);
+        }
+        // What the engine's own JSON costs for the large argument, per call: the floor under a Rust command.
+        rt.eval(
+            "(() => { const a = Array.from({ length: 1000 }, (_, k) => ({ id: k, name: 'item ' + k, tags: ['a', 'b'], ok: true })); \
+              let t = Date.now(); for (let i = 0; i < 300; i++) JSON.stringify(a); const st = (Date.now() - t) / 300; \
+              const s = JSON.stringify(a); t = Date.now(); for (let i = 0; i < 300; i++) JSON.parse(s); const pa = (Date.now() - t) / 300; \
+              globalThis.__json = 'stringify ' + st.toFixed(2) + ' ms, parse ' + pa.toFixed(2) + ' ms, ' + s.length + ' bytes'; })()"
+        ).unwrap();
+        println!("V8 JSON of the 1000-item array, per call: {}", rt.eval("globalThis.__json").unwrap());
+        // The same 4000 numbers through a Rust command: as a JSON array (the JSON binding), and as a
+        // Float64Array through a binary command (add_bytes).
+        for (how, script) in [
+            ("JSON array    ", "(name, f) => __glyx_backend_call('echo', JSON.stringify(Array.from(f))).then(raw => Float64Array.from(JSON.parse(raw)))"),
+            ("binary lane   ", "(name, f) => __glyx_backend_call2('echo_bytes', f).then(ab => new Float64Array(ab))"),
+        ] {
+            let n = 500u32;
+            let start = std::time::Instant::now();
+            rt.eval(&format!(
+                "globalThis.__done = 0; (() => {{ const call = {script}; const f = Float64Array.from({{ length: 4000 }}, (_, i) => i * 1.5); \
+                 for (let i = 0; i < {n}; i++) {{ call('x', f).then((r) => {{ if (r.length === 4000) __done++; }}); }} }})();"
+            )).unwrap();
+            let mut spins = 0u32;
+            while rt.eval("String(__done)").unwrap() != n.to_string() {
+                rt.tick();
+                spins += 1;
+                if spins % 200 == 0 { std::thread::sleep(std::time::Duration::from_millis(1)); }
+                assert!(spins < 2_000_000, "calls did not finish");
+            }
+            let secs = start.elapsed().as_secs_f64();
+            println!("V8 4000 numbers (32 KB) {how}: {:>9.2} ms total, {:>8.2} us/call  ({n} calls)", secs * 1000.0, secs * 1e6 / n as f64);
+        }
+        // For a Rust command "call2" is the first call only: `@glyx-dev/react` learns from it that the name is a
+        // Rust command and uses the JSON binding ("old") for every later call, so "old" is what an app sees.
+        for (kind, command, rust) in [("JS plugin", "bench.echo", false), ("Rust command", "echo", true)] {
+            // Fewer big calls than on QuickJS: all of them are alive at once and the test heap is capped at 256 MB.
+            for (label, n, large) in [("small object", 100_000u32, false), ("1000-item array", 300u32, true)] {
+                for new_path in [false, true] {
+                    let start = std::time::Instant::now();
+                    rt.eval(&crate::bench_script(new_path, n, large, command, rust)).unwrap();
+                    let mut spins = 0u32;
+                    while rt.eval("String(__done)").unwrap() != n.to_string() {
+                        rt.tick();
+                        spins += 1;
+                        if spins % 200 == 0 { std::thread::sleep(std::time::Duration::from_millis(1)); }
+                        assert!(spins < 2_000_000, "calls did not finish");
+                    }
+                    let secs = start.elapsed().as_secs_f64();
+                    println!(
+                        "V8 {:<12} {:<16} {:<4} path: {:>9.2} ms total, {:>8.2} us/call  ({n} calls)",
+                        kind, label, if !new_path { "old" } else if rust { "call2" } else { "new" }, secs * 1000.0, secs * 1e6 / n as f64
+                    );
+                }
+            }
+        }
+    }
+
+    // ── binary lane: add_bytes commands take and return raw bytes ────────────
+
+    #[test]
+    fn bytes_commands_take_buffers_and_views_and_answer_with_an_arraybuffer() {
+        let (_t, mut rt) = call2_runtime();
+        rt.eval(
+            "globalThis.__out = []; \
+             const show = (tag) => (r) => __out.push(tag + ':' + (r instanceof ArrayBuffer) + ':' + Array.from(new Uint8Array(r)).join(',')); \
+             __glyx_backend_call2('rev', new Uint8Array([1, 2, 3])).then(show('u8')); \
+             __glyx_backend_call2('rev', new Uint8Array([1, 2, 3, 4]).buffer).then(show('buffer')); \
+             __glyx_backend_call2('rev', new Uint8Array([9, 1, 2, 3]).subarray(1, 3)).then(show('view')); \
+             __glyx_backend_call2('rev', new DataView(new Uint8Array([5, 6, 7]).buffer, 1, 2)).then(show('dataview')); \
+             __glyx_backend_call2('rev', new Float64Array([1.5])).then((r) => __out.push('f64:' + r.byteLength)); \
+             __glyx_backend_call2('rev', new Uint8Array(0)).then(show('empty'));"
+        ).unwrap();
+        for _ in 0..50 { rt.tick(); std::thread::sleep(std::time::Duration::from_millis(5)); }
+        let out = rt.eval("__out.sort().join('|')").unwrap();
+        for expected in [
+            "u8:true:3,2,1",
+            "buffer:true:4,3,2,1",
+            "view:true:2,1",
+            "dataview:true:7,6",
+            "f64:8",
+            "empty:true:",
+        ] {
+            assert!(out.contains(expected), "missing {expected:?} in: {out}");
+        }
+    }
+
+    #[test]
+    fn bytes_commands_reject_what_is_not_bytes_and_their_own_errors_and_missing_capabilities() {
+        let (_t, mut rt) = call2_runtime();
+        rt.eval(
+            "globalThis.__out = []; \
+             const bad = (tag) => (e) => __out.push(tag + ':' + (e instanceof Error) + ':' + e.message); \
+             __glyx_backend_call2('rev', 'not bytes').catch(bad('string')); \
+             __glyx_backend_call2('rev', { a: 1 }).catch(bad('object')); \
+             __glyx_backend_call2('rev').catch(bad('none')); \
+             __glyx_backend_call2('boom', new Uint8Array(1)).catch(bad('boom')); \
+             __glyx_backend_call2('secret', new Uint8Array(1)).catch(bad('secret'));"
+        ).unwrap();
+        for _ in 0..50 { rt.tick(); std::thread::sleep(std::time::Duration::from_millis(5)); }
+        let out = rt.eval("__out.sort().join('|')").unwrap();
+        assert!(out.contains("string:true:backend.rev: expects an ArrayBuffer or a typed array"), "got: {out}");
+        assert!(out.contains("object:true:backend.rev: expects an ArrayBuffer or a typed array"), "got: {out}");
+        assert!(out.contains("none:true:backend.rev: expects an ArrayBuffer or a typed array"), "got: {out}");
+        assert!(out.contains("boom:true:bytes failed"), "got: {out}");
+        assert!(out.contains("secret:true:backend.secret: missing capability"), "got: {out}");
+    }
+
+    #[test]
+    fn a_bytes_command_called_through_the_json_binding_says_what_it_is() {
+        let (_t, mut rt) = call2_runtime();
+        rt.eval(
+            "globalThis.__out = []; \
+             __glyx_backend_call('rev', '{}').catch((e) => __out.push(e.message));"
+        ).unwrap();
+        for _ in 0..50 { rt.tick(); std::thread::sleep(std::time::Duration::from_millis(5)); }
+        let out = rt.eval("__out.join('|')").unwrap();
+        assert!(out.contains("binary command"), "got: {out}");
+    }
+
+    /// What drawing one frame of a canvas grid costs on the JavaScript side: the real `GlyxCanvasContext`
+    /// (bundled with esbuild) writing 1200 cells, 70 grid lines and the zebra rows into the command
+    /// buffers, once per frame. Needs three bundles, by path in the environment:
+    ///   GLYX_BENCH_POLYFILLS_JS, GLYX_BENCH_CANVAS_JS (global name CanvasMod), GLYX_BENCH_GRID_JS
+    /// Run by hand (the bundles are built with esbuild from canvas.ts, polyfills.ts and a small grid-drawing script):
+    ///   cargo test -p glyx-runtime  --release -- --ignored --nocapture bench_canvas_grid_frame
+    #[test]
+    #[ignore]
+    fn bench_canvas_grid_frame() {
+        let read = |var: &str| std::fs::read_to_string(std::env::var(var).unwrap_or_else(|_| panic!("{var} is not set"))).unwrap();
+        let mut rt = new_runtime_with_plugin(None, "", "__unused_grid");
+        rt.eval(&read("GLYX_BENCH_POLYFILLS_JS")).unwrap();
+        rt.eval(&read("GLYX_BENCH_CANVAS_JS")).unwrap();
+        rt.eval(&read("GLYX_BENCH_GRID_JS")).unwrap();
+        rt.eval("globalThis.__ctx = new CanvasMod.GlyxCanvasContext(1);").unwrap();
+        for (cols, rows) in [(10u32, 40u32), (30, 40), (50, 40)] {
+            let frames = 100u32;
+            // warm-up
+            rt.eval(&format!("for (let f = 0; f < 5; f++) __gridFrame(__ctx, f, {cols}, {rows});")).unwrap();
+            let start = std::time::Instant::now();
+            rt.eval(&format!("for (let f = 0; f < {frames}; f++) __gridFrame(__ctx, 1000 + f * 3, {cols}, {rows});")).unwrap();
+            let secs = start.elapsed().as_secs_f64();
+            println!(
+                "V8 grid frame, {cols} columns x {rows} rows = {} cells: {:>7.2} ms/frame  ({:.1} us/cell)",
+                cols * rows, secs * 1e3 / frames as f64, secs * 1e6 / (frames * cols * rows) as f64
+            );
+        }
     }
 
     #[test]

@@ -79,7 +79,7 @@ All crates live under `crates/`.
 | `glyx-media` | lib | Thin loader for the glyx-media DLL. `OnceLock` singleton. Ed25519 manifest verification. Exposes ffmpeg decode/encode API through raw function pointers. |
 | `glyx-perf` | lib | Frame timing metrics. FPS, P99 latency, JS execution time, layout time. Values displayed in the dev overlay. |
 | `glyx-runner` | bin | Prebuilt binary for JS-only projects. Reads binary trailer (snapshot + app.js + config) from its own executable. Enables zero-Cargo deployment. |
-| `glyx-cli` | bin | `glyx create/dev/build/runtime` CLI. Project scaffolding, runner caching, snapshot build, Bun invocation. |
+| `glyx-cli` | bin | `glyx create/dev/build/runtime` CLI. Project scaffolding, runner caching, snapshot build (a prebuilt, signed base snapshot is downloaded), bundler invocation. |
 
 Each crate has a narrow, well-defined responsibility. `glyx-core` is the coordinator but contains no rendering or layout logic itself — it calls into `glyx-renderer` and `glyx-layout`.
 
@@ -108,7 +108,7 @@ glyx-core::run(config)
     -> drain_scene_commands()       initial React render
   |
   #[cfg(feature = "dev")]
-  init_dev_mode()                   start notify file watcher + bun rebuild thread
+  init_dev_mode()                   start notify file watcher + bundler rebuild thread
   |
   glyx_shell::run(app_state, handler)
     -> EventLoop::build()
@@ -271,7 +271,7 @@ GlyxRuntime::eval(js: &str) -> Result<(), String>
 
 **ReactDOM render model**:
 
-The app bundle calls `render(<App />)` which calls `react-reconciler`'s `createRoot().render()`. Glyx's HostConfig (in `js/packages/@glyx/react/src/hostConfig.js`) maps reconciler calls to native bindings:
+The app bundle calls `render(<App />)` which calls `react-reconciler`'s `createRoot().render()`. Glyx's HostConfig (in `js/packages/@glyx/react/src/hostConfig.ts`) maps reconciler calls to native bindings:
 
 ```
 createInstance(type, props)     -> __glyx_createNode(id, type, props_json)
@@ -508,7 +508,7 @@ Text nodes register a measure function with Taffy. When Taffy needs to know a te
 
 Glyx distinguishes two types of layout changes:
 
-1. **Structure change** (nodes added/removed, children reordered): full Taffy tree rebuild. `rebuild_layout_from_scene()` reconstructs all Taffy nodes from the current `js_nodes` map. This is the expensive path.
+1. **Structure change** (nodes added/removed, children reordered): the Taffy tree is brought in line with the scene by `sync_layout_structure()`: new nodes get a Taffy node, removed ones lose theirs, and a container's children are reset only where they differ from the JS children, so Taffy keeps its cache for every subtree that did not change (a virtualized list stepping by a few rows lays out the new rows and the path above them). `rebuild_layout_from_scene()`, which reconstructs every Taffy node from `js_nodes`, is the fallback: the first layout, a changed root, or a tree holding more than twice as many Taffy nodes as the scene.
 
 2. **Style change** (width/height/flex changed on an existing node): incremental update. `set_style(taffy_node, new_style)` + `mark_dirty(taffy_node)` on the changed node only. Taffy propagates dirtiness upward and recomputes only the affected subtree.
 
@@ -517,6 +517,8 @@ Glyx distinguishes two types of layout changes:
 **Post-layout: scroll positions**
 
 After `compute()`, `update_scroll_positions()` walks the JS tree and, for each `ScrollView` node, adds `scroll_offset_y` to the layout positions of all its children. This is a post-processing step because Taffy positions children absolutely relative to their parent's top-left, ignoring scroll state.
+
+Sideways scrolling is opt-in per node: a clipping node that carries `scroll_offset_x` (even 0) shifts its children left by it, clamped to the content width, and draws a horizontal scrollbar; one without it never scrolls sideways, however wide its content. `render_subtree` and `scroll_walk` carry a `scroll_x` next to `scroll_y`, so rendering and hit testing agree, and the scene-cache cascade fires when either offset changes. `smoothScroll` springs each axis on its own (`scroll_springs` is keyed by node and axis), the horizontal scrollbar drags and jumps like the vertical one (`ScrollbarDragX`), and focus reveal works per axis (`ScrollIntoViewX`, from the nearest ancestor that scrolls sideways). In JS the wheel is routed per axis (`events.ts`): vertical input goes to the deepest node that scrolls vertically, horizontal input (and Shift+wheel) to the deepest that scrolls horizontally, so a vertical list inside a horizontal pane, or one `ScrollView both`, scrolls as expected.
 
 The hit-test binding `__glyx_getLayout(id)` returns scroll-adjusted positions, so JS-side event dispatch always uses the correct visual coordinates.
 
@@ -572,7 +574,7 @@ For each node in z-index sorted order:
 | `View` (ScrollView with `clip: true`) | `push_layer(x, y, w, h)` before children, `pop_layer()` after |
 | `Text` | `shape_text()` -> `TextLayout`; `frame.draw_text(layout, x, y, color)` |
 | `Image` | Lookup in LRU cache; `frame.draw_image(image, x, y, w, h)` with `image_mode` transform |
-| `Canvas` | Iterate `canvas_cmds[id]`; call `fill_rect/stroke_line/fill_circle/fill_text/...` |
+| `Canvas` | `canvas_paint::Painter` runs `canvas_cmds[id]` with the 2D drawing state (see below); the frame gets `fill_rect/fill_path/fill_contours/stroke_path/fill_circle/draw_text/draw_image_alpha/...` |
 | `Canvas3D` | Record `(id, x, y, w, h)` in `canvas3d_overlays` for post-Vello 3D pass |
 | `Camera` | Lookup frame in `camera_frames[handle_id]`; `frame.draw_image(...)` |
 | `Video` | Lookup frame in `video_frames[handle_id]`; `frame.draw_image(...)` |
@@ -591,7 +593,11 @@ The off-screen Vello texture is not the swapchain surface directly — this allo
 
 **Partial redraw (CPU renderer)**
 
-With soft present, a frame repaints only what changed. `compute_frame_damage()` (`scene.rs`) collects a rect per dirty node, for where it is now and where it was drawn last frame, through its transforms and shadows. `damage_rects::coalesce` merges them into at most 8 disjoint rects: two merge when the box around them wastes under 25%, or when both are tiny. A redrawn canvas is first diffed against its last draw (`canvas_damage.rs`), so a moved crosshair damages a thin strip rather than the whole chart. `TinySkiaFrame` repaints a `RectSet`: it clears and masks to those rects, culls draws outside them, and cuts large filled paths and long strokes to the damage before rasterizing (tiny-skia scan-converts a whole path before the clip mask trims it). Rectangular clips stay lazy, so no window-sized mask is built unless a draw crosses an edge, and an existing mask is narrowed in place when a rect clip is pushed inside it. The present step converts and pushes each rect. On the `dashboard` example a hover frame went from about 22 ms to about 8 ms of render time. `GLYX_SINGLE_DAMAGE_RECT=1` and `GLYX_FULL_CANVAS_DAMAGE=1` switch parts of this off.
+With soft present, a frame repaints only what changed. `compute_frame_damage()` (`scene.rs`) collects a rect per dirty node, for where it is now and where it was drawn last frame, through its transforms and shadows. `damage_rects::coalesce` merges them into at most 8 disjoint rects: two merge when the box around them wastes under 25%, or when both are tiny. A redrawn canvas is first diffed against its last draw (`canvas_damage.rs`), so a moved crosshair damages a thin strip rather than the whole chart (a list with drawing state in it, such as a transform, a shadow or a blend mode, repaints whole, because a change can reach outside its own bounds). `TinySkiaFrame` repaints a `RectSet`: it clears and masks to those rects, culls draws outside them, and cuts large filled paths and long strokes to the damage before rasterizing (tiny-skia scan-converts a whole path before the clip mask trims it). Rectangular clips stay lazy, so no window-sized mask is built unless a draw crosses an edge, and an existing mask is narrowed in place when a rect clip is pushed inside it. The present step converts and pushes each rect. On the `dashboard` example a hover frame went from about 22 ms to about 8 ms of render time. A frame whose only change is one plain scroller scrolling skips most of that repaint: `scroll_blit.rs` shifts the retained frame's rows by the scroll distance (`begin_frame_scrolled`) and damages just the exposed rows plus the scrollbar's thumb, its old place and the track's ends, then the present step sends the shifted region too. Scroll offsets are whole pixels so the shift is exact. `GLYX_SINGLE_DAMAGE_RECT=1` and `GLYX_FULL_CANVAS_DAMAGE=1` switch parts of this off; `GLYX_SCROLL_BLIT=0` switches the scroll shift off.
+
+**Canvas painter.** A canvas's command list is run by `canvas_paint::Painter`, which keeps the 2D drawing state (transform, global alpha, blend mode, line style, shadow, clips, a `save` / `restore` stack) and turns every command into the few primitives all three backends share, so Vello, tiny-skia and Direct2D agree. Transforms are applied to the geometry itself (a circle under a stretch becomes an ellipse polygon); caps, joins and dashes are made by kurbo's stroker in the shape's own coordinates and filled as polygons (a plain stroke keeps the backend's own, faster stroker); a shadow is a handful of translucent copies; a conic gradient is thin clipped wedges; blend modes use the backends' own (`AnyFrame::set_blend`: a blend layer on Vello, the paint's blend mode on tiny-skia, ignored on Direct2D); an erase (`destination-out`) onto a canvas with a background paints that background. Rotated text is drawn from glyph outlines (`glyx-renderer/src/text_outline.rs`) on the CPU renderer and Direct2D and natively on Vello; `clip()` becomes `AnyFrame::push_clip_contours` (a mask, a shaped layer, a geometric mask). Binary opcodes 13 to 23 carry the state and the richer fills (`bindings/mod.rs`, mirrored in `canvas.ts`). Export (`canvas_export.rs`) runs the same painter into an offscreen CPU pixmap and answers a `SceneCommand::CanvasExport` with a `canvasExport` input event holding the PNG as base64: it works on any backend, uses no GPU memory, and is capped at 32 megapixels. Pointer input for drawing keeps every cursor position of a frame's merged moves (`CursorMoved.trail`).
+
+*Not done yet (canvas):* pen and touch pressure and tilt (the shell does not handle `WindowEvent::Touch` at all, and a pen needs the OS pointer API; a mouse reports a pressure of 0.5 while a button is held); blending the whole drawing as one group (each draw blends on its own: a group needs an offscreen buffer, so it would be opt-in); Direct2D blend modes (its blending is limited to add, min, max and copy) and its radial gradient's inner radius; `putImageData` and an offscreen canvas; a scaled sub-rectangle of an image samples a little of its neighbours at the edge (leave a pixel between sprites); the rectangular `pushClip` is its bounding box under a rotation (`clip()` with a path is exact).
 
 **Vello scratch buffers**
 
@@ -766,7 +772,7 @@ File watcher thread:
   notify::recommended_watcher() watching js/ directory
   Debounce 180ms after last event
   Filter: skip events for the output file (app.js) to avoid loop
-  On change: bun build js/app.jsx -> js/app.js
+  On change: bundle the entry (glyx-bundler: esbuild, Bun as a fallback) -> js/app.js
   Send BuildOk(new_js) or BuildErr(message) to channel
 
 Main thread (handle_dev_build_events, called each frame):
@@ -784,7 +790,7 @@ Main thread (handle_dev_build_events, called each frame):
 
 **Windows Bun invocation**: Bun installed via winget or scoop creates a `.cmd` shim rather than a native `.exe`. `Command::new("bun")` fails because Windows does not run `.cmd` files without a shell. Glyx first tries `bun` directly, then falls back to `cmd /C bun ...` if the first attempt fails.
 
-**Error overlay**: When a JS exception occurs (from `frame_tick`) or a build error (from HMR), a red panel is drawn at the bottom of the window using `FrameBuilder` directly (bypassing the JS scene tree). It sizes itself to the message, up to 60% of the window, wraps the message, and shows as many stack frames as fit; its title and footer shorten on narrow windows. The full error is also logged to the terminal once, and Ctrl+C copies it.
+**Error overlay**: When a JS exception occurs (from `frame_tick`) or a build error (from HMR), a red panel is drawn at the bottom of the window using `FrameBuilder` directly (bypassing the JS scene tree), in the dev overlay layer (see "Dev overlays" above: it never repaints the app). It sizes itself to the message, up to 60% of the window, wraps the message, and shows as many stack frames as fit; its title and footer shorten on narrow windows. Stack frames in the generated bundle are mapped back to the app's own files with the bundle's inline source map (`source_map.rs`, `devtools::bundle_map`), and the first frame in the app's own code is shown as `src\app.jsx:11:34` with the lines around it (taken from the map's embedded sources, else the file) and the failing line and column marked (`error_overlay.rs`). Enter or a click on the panel opens that place in the editor (`GLYX_EDITOR`, a command with `{file}`, `{line}` and `{col}`; else `VISUAL` / `EDITOR` when it is VS Code or a fork, Sublime Text, a JetBrains IDE or Notepad++; else VS Code's `code`; else the system default for the file); Escape hides the panel for that error (a different error, or a successful hot reload, brings it back or clears it). The full error is also logged to the terminal once, and Ctrl+C copies it.
 
 **Dev feature gate**: HMR code is compiled only when the `dev` Cargo feature is enabled. The production glyx-runner binary is built with `--no-default-features`, which excludes `notify`, the file watcher, the error overlay, and the dev overlay. This removes ~2MB from the production binary.
 
@@ -910,15 +916,19 @@ The glyx-media DLL ships with a sidecar `glyx-media.manifest.json` (SHA-256 hash
 
 **File**: `crates/glyx-runner/src/main.rs`, `crates/glyx-cli/src/main.rs`
 
-Glyx supports three distribution models:
+Glyx has three build modes for JS-only projects (`glyx build`, `--bundle` or `--portable` to change the default), plus native projects:
 
-**1. JS-only portable** (`glyx build --target portable`)
+**1. Snapshot (default)** (`glyx build`)
 
-Copies the pre-built `glyx-runner` binary alongside `app.js` and `glyx.config.json`. Requires the runner binary to be present. The runner reads `app.js` from disk at startup.
+Produces a single executable: the cached production `glyx-runner` is copied and a binary trailer is appended to it (snapshot, minified app bundle, resolved config). No Cargo or Rust toolchain is involved. The V8 snapshot holds only the runtime's stub bindings (the app is always evaluated at runtime), so it is the same for every app that has no `js/polyfills.js` of its own: the release publishes one per platform, signed with the capability key, and the CLI downloads it into `~/.glyx/snapshots/`, verifies the signature, and appends it. Inside the glyx source checkout it is built locally with `glyx-snapshot --base` instead. If it cannot be had (offline, no snapshot published for the platform, a project with its own `js/polyfills.js`), the CLI says why and falls back to bundle mode; a snapshot whose signature does not verify stops the build.
 
-**2. JS-only bundle** (`glyx build --target bundle`)
+**2. Bundle** (`glyx build --bundle`)
 
-Produces a single executable by appending a binary trailer to the glyx-runner binary.
+Copies the runner and ships the minified app bundle (`js/app.js`) beside it, so the JavaScript can be replaced without rebuilding.
+
+**3. Portable** (`glyx build --portable`)
+
+Copies the runner and ships the readable, unminified JavaScript beside it; easiest to patch and debug.
 
 **Binary trailer format** (last 72 bytes of the executable):
 
@@ -939,15 +949,15 @@ Offset  Size  Field
 
 `read_trailer()` seeks to the last 72 bytes, validates magic and CRC32, then seeks to each payload section offset.
 
-The snapshot section is currently zero-length (no V8 snapshot in the CLI flow). The JS section contains the minified app bundle. The config section contains the `glyx.config.json` content.
+The snapshot section holds the V8 snapshot (see Snapshot above; it is empty only if a binary was trailered without one). The JS section contains the minified app bundle. The config section contains the resolved `glyx.config.json` content.
 
-**3. Native** (apps with custom Rust extensions)
+**Native** (apps with custom Rust extensions)
 
 Native projects have a `Cargo.toml` and implement a `GlyxExtension` trait. These are built with `cargo build --release` directly. No runner binary is involved.
 
 **Runner caching**:
 
-The glyx-cli caches pre-built runner binaries in `~/.glyx/runners/{dev|prod}/glyx-runner[.exe]`. On first use, the runner is compiled from the glyx source tree and cached. Subsequent `glyx build` and `glyx dev` invocations use the cached binary, requiring no Rust toolchain.
+The glyx-cli caches pre-built runner binaries in `~/.glyx/runners/{engine}/{dev|prod}/glyx-runner[.exe]` (`engine` is `v8` or `quickjs`, from `glyx.config`). The prebuilt runner for the CLI's version is downloaded from the GitHub Release on first use (or from `$GLYX_TOOLS_BASE/runners/`), and a version stamp makes the CLI fetch a new one after an upgrade. Only if no prebuilt runner is available (offline, or a platform with no release artifact) is the runner compiled from the glyx source tree, and inside the source checkout it is always built from source so native changes are never served stale. Subsequent `glyx build` and `glyx dev` invocations use the cached binary, requiring no Rust toolchain.
 
 **glyx dev** (JS-only project):
 
@@ -1024,23 +1034,23 @@ Before `ai.generate()`, `glyx_sysapi::battery_status()` is checked. If dischargi
 
 ## 21. JS Package Ecosystem
 
-All packages live under `js/packages/@glyx/`. All are pure ESM with `"type": "module"`. Bun resolves imports from workspace symlinks — no build step is needed for the packages themselves.
+All packages live under `js/packages/@glyx/`. All are pure ESM with `"type": "module"` and written in TypeScript. They ship their TypeScript source (`main` is `src/index.ts`; the Glyx bundler compiles it with the app) and, for TypeScript consumers, declaration files built into `types/` at publish time. Inside the repo, imports resolve through workspace symlinks.
 
 | Package | Entry | Description |
 |---------|-------|-------------|
-| `@glyx-dev/react` | `src/index.js` | React reconciler, HostConfig, all native bindings exposed as JS APIs. The runtime. |
-| `@glyx-dev/router` | `src/index.js` | Named-route history stack. `<Router>`, `<Route>`, `useNavigate`, `useRoute`. |
-| `@glyx-dev/drizzle` | `src/index.js` | Drizzle ORM sqlite-proxy adapter. Translates Drizzle's SQL+params into `db.run`/`db.query` calls. |
-| `@glyx-dev/keychain` | `src/index.js` | Typed, namespace-scoped OS keychain wrapper. `createKeychain`, `createTypedKeychain`. |
-| `@glyx-dev/store` | `src/index.js` | Persistent reactive Zustand-style store backed by SQLite. `initStore`, `createStore`. |
-| `@glyx-dev/three` | `src/index.js` | Declarative R3F-style 3D API over `Canvas3D`. `<Scene>`, `<Mesh>`, `<Model>`, math utilities. |
+| `@glyx-dev/react` | `src/index.ts` | React reconciler, HostConfig, all native bindings exposed as JS APIs. The runtime. |
+| `@glyx-dev/router` | `src/index.ts` | Named-route history stack. `<Router>`, `<Route>`, `useNavigate`, `useRoute`. |
+| `@glyx-dev/drizzle` | `src/index.ts` | Drizzle ORM sqlite-proxy adapter. Translates Drizzle's SQL+params into `db.run`/`db.query` calls. |
+| `@glyx-dev/keychain` | `src/index.ts` | Typed, namespace-scoped OS keychain wrapper. `createKeychain`, `createTypedKeychain`. |
+| `@glyx-dev/store` | `src/index.ts` | Persistent reactive Zustand-style store backed by SQLite. `initStore`, `createStore`. |
+| `@glyx-dev/three` | `src/index.ts` | Declarative R3F-style 3D API over `Canvas3D`. `<Scene>`, `<Mesh>`, `<Model>`, math utilities. |
 
 **Package conventions**:
 
-- No build step — Bun resolves ESM directly from `src/index.js`
+- Source is TypeScript, run as-is by the bundler: no build step for the package itself. `bun run typecheck` checks every package; `bun run types:build` emits the declarations that are published
 - Peer dependencies declared in `package.json` (never bundled)
 - Packages import from `@glyx-dev/react` for access to native bindings; they do not call `__glyx_*` bindings directly
-- New packages are added to root `package.json` workspaces array and `bun install` is run
+- New packages are added to root `package.json` workspaces array, given a `tsconfig.json` extending `js/tsconfig.base.json`, and `bun install` is run
 
 **React reconciler** (`@glyx-dev/react`):
 
@@ -1120,14 +1130,14 @@ client ──ws://127.0.0.1──▶ glyx-devtools server (tokio task)
 
 ## 24. Motion Engine
 
-**Files**: `crates/glyx-core/src/motion.rs`, `scene.rs` (`sync_*`, `tick_*`), `js/packages/@glyx/react/src/hostConfig.js`
+**Files**: `crates/glyx-core/src/motion.rs`, `scene.rs` (`sync_*`, `tick_*`), `js/packages/@glyx/react/src/hostConfig.ts`
 
 Animation is owned by Rust, so nothing in JavaScript runs per frame. JS only declares intent (a `transition`, `animation` or `smoothScroll` prop, a `<Canvas transition>`); the frame loop moves the values.
 
-- **Declaration**: `hostConfig.js` flattens `transition` and `animation` props onto the node (duration, easing, spring stiffness and damping, properties). `apply_scene_commands` compares a node's visual values before and after an update and starts or retargets a `Transition` from what is on screen now, mid-flight values included.
+- **Declaration**: `hostConfig.ts` flattens `transition` and `animation` props onto the node (duration, easing, spring stiffness and damping, properties). `apply_scene_commands` compares a node's visual values before and after an update and starts or retargets a `Transition` from what is on screen now, mid-flight values included.
 - **Property transitions**: a `Transition` is a tween (CSS easings, `cubic-bezier`) or a critically damped `Spring` solved in closed form (`at(t) -> (progress, velocity)`). A retargeted spring inherits the current velocity. Overshoot is clamped where it would be invalid (opacity stays in 0 to 1, radius stays at or above 0).
 - **Keyframe animations**: `Animation` samples stops by percentage, with iterations, direction and fill. Re-sent identical props leave a running or finished animation alone.
-- **Smooth scroll**: JS keeps the scroll target. `sync_scroll` turns each new `scrollOffsetY` into a `ScrollSpring` and rewrites the offset to the one to display this frame, so rendering, hit testing and the scrollbar read one field. Scrollbar drags and touchpad events (precise deltas, held for 3 frames) snap.
+- **Smooth scroll**: JS keeps the scroll target. `sync_scroll` turns each new `scrollOffsetY` / `scrollOffsetX` into a `ScrollSpring` (one per axis) and rewrites the offset to the one to display this frame, so rendering, hit testing and the scrollbar read one field. Scrollbar drags and touchpad events (precise deltas, held for 3 frames) snap.
 - **Canvas easing**: `CanvasTween` eases between consecutive command lists. Commands are lined up in order (longest common subsequence over pairable commands), so an axis gaining a tick still eases the data; points are matched by index. A canvas redrawn faster than its spring can settle glides linearly over the update gap (`adapt_pace`), so a live stream never trails its data.
 - **Clock**: everything reads `PerWindowState::motion_clock`, which devtools can slow, pause or step.
 - **Reduced motion**: `motion::reduced()` (`GLYX_REDUCE_MOTION`, or the Windows animation-effects setting) makes transitions, smooth scroll and canvas tweens snap; keyframe animations still run. Read once per process.

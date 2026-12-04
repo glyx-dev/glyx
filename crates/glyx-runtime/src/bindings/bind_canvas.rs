@@ -22,10 +22,10 @@ pub fn canvas_update_callback(
     state.frame_scene.borrow_mut().push(SceneCommand::CanvasUpdate { id, cmds, append: false });
 }
 
-/// `__glyx_canvas_flush(id, f32buf, floatCount, u8buf, strLen, append)` â€” sync.
+/// `__glyx_canvas_flush(id, f32buf, floatCount, u8buf, strLen, append)` — sync.
 ///
 /// Binary fast path: decodes the command stream straight out of the shared
-/// backing store (no JSON.stringify, no V8â†’Rust string copy, no serde parse).
+/// backing store (no JSON.stringify, no V8→Rust string copy, no serde parse).
 /// The typed-array views are passed by reference each call (no per-flush
 /// allocation). Falls back via the JSON `__glyx_canvas_update` binding when
 /// the binary protocol isn't active.
@@ -79,7 +79,7 @@ pub fn canvas_flush_callback(
     state.frame_scene.borrow_mut().push(SceneCommand::CanvasUpdate { id, cmds, append });
 }
 
-/// `__glyx_canvas3d_update(id, sceneJson)` â€” sync.
+/// `__glyx_canvas3d_update(id, sceneJson)` — sync.
 /// Parses a JSON Scene3D and pushes a Canvas3DUpdate scene command.
 #[cfg(feature = "canvas3d")]
 pub fn canvas3d_update_callback(
@@ -157,7 +157,7 @@ pub fn webview_poll_callback(
     rv.set(s.into());
 }
 
-/// `__glyx_canvas3d_load_gltf(id, path)` â€” sync.
+/// `__glyx_canvas3d_load_gltf(id, path)` — sync.
 /// Signals that a GLTF file should be loaded for this canvas on the render side.
 /// (Actual loading happens in glyx-core on next frame via renderer_3d.)
 #[cfg(feature = "canvas3d")]
@@ -201,7 +201,39 @@ pub fn canvas3d_load_gltf_callback(
     state.frame_scene.borrow_mut().push(SceneCommand::Canvas3DUpdate { id, scene });
 }
 
-/// `__glyx_canvas3d_unload_gltf(path)` â€” drop a GLTF model from the LRU cache.
+/// `__glyx_canvas_export(id, width, height, scale, [x, y, w, h], raw) -> reqId` — ask glyx-core to render canvas
+/// `id` to a PNG (the size is `width` x `height` when both are given, else the canvas's size times `scale`); with a
+/// region (width and height above 0) only that part of it, and with `raw` its RGBA pixels instead of a PNG. Returns at
+/// once with a request id; the result arrives later as a `canvasExport` input event carrying the same id.
+pub fn canvas_export_callback(
+    scope: &mut v8::PinScope<'_, '_, v8::Context>,
+    args:  v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let ctx = scope.get_current_context();
+    let scope = &mut v8::ContextScope::new(scope, ctx);
+    let data  = args.data();
+    let ext   = v8::Local::<v8::External>::try_from(data).unwrap();
+    let state = unsafe { &*(ext.value() as *const AsyncState) };
+
+    let num = |scope: &mut v8::PinScope<'_, '_, v8::Context>, i: i32| args.get(i).number_value(scope).unwrap_or_default();
+    let id = num(scope, 0) as u32;
+    let (w, h) = (num(scope, 1).max(0.0) as u32, num(scope, 2).max(0.0) as u32);
+    let scale = num(scope, 3) as f32;
+    // The region is one array argument, `[x, y, w, h]` (or nothing).
+    let mut region = [0u32; 4];
+    if let Ok(arr) = v8::Local::<v8::Array>::try_from(args.get(4)) {
+        for (i, slot) in region.iter_mut().enumerate() {
+            *slot = arr.get_index(scope, i as u32).and_then(|v| v.number_value(scope)).unwrap_or(0.0).max(0.0) as u32;
+        }
+    }
+    let raw = args.get(5).boolean_value(scope);
+    let req_id = crate::bindings::NEXT_CANVAS_EXPORT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    state.frame_scene.borrow_mut().push(SceneCommand::CanvasExport { id, req_id, width: w, height: h, scale, region, raw });
+    rv.set_uint32(req_id);
+}
+
+/// `__glyx_canvas3d_unload_gltf(path)` — drop a GLTF model from the LRU cache.
 /// Useful before loading a large new model to reclaim GPU memory immediately.
 #[cfg(feature = "canvas3d")]
 pub fn canvas3d_unload_gltf_callback(

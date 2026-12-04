@@ -118,10 +118,7 @@ pub fn fs_watch_poll_callback(
         return;
     }
     let items: Vec<String> = q.drain(..)
-        .map(|(id, path, kind)| {
-            let path_escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
-            format!(r#"{{"id":{id},"path":"{path_escaped}","type":"{kind}"}}"#)
-        })
+        .map(|(id, path, kind)| crate::fs_watch_event_json(id, &path, &kind))
         .collect();
     let json = format!("[{}]", items.join(","));
     rv.set(v8::String::new(scope, &json).unwrap().into());
@@ -197,7 +194,7 @@ pub fn append_file_callback(
     });
 }
 
-/// `__glyx_listDir(path) -> Promise<string>` â€” JSON array of `{ name, isDir }` objects.
+/// `__glyx_listDir(path) -> Promise<string>` — JSON array of `{ name, isDir }` objects.
 pub fn list_dir_callback(
     scope: &mut v8::PinScope<'_, '_, v8::Context>,
     args:   v8::FunctionCallbackArguments,
@@ -209,7 +206,7 @@ pub fn list_dir_callback(
     // M1: canonicalize+check before open -- closes TOCTOU window.
     let path = match glyx_security::resolve_and_check_read(std::path::Path::new(&path)) {
         Ok(c)  => c.to_string_lossy().into_owned(),
-        Err(e) => { rv.set(reject_promise_with_error(scope, &format!("fs.watch denied: {e}")).into()); return; }
+        Err(e) => { rv.set(reject_promise_with_error(scope, &format!("fs.listDir denied: {e}")).into()); return; }
     };
     let data  = args.data();
     let ext   = v8::Local::<v8::External>::try_from(data).unwrap();
@@ -224,9 +221,10 @@ pub fn list_dir_callback(
             let mut rd = tokio::fs::read_dir(&path).await
                 .map_err(|e| e.to_string())?;
             while let Some(entry) = rd.next_entry().await.map_err(|e| e.to_string())? {
-                let meta   = entry.metadata().await.map_err(|e| e.to_string())?;
+                // An entry whose metadata cannot be read (it vanished since the directory was read, or access was denied) is listed as not a directory,
+                // not a reason to reject the whole listing.
+                let is_dir = entry.metadata().await.map(|m| m.is_dir()).unwrap_or(false);
                 let name   = entry.file_name().to_string_lossy().into_owned();
-                let is_dir = meta.is_dir();
                 entries_json.push(serde_json::json!({ "name": name, "isDir": is_dir }));
             }
             serde_json::to_string(&entries_json).map_err(|e| e.to_string())
@@ -279,7 +277,7 @@ pub fn delete_file_callback(
     });
 }
 
-/// `__glyx_mkdirp(path) -> Promise<void>` â€” creates the directory and all parents.
+/// `__glyx_mkdirp(path) -> Promise<void>` — creates the directory and all parents.
 pub fn mkdirp_callback(
     scope: &mut v8::PinScope<'_, '_, v8::Context>,
     args:   v8::FunctionCallbackArguments,
@@ -309,7 +307,7 @@ pub fn mkdirp_callback(
     });
 }
 
-/// `__glyx_stat(path) -> Promise<string>` â€” JSON `{ size, mtime, isDir, isFile }`.
+/// `__glyx_stat(path) -> Promise<string>` — JSON `{ size, mtime, isDir, isFile }`.
 pub fn stat_callback(
     scope: &mut v8::PinScope<'_, '_, v8::Context>,
     args:   v8::FunctionCallbackArguments,
@@ -321,7 +319,7 @@ pub fn stat_callback(
     // M1: canonicalize+check before open -- closes TOCTOU window.
     let path = match glyx_security::resolve_and_check_read(std::path::Path::new(&path)) {
         Ok(c)  => c.to_string_lossy().into_owned(),
-        Err(e) => { rv.set(reject_promise_with_error(scope, &format!("fs.watch denied: {e}")).into()); return; }
+        Err(e) => { rv.set(reject_promise_with_error(scope, &format!("fs.stat denied: {e}")).into()); return; }
     };
     let data  = args.data();
     let ext   = v8::Local::<v8::External>::try_from(data).unwrap();

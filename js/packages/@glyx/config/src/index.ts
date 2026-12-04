@@ -47,6 +47,20 @@ export interface WindowConfig {
   /** V8 heap cap in MB (16–512). Default: auto from bundle size. */
   maxJsHeapMb?: number;
   /**
+   * Pin the shaped-text cache to this many entries (16–1,000,000; about 2 KB each). Default: the cache sizes itself,
+   * starting at 256 entries, growing while a view shows more distinct strings than it holds (a big table, a canvas grid)
+   * up to an 8 MB budget, and shrinking back when quiet. Set it to fix the size; the `GLYX_LABEL_CACHE` environment
+   * variable overrides it.
+   */
+  labelCacheEntries?: number;
+  /**
+   * Memory budget, in MB (0–256, default 16), of the pixel cache for canvases. A canvas that is repainted unchanged
+   * (because something next to it moved, or a tooltip glided over it) is drawn once into a bitmap and blitted after
+   * that, instead of running its whole drawing again. 0 turns it off. The `GLYX_CANVAS_CACHE_MB` environment variable
+   * overrides it. CPU renderer only (the GPU renderers repaint differently).
+   */
+  canvasCacheMb?: number;
+  /**
    * Frame-rate ceiling (15–500) for continuous redraws: animations, video,
    * drags. Default: the monitor's refresh rate. `60` halves animation CPU on
    * a 120 Hz display. Applies to the CPU renderer; GPU and Direct2D follow
@@ -217,6 +231,17 @@ export interface AppConfig {
   license?:     string;
 }
 
+/** Who may change the runtime's settings (`settings` in the app's `glyx.config`). */
+export interface SettingsConfig {
+  /**
+   * Let the app's JavaScript change the few runtime settings marked for apps with `settings.set(...)`. Off by default: JavaScript can read
+   * settings but not change them, and developer-only settings stay out of its reach either way.
+   */
+  allowJsChanges?: boolean;
+  /** Settings, by name (`'render.labelCache'`), locked against every runtime change, DevTools included. */
+  lock?: string[];
+}
+
 export interface GlyxConfig {
   /** Machine-readable app identifier. Used as the binary filename, installer slug,
    *  and bundle ID. No spaces — use hyphens, e.g. 'my-notes'. */
@@ -240,6 +265,8 @@ export interface GlyxConfig {
   icon?:         string;
   /** Splash screen shown during JS startup. */
   splash?:       SplashConfig;
+  /** Whether the app's JavaScript may change runtime settings, and which settings are locked. */
+  settings?:     SettingsConfig;
   /** Auto-updater target repo. Requires `capabilities.updater: true` too. */
   updater?:      UpdaterConfig;
   /** JS plugin extensions. Each plugin's exported async functions are
@@ -252,6 +279,15 @@ export interface GlyxConfig {
    *  Defaults to `['en']`. Glyx trims the bundled ICU data to just these
    *  locales at build time, keeping packaged apps light. */
   locales?: string[];
+  /**
+   * Font files the app ships, so `fontFamily` can name them: `['assets/fonts/Inter.ttf']`, or objects with a `src`. Paths are
+   * relative to the project; `glyx build` copies the files next to the binary. A file (`.ttf`, `.otf`, `.ttc`) is mapped, not read
+   * whole, and registered under the family name inside it (the name your OS font viewer shows), so `fontFamily: 'Inter'` finds it;
+   * list a family's bold and italic files too. An object entry can also give a `family` to register the file under instead of the name inside it
+   * (`{ src: 'assets/fonts/Inter-Regular.ttf', family: 'Brand' }`, then `fontFamily: 'Brand'`). Fonts installed on the machine need no entry: `fontFamily: 'Cascadia Mono'` finds
+   * them by name.
+   */
+  fonts?: (string | { src: string; family?: string })[];
 }
 
 /**

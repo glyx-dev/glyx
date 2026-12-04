@@ -13,6 +13,7 @@
 pub use sqlx::sqlite::SqlitePool;
 
 use anyhow::Result;
+use futures_util::TryStreamExt;
 use sqlx::{Column, Row};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
@@ -72,18 +73,75 @@ pub async fn query(
     }
 
     let rows = q.fetch_all(pool).await?;
-    let mut result = Vec::with_capacity(rows.len());
+    Ok(rows.iter().map(row_to_map).collect())
+}
 
-    for row in &rows {
-        let mut map = serde_json::Map::new();
-        for col in row.columns() {
-            let val = get_cell_value(row, col.ordinal());
-            map.insert(col.name().to_string(), val);
-        }
-        result.push(map);
+fn row_to_map(row: &sqlx::sqlite::SqliteRow) -> serde_json::Map<String, serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    for col in row.columns() {
+        map.insert(col.name().to_string(), get_cell_value(row, col.ordinal()));
     }
+    map
+}
 
-    Ok(result)
+// ── Cursor (rows as they are read) ──────────────────────────────────────────────
+
+/// Open an existing database file for reading only, for a cursor. It is a separate connection from the app's own pool, so a long read
+/// neither holds one of the app's two connections nor blocks its writes (in WAL mode a reader and a writer do not wait for each other),
+/// and it cannot change anything: a statement that writes fails. An in-memory database has no file to open, so it has no cursor.
+pub async fn open_read_only(path: &str) -> Result<SqlitePool> {
+    if path == ":memory:" {
+        anyhow::bail!("a cursor needs a database file: an in-memory database cannot be opened a second time");
+    }
+    let opts = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .create_if_missing(false)
+        .busy_timeout(std::time::Duration::from_secs(5));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect_with(opts)
+        .await?;
+    sqlx::query("PRAGMA trusted_schema=OFF").execute(&pool).await?;
+    Ok(pool)
+}
+
+/// Run a query and hand the rows over in batches of up to `batch_rows` as they are read, instead of collecting them all: memory stays
+/// at one batch however many rows there are. `on_batch` is awaited for each batch (so a caller can wait for room before the next row is
+/// read) and returns `false` to stop (the rest is not read). Answers the number of rows handed over. `params` are bound as in [`query`].
+pub async fn query_batches<F>(
+    pool:       &SqlitePool,
+    sql:        &str,
+    params:     Vec<serde_json::Value>,
+    batch_rows: usize,
+    mut on_batch: impl FnMut(Vec<serde_json::Map<String, serde_json::Value>>) -> F,
+) -> Result<u64>
+where
+    F: std::future::Future<Output = bool>,
+{
+    let batch_rows = batch_rows.max(1);
+    let mut q = sqlx::query(sql);
+    for p in &params {
+        q = q.bind(json_to_string(p));
+    }
+    let mut rows = q.fetch(pool);
+    let mut batch = Vec::with_capacity(batch_rows.min(1024));
+    let mut total = 0u64;
+    while let Some(row) = rows.try_next().await? {
+        batch.push(row_to_map(&row));
+        if batch.len() >= batch_rows {
+            total += batch.len() as u64;
+            if !on_batch(std::mem::take(&mut batch)).await {
+                return Ok(total);
+            }
+        }
+    }
+    if !batch.is_empty() {
+        total += batch.len() as u64;
+        on_batch(batch).await;
+    }
+    Ok(total)
 }
 
 // ── Run (INSERT / UPDATE / DELETE / DDL) ──────────────────────────────────────
@@ -297,4 +355,115 @@ fn get_cell_value(row: &sqlx::sqlite::SqliteRow, idx: usize) -> serde_json::Valu
         };
     }
     serde_json::Value::Null
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+
+    fn temp_db(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("glyx-db-cursor-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("t.db").to_string_lossy().into_owned()
+    }
+
+    async fn seeded(name: &str, rows: i64) -> String {
+        let path = temp_db(name);
+        let pool = open(&path).await.unwrap();
+        run(&pool, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, score REAL)", vec![]).await.unwrap();
+        for i in 1..=rows {
+            run(&pool, "INSERT INTO t (id, name, score) VALUES (?, ?, ?)", vec![serde_json::json!(i), serde_json::json!(format!("n{i}")), serde_json::json!(i as f64 / 2.0)]).await.unwrap();
+        }
+        pool.close().await;
+        path
+    }
+
+    #[tokio::test]
+    async fn rows_come_in_batches_of_the_size_asked_for() {
+        let path = seeded("batches", 7).await;
+        let pool = open_read_only(&path).await.unwrap();
+        let mut sizes = Vec::new();
+        let mut ids = Vec::new();
+        let total = query_batches(&pool, "SELECT * FROM t ORDER BY id", vec![], 3, |rows| {
+            sizes.push(rows.len());
+            ids.extend(rows.iter().map(|r| r["id"].as_i64().unwrap()));
+            async { true }
+        }).await.unwrap();
+        assert_eq!(sizes, vec![3, 3, 1]);
+        assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(total, 7);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_row_has_the_same_shape_as_with_query() {
+        let path = seeded("shape", 2).await;
+        let pool = open_read_only(&path).await.unwrap();
+        let via_query = query(&pool, "SELECT * FROM t ORDER BY id", vec![]).await.unwrap();
+        let mut via_cursor = Vec::new();
+        query_batches(&pool, "SELECT * FROM t ORDER BY id", vec![], 100, |rows| { via_cursor.extend(rows); async { true } }).await.unwrap();
+        assert_eq!(via_query, via_cursor);
+        assert_eq!(via_cursor[1]["name"], "n2");
+        assert_eq!(via_cursor[1]["score"], 1.0);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn returning_false_stops_and_the_rest_is_not_read() {
+        let path = seeded("stop", 50).await;
+        let pool = open_read_only(&path).await.unwrap();
+        let mut batches = 0;
+        let total = query_batches(&pool, "SELECT * FROM t ORDER BY id", vec![], 10, |_| { batches += 1; let more = batches < 2; async move { more } }).await.unwrap();
+        assert_eq!(batches, 2, "asked again until it said stop");
+        assert_eq!(total, 20);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn parameters_are_bound_and_an_empty_result_is_no_batch() {
+        let path = seeded("params", 10).await;
+        let pool = open_read_only(&path).await.unwrap();
+        let mut seen = Vec::new();
+        query_batches(&pool, "SELECT id FROM t WHERE id > ? ORDER BY id", vec![serde_json::json!(8)], 5, |rows| { seen.extend(rows); async { true } }).await.unwrap();
+        assert_eq!(seen.len(), 2);
+        let mut calls = 0;
+        let total = query_batches(&pool, "SELECT id FROM t WHERE id > ?", vec![serde_json::json!(999)], 5, |_| { calls += 1; async { true } }).await.unwrap();
+        assert_eq!((calls, total), (0, 0));
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_cursor_cannot_write_and_a_bad_statement_is_an_error() {
+        let path = seeded("readonly", 1).await;
+        let pool = open_read_only(&path).await.unwrap();
+        let err = query_batches(&pool, "INSERT INTO t (id, name) VALUES (99, 'x')", vec![], 5, |_| async { true }).await.unwrap_err().to_string();
+        assert!(err.to_lowercase().contains("readonly") || err.to_lowercase().contains("read-only") || err.to_lowercase().contains("read only"), "{err}");
+        assert!(query_batches(&pool, "SELEKT nonsense", vec![], 5, |_| async { true }).await.is_err());
+        pool.close().await;
+        let again = open(&path).await.unwrap();
+        assert_eq!(query(&again, "SELECT COUNT(*) AS n FROM t", vec![]).await.unwrap()[0]["n"], 1);
+        again.close().await;
+    }
+
+    #[tokio::test]
+    async fn there_is_no_cursor_on_a_memory_database_or_a_missing_file() {
+        assert!(open_read_only(":memory:").await.unwrap_err().to_string().contains("database file"));
+        assert!(open_read_only(&temp_db("missing")).await.is_err(), "a cursor does not create the file");
+    }
+
+    #[tokio::test]
+    async fn a_cursor_reads_while_the_app_writes() {
+        let path = seeded("concurrent", 5).await;
+        let app = open(&path).await.unwrap();
+        let reader = open_read_only(&path).await.unwrap();
+        let mut n = 0;
+        query_batches(&reader, "SELECT * FROM t ORDER BY id", vec![], 2, |rows| { n += rows.len(); async { true } }).await.unwrap();
+        run(&app, "INSERT INTO t (id, name) VALUES (100, 'later')", vec![]).await.unwrap();
+        assert_eq!(n, 5);
+        let rows = query(&reader, "SELECT COUNT(*) AS n FROM t", vec![]).await.unwrap();
+        assert_eq!(rows[0]["n"], 6, "a new read sees the write");
+        reader.close().await;
+        app.close().await;
+    }
 }

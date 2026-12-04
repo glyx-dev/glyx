@@ -332,6 +332,7 @@ pub(crate) fn rebuild_layout_from_scene(
                         bold:   glyx_runtime::text_props::is_bold(props.font_weight.as_deref()),
                         italic: props.font_style.as_deref()  == Some("italic"),
                         line_height: props.line_height,
+                        font_family: glyx_runtime::text_props::font_id(&props),
                         single_line: props.text_scroll_x.is_some(),
                     };
                     layout.add_text_node(style, ctx, Some(format!("js-{}", id))).ok()?
@@ -363,6 +364,81 @@ pub(crate) fn rebuild_layout_from_scene(
             layout.set_root(wrapper_id);
         }
     }
+}
+
+/// Brings the layout tree in line with the scene after nodes were added, removed or moved, without throwing the tree away: new nodes get a
+/// layout node, removed ones lose theirs, and every container's children are set to its JS children where they differ. Taffy keeps what it has
+/// cached for the nodes that did not change, so a virtualized list that scrolls by a few rows lays out the rows that came in and the path
+/// above them, not the whole window (the full rebuild plus a layout with nothing cached was about 5 ms for the 1300 nodes of `big-table`).
+///
+/// Returns `false` when it cannot (no layout yet, the root changed), and the caller rebuilds from scratch; so does a tree that has gathered
+/// more than twice as many layout nodes as there are scene nodes (the detached children of removed nodes), to bound what is held.
+pub(crate) fn sync_layout_structure(
+    layout:  &mut LayoutTree,
+    nodes:   &mut std::collections::HashMap<u32, JsNode>,
+    root_id: u32,
+    removed: &mut Vec<taffy::NodeId>,
+) -> bool {
+    let Some(wrapper) = layout.root() else { return false };
+    let Some(root_lid) = nodes.get(&root_id).and_then(|n| n.layout_id) else { return false };
+    if layout.children(wrapper).map_or(true, |c| c != [root_lid]) { return false; }
+    if layout.node_count() > 2 * nodes.len() + 64 { return false; }
+
+    for lid in removed.drain(..) {
+        let _ = layout.remove(lid);
+    }
+
+    // The nodes reachable from the root, parents before children.
+    let mut order: Vec<u32> = Vec::with_capacity(nodes.len());
+    let mut stack = vec![root_id];
+    while let Some(id) = stack.pop() {
+        let Some(node) = nodes.get(&id) else { continue };
+        order.push(id);
+        stack.extend(node.children.iter().rev().copied());
+        if order.len() > nodes.len() { return false; } // a cycle in the scene: let the rebuild deal with it
+    }
+
+    // A layout node for each that has none yet (as a leaf; its children are set below).
+    for &id in &order {
+        let Some(node) = nodes.get(&id) else { continue };
+        if node.layout_id.is_some() { continue; }
+        let style = to_taffy_style(&node.node_type, &node.props);
+        let tag = Some(format!("js-{}", id));
+        let lid = match node.node_type {
+            NodeType::Text => {
+                let props = &node.props;
+                let font_size = props.font_size.unwrap_or(16.0);
+                let ctx = TextMeasureCtx {
+                    text: props.text.clone().unwrap_or_default(),
+                    font_size,
+                    max_height: props.number_of_lines.map(|n| n as f32 * font_size * 1.4),
+                    bold:   glyx_runtime::text_props::is_bold(props.font_weight.as_deref()),
+                    italic: props.font_style.as_deref() == Some("italic"),
+                    line_height: props.line_height,
+                    font_family: glyx_runtime::text_props::font_id(props),
+                    single_line: props.text_scroll_x.is_some(),
+                };
+                layout.add_text_node(style, ctx, tag)
+            }
+            _ => layout.add_node(style, tag),
+        };
+        match lid {
+            Ok(lid) => { if let Some(n) = nodes.get_mut(&id) { n.layout_id = Some(lid); } }
+            Err(_) => return false,
+        }
+    }
+
+    // Every container's children, where they differ from what the layout tree holds.
+    for &id in &order {
+        let Some(node) = nodes.get(&id) else { continue };
+        let Some(lid) = node.layout_id else { continue };
+        let want: SmallVec<[taffy::NodeId; 8]> = node.children.iter().filter_map(|c| nodes.get(c).and_then(|n| n.layout_id)).collect();
+        match layout.children(lid) {
+            Ok(have) if have.as_slice() == want.as_slice() => {}
+            _ => { if layout.set_children(lid, &want).is_err() { return false; } }
+        }
+    }
+    true
 }
 
 pub(crate) fn layout_props_changed(new: &NodeProps, old: &NodeProps) -> bool {
@@ -401,8 +477,12 @@ pub(crate) fn recompute_layout(state: &mut PerWindowState) {
     let Some(root_id) = state.js_root else { return };
 
     if state.layout_structure_dirty {
-        // Tree structure changed (nodes added/removed/reparented) — full rebuild.
-        rebuild_layout_from_scene(&mut state.layout, &mut state.js_nodes, root_id);
+        // Tree structure changed (nodes added/removed/reparented): bring the layout tree in line with the scene, keeping what Taffy
+        // has cached for the subtrees that did not change; a full rebuild only when that cannot be done (see `sync_layout_structure`).
+        if !sync_layout_structure(&mut state.layout, &mut state.js_nodes, root_id, &mut state.layout_removed) {
+            rebuild_layout_from_scene(&mut state.layout, &mut state.js_nodes, root_id);
+            state.layout_removed.clear();
+        }
         state.layout_structure_dirty = false;
     }
     // else: incremental path — set_style + mark_dirty already applied per-node in
@@ -479,16 +559,16 @@ pub(crate) fn recompute_layout(state: &mut PerWindowState) {
         // `TextMeasureCtx` carries it now — otherwise a node with an
         // explicit line height would key differently here than in
         // render.rs and the two paths would never share a hit.
-        let key = LabelKey::new(&ctx.text, ctx.font_size, max_w, ctx.bold, ctx.italic, ctx.line_height);
+        let key = LabelKey::new(&ctx.text, ctx.font_size, max_w, ctx.bold, ctx.italic, ctx.line_height).in_family(ctx.font_family);
         if label_cache.peek(&key).is_none() {
-            let lbl = CachedLabel::new(
+            let lbl = CachedLabel::new_in(
                 text_sys, &ctx.text, ctx.font_size, max_w,
                 [0, 0, 0, 255], // color is unused at measure time — draw-time only, not part of the key
-                ctx.bold, ctx.italic, ctx.line_height,
+                ctx.bold, ctx.italic, ctx.line_height, ctx.font_family,
             );
             label_cache.put(key, lbl);
         }
-        let label = label_cache.get(&LabelKey::new(&ctx.text, ctx.font_size, max_w, ctx.bold, ctx.italic, ctx.line_height)).unwrap();
+        let label = label_cache.get(&LabelKey::new(&ctx.text, ctx.font_size, max_w, ctx.bold, ctx.italic, ctx.line_height).in_family(ctx.font_family)).unwrap();
         // A single-line span keeps its trailing space ("Hello " + bold "world").
         let tw = if ctx.single_line { label.full_width } else { label.width } as f32;
         let th = label.text_height as f32;
@@ -535,14 +615,14 @@ pub(crate) fn update_scroll_positions(state: &PerWindowState) {
     if let Some(root_id) = state.js_root {
         let layout_cache = state.runtime.layout_cache();
         let mut cache = layout_cache.lock();
-        scroll_walk(root_id, &state.js_nodes, &state.resolved_by_id, 0.0, None, &mut cache);
+        scroll_walk(root_id, &state.js_nodes, &state.resolved_by_id, 0.0, 0.0, None, &mut cache);
     }
 }
 
 /// [x, y, width, height] in screen space of the nearest clipping ancestor.
 type ClipRect = Option<[f32; 4]>;
 
-/// High-bit key marker: `id | CONTENT_HEIGHT_KEY` stores `[0,0,0,content_h]`
+/// High-bit key marker: `id | CONTENT_HEIGHT_KEY` stores `[0,0,content_w,content_h]`
 /// for clip (scroll) nodes.  Node ids are a small counter, so the high bit
 /// never collides with a real id.
 pub(crate) const CONTENT_HEIGHT_KEY: u32 = 0x8000_0000;
@@ -564,7 +644,7 @@ pub(crate) const UNCLIPPED_KEY: u32 = 0x4000_0000;
 /// by `js_nodes.len()` — same cycle-guard pattern as `scene.rs`'s
 /// `outermost_scrolled_ancestor` (a parent-pointer cycle would otherwise spin
 /// this forever); unlike that function, this wants the NEAREST scrollable
-/// ancestor regardless of its current offset (matches `events.js`'s
+/// ancestor regardless of its current offset (matches `events.ts`'s
 /// `findScrollTarget`, which this mirrors on the native side).
 fn nearest_scroll_container(
     nodes: &std::collections::HashMap<u32, JsNode>,
@@ -669,6 +749,71 @@ fn scroll_reveal_target_impl(
     Some((scroll_id, new_offset))
 }
 
+/// The nearest ancestor of `id` that scrolls sideways (a clipping node carrying `scroll_offset_x`). It is
+/// not necessarily the nearest scroll container: a vertical list can sit inside a horizontal pane.
+fn nearest_x_scroll_container(
+    nodes: &std::collections::HashMap<u32, JsNode>,
+    id: u32,
+) -> Option<u32> {
+    let mut cur = id;
+    for _ in 0..nodes.len() {
+        let parent_id = nodes.get(&cur)?.parent?;
+        let parent = nodes.get(&parent_id)?;
+        let overflows = matches!(parent.props.overflow.as_deref(), Some("hidden" | "scroll"));
+        if (parent.props.clip.unwrap_or(false) || overflows) && parent.props.scroll_offset_x.is_some() {
+            return Some(parent_id);
+        }
+        cur = parent_id;
+    }
+    None
+}
+
+/// The horizontal twin of [`scroll_reveal_target_impl`]: the offset that brings `focus_id` into view in
+/// its nearest sideways-scrolling ancestor, from raw rects and the content width the walk published.
+fn scroll_reveal_target_x_impl(
+    nodes: &std::collections::HashMap<u32, JsNode>,
+    resolved: &std::collections::HashMap<NodeId, ResolvedLayout>,
+    cache: &std::collections::HashMap<u32, [f32; 4]>,
+    focus_id: u32,
+) -> Option<(u32, f32)> {
+    let scroll_id = nearest_x_scroll_container(nodes, focus_id)?;
+    let container = nodes.get(&scroll_id)?;
+    let current = container.props.scroll_offset_x.unwrap_or(0.0);
+
+    let focus_rl = resolved.get(&nodes.get(&focus_id)?.layout_id?)?;
+    let container_rl = resolved.get(&container.layout_id?)?;
+
+    let content_left  = focus_rl.x as f64 - container_rl.x as f64;
+    let content_right = content_left + focus_rl.width as f64;
+    let viewport_left  = current as f64;
+    let viewport_right = viewport_left + container_rl.width as f64;
+    let margin = SCROLL_REVEAL_MARGIN as f64;
+
+    let max_scroll = cache
+        .get(&(scroll_id | CONTENT_HEIGHT_KEY))
+        .map(|c| (c[2] as f64 - container_rl.width as f64).max(0.0))
+        .unwrap_or(f64::MAX);
+
+    let target = if content_left < viewport_left {
+        content_left - margin
+    } else if content_right > viewport_right {
+        content_right + margin - container_rl.width as f64
+    } else {
+        return None; // already fully visible
+    };
+    let new_offset = target.clamp(0.0, max_scroll) as f32;
+    if (new_offset - current).abs() < 0.5 {
+        return None;
+    }
+    Some((scroll_id, new_offset))
+}
+
+pub(crate) fn scroll_reveal_target_x(state: &PerWindowState, focus_id: u32) -> Option<(u32, f32)> {
+    let layout_cache = state.runtime.layout_cache();
+    let cache = layout_cache.lock();
+    scroll_reveal_target_x_impl(&state.js_nodes, &state.resolved_by_id, &cache, focus_id)
+}
+
 pub(crate) fn scroll_reveal_target(state: &PerWindowState, focus_id: u32) -> Option<(u32, f32)> {
     let layout_cache = state.runtime.layout_cache();
     let cache = layout_cache.lock();
@@ -679,6 +824,7 @@ fn scroll_walk(
     id:        u32,
     nodes:     &std::collections::HashMap<u32, JsNode>,
     resolved:  &std::collections::HashMap<NodeId, ResolvedLayout>,
+    scroll_x:  f64,
     scroll_y:  f64,
     clip_rect: ClipRect,
     cache:     &mut std::collections::HashMap<u32, [f32; 4]>,
@@ -695,12 +841,12 @@ fn scroll_walk(
         cache.remove(&(id | UNCLIPPED_KEY));
         let child_ids: SmallVec<[u32; 4]> = node.children.iter().copied().collect();
         for child_id in child_ids {
-            scroll_walk(child_id, nodes, resolved, scroll_y, clip_rect, cache);
+            scroll_walk(child_id, nodes, resolved, scroll_x, scroll_y, clip_rect, cache);
         }
         return;
     }
 
-    let visible_x = rl.x;
+    let visible_x = (rl.x as f64 - scroll_x) as f32;
     let visible_y = (rl.y as f64 - scroll_y) as f32;
     let unclipped = [visible_x, visible_y, rl.width, rl.height];
 
@@ -719,7 +865,7 @@ fn scroll_walk(
             // also get their cache entries invalidated.
             let child_ids: SmallVec<[u32; 4]> = node.children.iter().copied().collect();
             for child_id in child_ids {
-                scroll_walk(child_id, nodes, resolved, scroll_y, clip_rect, cache);
+                scroll_walk(child_id, nodes, resolved, scroll_x, scroll_y, clip_rect, cache);
             }
             return;
         }
@@ -751,6 +897,33 @@ fn scroll_walk(
     let overflows = matches!(node.props.overflow.as_deref(), Some("hidden" | "scroll"));
     let is_clip = node.props.clip.unwrap_or(false) || overflows;
 
+    // Horizontal scrolling is opt-in (see `render_subtree`): only a node carrying `scroll_offset_x` has a
+    // content width and shifts its children sideways.
+    let own_x = node.props.scroll_offset_x;
+    let max_child_right: f64 = if is_clip && own_x.is_some() {
+        node.children.iter()
+            .filter_map(|&cid| {
+                let cn   = nodes.get(&cid)?;
+                let clid = cn.layout_id?;
+                resolved.get(&clid).copied().map(|crl| (crl.x + crl.width) as f64)
+            })
+            .fold(f64::NEG_INFINITY, f64::max)
+    } else {
+        f64::NEG_INFINITY
+    };
+    let mut content_w = 0.0f32;
+    let child_scroll_x = match own_x {
+        None => scroll_x,
+        Some(ox) if is_clip && max_child_right.is_finite() => {
+            let pad = match node.props.padding { Some(LengthValue::Px(px)) => px as f64, _ => 0.0 };
+            content_w = (max_child_right + pad - rl.x as f64).max(0.0) as f32;
+            let max_s = (max_child_right + pad - (rl.x as f64 + rl.width as f64)).max(0.0);
+            scroll_x + (ox as f64).min(max_s).max(0.0)
+        }
+        Some(ox) if is_clip => scroll_x + (ox as f64).max(0.0),
+        Some(ox) => scroll_x + ox as f64,
+    };
+
     let child_scroll_y = {
         let raw = scroll_y + node.props.scroll_offset_y.unwrap_or(0.0) as f64;
         if is_clip {
@@ -770,7 +943,7 @@ fn scroll_walk(
                 // __glyx_getLayout can report it as `contentHeight` — JS ScrollView
                 // uses it to clamp wheel/scrollbar scrolling to real content.
                 let content_h = (max_child_bottom + pad - rl.y as f64).max(0.0) as f32;
-                cache.insert(id | CONTENT_HEIGHT_KEY, [0.0, 0.0, 0.0, content_h]);
+                cache.insert(id | CONTENT_HEIGHT_KEY, [0.0, 0.0, content_w, content_h]);
                 let max_s = (max_child_bottom + pad - (rl.y as f64 + rh)).max(0.0);
                 raw.min(max_s).max(0.0)
             } else {
@@ -792,7 +965,7 @@ fn scroll_walk(
 
     let child_ids: SmallVec<[u32; 4]> = node.children.iter().copied().collect();
     for child_id in child_ids {
-        scroll_walk(child_id, nodes, resolved, child_scroll_y, child_clip, cache);
+        scroll_walk(child_id, nodes, resolved, child_scroll_x, child_scroll_y, child_clip, cache);
     }
 }
 
@@ -973,6 +1146,92 @@ mod scroll_reveal_tests {
     use super::*;
     use std::collections::HashMap;
 
+    /// A small scene: a column holding `count` fixed-height rows, each a row of two boxes.
+    fn row_scene(rows: &[u32]) -> std::collections::HashMap<u32, JsNode> {
+        use glyx_runtime::bindings::{LengthValue, NodeProps};
+        let boxed = |w: f32, h: f32| NodeProps { width: Some(LengthValue::Px(w)), height: Some(LengthValue::Px(h)), ..NodeProps::default() };
+        let mut nodes = std::collections::HashMap::new();
+        let mut list = JsNode::new(NodeType::View, NodeProps { flex_direction: Some("column".into()), ..boxed(300.0, 1000.0) });
+        for &r in rows {
+            let (row_id, a, b) = (100 + r * 3, 101 + r * 3, 102 + r * 3);
+            let mut row = JsNode::new(NodeType::View, NodeProps { flex_direction: Some("row".into()), ..boxed(300.0, 20.0 + (r % 3) as f32) });
+            row.parent = Some(1);
+            for (id, w) in [(a, 40.0 + r as f32), (b, 60.0)] {
+                let mut n = JsNode::new(NodeType::View, boxed(w, 10.0));
+                n.parent = Some(row_id);
+                nodes.insert(id, n);
+                row.children.push(id);
+            }
+            list.children.push(row_id);
+            nodes.insert(row_id, row);
+        }
+        nodes.insert(1, list);
+        nodes
+    }
+
+    /// Every node's place after a layout of the scene, keyed by JS id.
+    fn placed(layout: &mut LayoutTree, nodes: &std::collections::HashMap<u32, JsNode>) -> Vec<(u32, [f32; 4])> {
+        let mut resolved = Vec::new();
+        layout.compute_with_measure(400.0, 1200.0, &mut resolved, |_, _, _, _, _| taffy::prelude::Size::ZERO).unwrap();
+        let by_layout: std::collections::HashMap<_, _> = resolved.into_iter().collect();
+        let mut out: Vec<(u32, [f32; 4])> = nodes.iter()
+            .filter_map(|(&id, n)| by_layout.get(&n.layout_id?).map(|r| (id, [r.x, r.y, r.width, r.height])))
+            .collect();
+        out.sort_by_key(|(id, _)| *id);
+        out
+    }
+
+    #[test]
+    fn syncing_the_layout_tree_gives_the_places_a_full_rebuild_gives() {
+        // A window of rows that advances: rows leave at the top, new ones arrive at the bottom, one is swapped for another.
+        let mut layout = LayoutTree::new();
+        let mut nodes = row_scene(&[0, 1, 2, 3, 4, 5]);
+        rebuild_layout_from_scene(&mut layout, &mut nodes, 1);
+        let before = placed(&mut layout, &nodes);
+        assert!(!before.is_empty());
+        let mut removed = Vec::new();
+
+        for step in 1..8u32 {
+            // Drop the first row (and its boxes), add one at the end, as a scroll of one row does.
+            let first = nodes.get(&1).unwrap().children[0];
+            let gone: Vec<u32> = std::iter::once(first).chain(nodes.get(&first).unwrap().children.iter().copied()).collect();
+            for g in gone {
+                if let Some(lid) = nodes.get(&g).and_then(|n| n.layout_id) { removed.push(lid); }
+                nodes.remove(&g);
+            }
+            nodes.get_mut(&1).unwrap().children.retain(|c| *c != first);
+            let fresh = row_scene(&[5 + step]);
+            for (id, mut n) in fresh {
+                if id == 1 { continue; }
+                if n.parent == Some(1) { nodes.get_mut(&1).unwrap().children.push(id); }
+                n.layout_id = None;
+                nodes.insert(id, n);
+            }
+            assert!(sync_layout_structure(&mut layout, &mut nodes, 1, &mut removed), "step {step} fell back");
+            let synced = placed(&mut layout, &nodes);
+
+            // The same scene laid out from scratch.
+            let mut fresh_layout = LayoutTree::new();
+            let mut copy: std::collections::HashMap<u32, JsNode> = nodes.iter().map(|(&id, n)| {
+                let mut c = JsNode::new(n.node_type.clone(), n.props.clone());
+                c.parent = n.parent;
+                c.children = n.children.clone();
+                (id, c)
+            }).collect();
+            rebuild_layout_from_scene(&mut fresh_layout, &mut copy, 1);
+            assert_eq!(synced, placed(&mut fresh_layout, &copy), "step {step}");
+        }
+        // Nothing piled up: the tree holds about what the scene does.
+        assert!(layout.node_count() <= nodes.len() + 2, "{} layout nodes for {} scene nodes", layout.node_count(), nodes.len());
+    }
+
+    #[test]
+    fn syncing_declines_when_there_is_no_layout_yet() {
+        let mut layout = LayoutTree::new();
+        let mut nodes = row_scene(&[0]);
+        assert!(!sync_layout_structure(&mut layout, &mut nodes, 1, &mut Vec::new()));
+    }
+
     fn node_with_layout(parent: Option<u32>, children: &[u32], layout_id: u64) -> JsNode {
         let mut n = JsNode::new(NodeType::View, NodeProps::default());
         n.parent = parent;
@@ -1047,15 +1306,94 @@ mod scroll_reveal_tests {
         resolved.insert(NodeId::from(3u64), ResolvedLayout { x: 0.0, y: 0.0, width: 100.0, height: 20.0 });
 
         let mut cache = HashMap::new();
-        scroll_walk(1, &nodes, &resolved, 0.0, None, &mut cache);
+        scroll_walk(1, &nodes, &resolved, 0.0, 0.0, None, &mut cache);
         assert_eq!(cache[&2], [0.0, 50.0, 100.0, 50.0], "plain entry is the visible part");
         assert_eq!(cache[&(2 | UNCLIPPED_KEY)], [0.0, 50.0, 100.0, 100.0], "full box published");
         assert!(!cache.contains_key(&(3 | UNCLIPPED_KEY)), "unclipped node needs no extra entry");
 
         // Child 2 moves fully inside: its stale unclipped entry must go.
         resolved.insert(NodeId::from(2u64), ResolvedLayout { x: 0.0, y: 20.0, width: 100.0, height: 30.0 });
-        scroll_walk(1, &nodes, &resolved, 0.0, None, &mut cache);
+        scroll_walk(1, &nodes, &resolved, 0.0, 0.0, None, &mut cache);
         assert!(!cache.contains_key(&(2 | UNCLIPPED_KEY)));
+    }
+
+    #[test]
+    fn scroll_walk_shifts_a_sideways_scroller_and_publishes_its_content_width() {
+        // 1 = clip container 100x100 that scrolls sideways (offset 60); 2 = child at x 0..300;
+        // 3 = child at x 120..220, outside the viewport until scrolled.
+        let mut nodes = HashMap::new();
+        let mut container = node_with_layout(None, &[2, 3], 1);
+        container.props.clip = Some(true);
+        container.props.scroll_offset_x = Some(60.0);
+        nodes.insert(1, container);
+        nodes.insert(2, node_with_layout(Some(1), &[], 2));
+        nodes.insert(3, node_with_layout(Some(1), &[], 3));
+        let mut resolved = HashMap::new();
+        resolved.insert(NodeId::from(1u64), ResolvedLayout { x: 0.0, y: 0.0, width: 100.0, height: 100.0 });
+        resolved.insert(NodeId::from(2u64), ResolvedLayout { x: 0.0, y: 0.0, width: 300.0, height: 20.0 });
+        resolved.insert(NodeId::from(3u64), ResolvedLayout { x: 120.0, y: 30.0, width: 100.0, height: 20.0 });
+
+        let mut cache = HashMap::new();
+        scroll_walk(1, &nodes, &resolved, 0.0, 0.0, None, &mut cache);
+        assert_eq!(cache[&(1 | CONTENT_HEIGHT_KEY)][2], 300.0, "content width published");
+        assert_eq!(cache[&2], [0.0, 0.0, 100.0, 20.0], "the wide child is clipped to the viewport");
+        assert_eq!(cache[&3], [60.0, 30.0, 40.0, 20.0], "child 3 slid in from x=120 to x=60, clipped at 100");
+
+        // Past the end it clamps: 300 of content in 100 gives at most 200.
+        nodes.get_mut(&1).unwrap().props.scroll_offset_x = Some(999.0);
+        scroll_walk(1, &nodes, &resolved, 0.0, 0.0, None, &mut cache);
+        assert_eq!(cache[&3], [0.0, 30.0, 20.0, 20.0], "clamped at 200: child 3 (x -80..20) keeps 20px in view, not none");
+
+        // Without the prop, wide content never shifts and no width is published.
+        nodes.get_mut(&1).unwrap().props.scroll_offset_x = None;
+        scroll_walk(1, &nodes, &resolved, 0.0, 0.0, None, &mut cache);
+        assert_eq!(cache[&(1 | CONTENT_HEIGHT_KEY)][2], 0.0);
+        assert_eq!(cache[&3], [-9999.0, -9999.0, 0.0, 0.0], "child 3 starts beyond the viewport edge");
+    }
+
+    /// A sideways scroller (id 1, 100 wide, offset `offset`) holding a vertical list (id 2, clip, no x offset)
+    /// whose rows (ids 3..) are 100 wide each, side by side; row 4 sits at x 150..250.
+    fn x_sample(offset: f32) -> (HashMap<u32, JsNode>, HashMap<NodeId, ResolvedLayout>, HashMap<u32, [f32; 4]>) {
+        let mut nodes = HashMap::new();
+        let mut pane = node_with_layout(None, &[2], 1);
+        pane.props.clip = Some(true);
+        pane.props.scroll_offset_x = Some(offset);
+        nodes.insert(1, pane);
+        let mut list = node_with_layout(Some(1), &[3, 4], 2);
+        list.props.clip = Some(true);
+        nodes.insert(2, list);
+        nodes.insert(3, node_with_layout(Some(2), &[], 3));
+        nodes.insert(4, node_with_layout(Some(2), &[], 4));
+        let mut resolved = HashMap::new();
+        resolved.insert(NodeId::from(1u64), ResolvedLayout { x: 0.0, y: 0.0, width: 100.0, height: 100.0 });
+        resolved.insert(NodeId::from(2u64), ResolvedLayout { x: 0.0, y: 0.0, width: 400.0, height: 100.0 });
+        resolved.insert(NodeId::from(3u64), ResolvedLayout { x: 0.0, y: 0.0, width: 100.0, height: 20.0 });
+        resolved.insert(NodeId::from(4u64), ResolvedLayout { x: 150.0, y: 0.0, width: 100.0, height: 20.0 });
+        let mut cache = HashMap::new();
+        cache.insert(1 | CONTENT_HEIGHT_KEY, [0.0, 0.0, 400.0, 100.0]);
+        (nodes, resolved, cache)
+    }
+
+    #[test]
+    fn a_node_beyond_the_right_edge_reveals_on_the_sideways_scroller_not_the_list() {
+        let (nodes, resolved, cache) = x_sample(0.0);
+        // The list (id 2) is the nearest clip container, but only the pane (id 1) scrolls sideways.
+        assert_eq!(nearest_scroll_container(&nodes, 4), Some(2));
+        assert_eq!(nearest_x_scroll_container(&nodes, 4), Some(1));
+        // Row 4 spans x 150..250 in a 100 wide viewport: scroll so its right edge lands 8px inside.
+        assert_eq!(scroll_reveal_target_x_impl(&nodes, &resolved, &cache, 4), Some((1, 158.0)));
+    }
+
+    #[test]
+    fn a_node_left_of_the_viewport_and_one_already_visible() {
+        let (nodes, resolved, cache) = x_sample(200.0);
+        // Scrolled to 200: row 3 (x 0..100) is off to the left; its left edge goes 8px inside.
+        assert_eq!(scroll_reveal_target_x_impl(&nodes, &resolved, &cache, 3), Some((1, 0.0)));
+        let (nodes, resolved, cache) = x_sample(150.0);
+        // Scrolled to 150: row 4 (x 150..250) fills the viewport exactly, so nothing moves.
+        assert_eq!(scroll_reveal_target_x_impl(&nodes, &resolved, &cache, 4), None);
+        // Nothing scrolls sideways above the root.
+        assert_eq!(scroll_reveal_target_x_impl(&nodes, &resolved, &cache, 1), None);
     }
 
     #[test]

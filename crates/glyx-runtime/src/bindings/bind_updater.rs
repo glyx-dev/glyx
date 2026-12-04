@@ -10,7 +10,8 @@ use super::*;
 //
 //   CI signs release binary with UPDATE_SIGNING_KEY (private, never committed)
 //   → .sig sidecar uploaded alongside each GitHub Release asset
-//   → glyx-verify::UPDATE_PUBKEY (embedded) verifies before applying
+//   → glyx-verify::verify_update checks it before applying: against the app's own keys (`updater.publicKeys` in its config) when it
+//     declares any, otherwise against Glyx's built-in UPDATE_PUBKEY
 //
 // Set in glyx.config: updater: { owner, repo, binName }
 
@@ -191,9 +192,7 @@ pub fn updater_update_callback(
             }
 
             // 4. Verify signature before touching the running exe.
-            let verify_result = glyx_verify::verify_signed_file(
-                &tmp_bin, &tmp_sig, &glyx_verify::UPDATE_PUBKEY,
-            );
+            let verify_result = glyx_verify::verify_update_file_bytes(&tmp_bin, &tmp_sig).map(|_| ());
             // Clean up temp sig regardless.
             let _ = std::fs::remove_file(&tmp_sig);
 
@@ -206,6 +205,12 @@ pub fn updater_update_callback(
             // 5. Replace the running executable.
             let current_exe = std::env::current_exe()
                 .map_err(|e| format!("could not locate current exe: {e}"))?;
+            // Keep the executable that is about to be replaced, so an update that does not start can be undone (see update_guard).
+            if let Some(dir) = crate::update_guard::updates_dir() {
+                if let Err(e) = crate::update_guard::keep_previous_binary(&dir, &current_exe, &latest.version) {
+                    log::warn!("[updater] could not keep the current executable for a rollback ({e}); updating without one");
+                }
+            }
             self_update::Move::from_source(&tmp_bin)
                 .replace_using_temp(&tmp_dir.join("_glyx_replace_tmp"))
                 .to_dest(&current_exe)
@@ -344,12 +349,16 @@ pub fn updater_download_js_callback(
             let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
 
             // Verify signature BEFORE writing anything to disk.
-            glyx_verify::verify_ed25519(&glyx_verify::UPDATE_PUBKEY, &bytes, &sig_bytes)
+            glyx_verify::verify_update(&bytes, &sig_bytes)
                 .map_err(|e| format!("JS bundle signature invalid - update rejected: {e}"))?;
 
             let js = String::from_utf8(bytes.to_vec())
                 .map_err(|e| format!("JS bundle is not valid UTF-8: {e}"))?;
 
+            // A bundle that already failed here and was rolled back is not staged again.
+            if crate::update_guard::updates_dir().is_some_and(|d| crate::update_guard::js_is_known_bad(&d, js.as_bytes())) {
+                return Err("this JS update failed to start on this machine before and was rolled back; not applying it again".to_string());
+            }
             let staging = pending_js_staging_path()
                 .ok_or_else(|| "could not determine staging path".to_string())?;
             let sig_path = pending_js_sig_path()
@@ -503,6 +512,115 @@ pub fn backend_call_callback(
         return;
     }
 
+    dispatch_rust_backend_command(scope, state, &name, args_json, &mut rv, false);
+}
+
+/// `__glyx_backend_call2(name, args)` — `backend_call_callback` without the JSON round trip for JS
+/// plugins, which share the caller's heap.
+///
+///  * A JS plugin command is called with `args` exactly as given (no stringify on the JS side, no
+///    parse here), and whatever it returns comes back untouched: a promise, or a plain value for a
+///    plugin function that is not `async`. A string result stays a string.
+///  * A Rust command takes JSON, so `args` is stringified here (`undefined` becomes `{}`), and the
+///    promise returned is marked `__glyxRaw = true`: it resolves with the command's JSON string,
+///    which the caller parses. That is how the caller tells the two apart.
+pub fn backend_call_value_callback(
+    scope: &mut v8::PinScope<'_, '_, v8::Context>,
+    args:   v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let ctx = scope.get_current_context();
+    let scope = &mut v8::ContextScope::new(scope, ctx);
+    let data  = args.data();
+    let ext   = v8::Local::<v8::External>::try_from(data).unwrap();
+    let state = unsafe { &*(ext.value() as *const AsyncState) };
+
+    let name = v8_arg_to_string(scope, &args, 0);
+    let arg  = args.get(1);
+
+    if let Some(global_fn) = state.js_backend_commands.get(&name) {
+        let fn_local = v8::Local::new(scope, global_fn);
+        let global = ctx.global(scope);
+        // If the plugin throws, the exception stays pending and reaches the caller.
+        if let Some(ret) = fn_local.call(scope, global.into(), &[arg]) { rv.set(ret); }
+        return;
+    }
+
+    if let Some(cmd) = state.backend_commands.get(&name) {
+        if let Some(bin) = cmd.binary.clone() {
+            dispatch_binary_command(scope, state, &name, cmd, bin, arg, &mut rv);
+            return;
+        }
+    }
+
+    let args_json = if arg.is_undefined() {
+        "{}".to_string()
+    } else {
+        v8::json::stringify(scope, arg)
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_else(|| "{}".to_string())
+    };
+    dispatch_rust_backend_command(scope, state, &name, args_json, &mut rv, true);
+}
+
+/// The bytes an `ArrayBuffer` or any typed array / `DataView` holds (a view only the part it covers).
+fn v8_bytes_of(arg: v8::Local<v8::Value>) -> Option<Vec<u8>> {
+    if let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(arg) {
+        let mut out = vec![0u8; view.byte_length()];
+        view.copy_contents(&mut out);
+        return Some(out);
+    }
+    if let Ok(buffer) = v8::Local::<v8::ArrayBuffer>::try_from(arg) {
+        let store = buffer.get_backing_store();
+        return Some(store.iter().map(|b| b.get()).collect());
+    }
+    None
+}
+
+/// A binary command (`add_bytes`) called through `__glyx_backend_call2`: the argument must be bytes,
+/// the answer is an `ArrayBuffer` (see `take_binary_result` in the tick that settles it).
+fn dispatch_binary_command(
+    scope: &mut v8::PinScope<'_, '_, v8::Context>,
+    state: &AsyncState,
+    name: &str,
+    cmd: &crate::RegisteredCommand,
+    bin: crate::BinaryCommandFn,
+    arg: v8::Local<v8::Value>,
+    rv: &mut v8::ReturnValue,
+) {
+    let (resolver, promise, queue_clone, redraw) = make_promise(scope, state);
+    rv.set(promise.into());
+
+    let reject = |msg: String| {
+        queue_clone.lock().push_back(Completion { resolver_ptr: resolver, result: Err(msg) });
+        if let Some(r) = &redraw { r(); }
+    };
+    if let Err(e) = crate::command_capabilities_ok(cmd, glyx_security::get()) {
+        return reject(format!("backend.{name}: {e}"));
+    }
+    let Some(bytes) = v8_bytes_of(arg) else {
+        return reject(format!("backend.{name}: expects an ArrayBuffer or a typed array"));
+    };
+    let queue = queue_clone.clone();
+    state.tokio.spawn(crate::as_window(state.my_handle, async move {
+        let result = crate::run_binary_command(bin, bytes).await;
+        queue.lock().push_back(Completion { resolver_ptr: resolver, result });
+        if let Some(r) = redraw { r(); }
+    }));
+}
+
+/// The Rust-command half of the two backend-call callbacks: capability check, then the async
+/// handler on the Tokio runtime, answered through a promise. `mark_raw` tags that promise
+/// (`__glyxRaw = true`) for `__glyx_backend_call2`.
+fn dispatch_rust_backend_command(
+    scope: &mut v8::PinScope<'_, '_, v8::Context>,
+    state: &AsyncState,
+    name: &str,
+    args_json: String,
+    rv: &mut v8::ReturnValue,
+    mark_raw: bool,
+) {
+    let name = name.to_string();
     // Checked here (not just once at plugin-load time) so a command
     // registered via `add_gated` enforces its required capabilities on
     // every call, the same way JS plugins are capability-gated.
@@ -515,15 +633,21 @@ pub fn backend_call_callback(
     };
 
     let (resolver, promise, queue_clone, redraw) = make_promise(scope, state);
+    if mark_raw {
+        let key   = v8::String::new(scope, "__glyxRaw").unwrap();
+        let value = v8::Boolean::new(scope, true);
+        let obj: v8::Local<v8::Object> = promise.into();
+        let _ = obj.set(scope, key.into(), value.into());
+    }
     rv.set(promise.into());
 
     match dispatch {
         Ok(handler) => {
-            state.tokio.spawn(async move {
+            state.tokio.spawn(crate::as_window(state.my_handle, async move {
                 let result = handler(args_json).await;
                 queue_clone.lock().push_back(Completion { resolver_ptr: resolver, result });
                 if let Some(r) = redraw { r(); }
-            });
+            }));
         }
         Err(msg) => {
             queue_clone.lock().push_back(Completion { resolver_ptr: resolver, result: Err(msg) });

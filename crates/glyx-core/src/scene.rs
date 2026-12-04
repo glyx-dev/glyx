@@ -3,10 +3,21 @@ use smallvec::SmallVec;
 use crate::layout::layout_props_changed;
 use crate::render_props::{parse_box_shadow, parse_gradient, parse_transform};
 
+/// The stream mode to ask a camera for given the size (pixels) its preview will be shown at: the smallest frame that is at least that big and
+/// runs at 15 frames a second or more (else the largest there is), so a small preview does not decode full-size frames.
+#[cfg(feature = "camera")]
+fn pick_camera_format(formats: &[nokhwa::utils::CameraFormat], hint: (u32, u32)) -> Option<nokhwa::utils::CameraFormat> {
+    let area = |f: &nokhwa::utils::CameraFormat| u64::from(f.width()) * u64::from(f.height());
+    let big_enough = |f: &&nokhwa::utils::CameraFormat| f.width() >= hint.0 && f.height() >= hint.1;
+    formats.iter().filter(big_enough).filter(|f| f.frame_rate() >= 15).min_by_key(|f| (area(f), std::cmp::Reverse(f.frame_rate())))
+        .or_else(|| formats.iter().filter(big_enough).min_by_key(|f| (area(f), std::cmp::Reverse(f.frame_rate()))))
+        .or_else(|| formats.iter().max_by_key(|f| (area(f), f.frame_rate())))
+        .copied()
+}
+
 /// Locate the ffmpeg binary.
 /// Priority: `FFMPEG_PATH` env var → ffmpeg-sidecar (dev) → common install locations → PATH.
-#[cfg(feature = "camera")]
-fn find_ffmpeg() -> String {
+pub(crate) fn find_ffmpeg() -> String {
     // 1. Explicit override.
     if let Ok(p) = std::env::var("FFMPEG_PATH") {
         if !p.is_empty() { return p; }
@@ -278,55 +289,71 @@ pub(crate) fn tick_transitions(state: &mut PerWindowState) -> bool {
 /// React to commit the new offset, and one of slack.
 pub(crate) const PRECISE_SCROLL_FRAMES: u8 = 3;
 
-/// A ScrollView's new `scrollOffsetY` becomes a spring target instead of a
-/// jump. `props.scroll_offset_y` is rewritten to the offset to *display* now,
+/// A ScrollView's new `scrollOffsetY` / `scrollOffsetX` becomes a spring target instead of a
+/// jump. `props.scroll_offset_y` / `_x` is rewritten to the offset to *display* now,
 /// so everything downstream (render, hit-testing, damage, the scrollbar thumb)
 /// keeps reading one field and needs no idea a spring exists. Snaps when the
 /// scrollbar thumb is being dragged (it must track the pointer 1:1), when the
 /// input is from a touchpad, or while devtools has the motion clock paused.
+/// Each axis has its own spring, so a diagonal wheel move eases both together.
 fn sync_scroll(state: &mut PerWindowState, id: u32, props: &mut NodeProps) {
-    if props.smooth_scroll != Some(true) || motion::reduced() {
-        state.scroll_springs.remove(&id);
+    sync_scroll_axis(state, id, props, false);
+    sync_scroll_axis(state, id, props, true);
+}
+
+fn sync_scroll_axis(state: &mut PerWindowState, id: u32, props: &mut NodeProps, horizontal: bool) {
+    let key = (id, horizontal);
+    // The offset field this axis lives in, for the incoming props and for the node as it is now.
+    let (new_offset, old_offset) = match (horizontal, state.js_nodes.get(&id)) {
+        (false, node) => (&mut props.scroll_offset_y, node.and_then(|n| n.props.scroll_offset_y)),
+        (true, node)  => (&mut props.scroll_offset_x, node.and_then(|n| n.props.scroll_offset_x)),
+    };
+    if props.smooth_scroll != Some(true) || motion::reduced() || (horizontal && new_offset.is_none()) {
+        state.scroll_springs.remove(&key);
         return;
     }
-    let Some(node) = state.js_nodes.get(&id) else { return };
-    let target = props.scroll_offset_y.unwrap_or(0.0) as f64;
+    if state.js_nodes.get(&id).is_none() { return; }
+    let target = new_offset.unwrap_or(0.0) as f64;
 
-    if let Some(sp) = state.scroll_springs.get_mut(&id) {
+    if let Some(sp) = state.scroll_springs.get_mut(&key) {
         if sp.target == target {
             // Same target re-sent by an unrelated re-render: keep easing.
-            props.scroll_offset_y = Some(sp.pos as f32);
+            *new_offset = Some(sp.pos as f32);
             return;
         }
     }
 
-    let shown = state.scroll_springs.get(&id).map_or(node.props.scroll_offset_y.unwrap_or(0.0) as f64, |s| s.pos);
+    let shown = state.scroll_springs.get(&key).map_or(old_offset.unwrap_or(0.0) as f64, |s| s.pos);
     let dragging = state.scrollbar_drag.as_ref().map_or(false, |d| d.node_id == id);
     let precise  = state.precise_scroll_frames > 0;
     if dragging || precise || state.motion_clock.paused() || (shown - target).abs() < 0.5 {
-        state.scroll_springs.remove(&id);
+        state.scroll_springs.remove(&key);
         return;
     }
 
     let now = state.motion_clock.now();
-    let sp = state.scroll_springs.entry(id).or_insert_with(|| motion::ScrollSpring::new(shown, target, now));
+    let sp = state.scroll_springs.entry(key).or_insert_with(|| motion::ScrollSpring::new(shown, target, now));
     sp.retarget(target);
-    props.scroll_offset_y = Some(sp.pos as f32);
+    *new_offset = Some(sp.pos as f32);
     (state.request_redraw)();
 }
 
 /// Advance every smooth-scroll spring one frame, writing the displayed offset
 /// into the node and marking it (and, since leaf scenes bake in absolute
-/// y-positions, its descendants) dirty. `true` while any spring still moves.
+/// positions, its descendants) dirty. `true` while any spring still moves.
 pub(crate) fn tick_scroll(state: &mut PerWindowState) -> bool {
     if state.scroll_springs.is_empty() || state.motion_clock.paused() { return false; }
     let now = state.motion_clock.now();
     let (nodes, dirty, cascade) = (&mut state.js_nodes, &mut state.dirty_nodes, &mut state.descendant_cascade_nodes);
     let mut running = false;
-    state.scroll_springs.retain(|&id, sp| {
+    state.scroll_springs.retain(|&(id, horizontal), sp| {
         let Some(node) = nodes.get_mut(&id) else { return false };
         let moving = sp.step(now);
-        node.props.scroll_offset_y = Some(sp.pos as f32);
+        if horizontal {
+            node.props.scroll_offset_x = Some(sp.pos as f32);
+        } else {
+            node.props.scroll_offset_y = Some(sp.pos as f32);
+        }
         dirty.insert(id);
         cascade.insert(id);
         running |= moving;
@@ -438,8 +465,9 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
     { state.a11y_dirty = true; }
     let mut layout_changed   = false;
     // Tracks whether the Taffy tree structure itself changed (nodes added / removed /
-    // reparented).  When only style props changed we skip the full rebuild and rely
-    // on the incremental mark_dirty path already applied per-node below.
+    // reparented).  When only style props changed the layout tree is left as it is and the
+    // incremental mark_dirty path already applied per-node below does the work; a structure change
+    // is synced into it by `layout::sync_layout_structure`.
     let mut structure_changed = false;
     for cmd in commands {
         match cmd {
@@ -531,13 +559,14 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
                 // Check layout-prop changes before mutating — need old props for comparison.
                 // Also detect prop changes that must cascade dirty state to all descendants:
                 //   • opacity  — child_opacity is a running product; parent change affects leaves
-                //   • scroll_offset_y — absolute y-positions are baked into cached leaf scenes
+                //   • scroll_offset_x / _y — absolute positions are baked into cached leaf scenes
                 // Other visual changes (background, border, shadow, transform) do NOT cascade
                 // because they are rendered at the container level and leave leaf scenes intact.
                 let (changed, opt_lid, opt_nt, needs_cascade) =
                     if let Some(node) = state.js_nodes.get(&id) {
                         let cascade = node.props.opacity         != props.opacity
-                                   || node.props.scroll_offset_y != props.scroll_offset_y;
+                                   || node.props.scroll_offset_y != props.scroll_offset_y
+                                   || node.props.scroll_offset_x != props.scroll_offset_x;
                         if layout_props_changed(&props, &node.props) {
                             (true, node.layout_id, Some(node.node_type.clone()), cascade)
                         } else {
@@ -621,7 +650,7 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
                 if changed {
                     layout_changed = true;
                     // Incremental path: update Taffy style in-place + mark dirty.
-                    // No structure change — skip full rebuild in recompute_layout.
+                    // No structure change — nothing to sync in recompute_layout.
                     if let (Some(lid), Some(nt)) = (opt_lid, opt_nt) {
                         let new_style = layout::to_taffy_style(&nt, &props);
                         let _ = state.layout.set_style(lid, new_style);
@@ -645,6 +674,7 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
                                 bold:   glyx_runtime::text_props::is_bold(props.font_weight.as_deref()),
                                 italic: props.font_style.as_deref()  == Some("italic"),
                                 line_height: props.line_height,
+                                font_family: glyx_runtime::text_props::font_id(&props),
                                 single_line: props.text_scroll_x.is_some(),
                             };
                             let _ = state.layout.set_text_ctx(lid, ctx);
@@ -664,9 +694,11 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
                 }
                 // Also clean up canvas data and any running motion for this node.
                 state.canvas_cmds.remove(&id);
+                state.canvas_pixels.invalidate(id);
                 state.transitions.remove(&id);
                 state.animations.remove(&id);
-                state.scroll_springs.remove(&id);
+                state.scroll_springs.remove(&(id, false));
+                state.scroll_springs.remove(&(id, true));
                 state.canvas_tweens.remove(&id);
                 state.canvas_size.remove(&id);
                 state.canvas_cadence.remove(&id);
@@ -700,6 +732,7 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
                     .get(&id)
                     .map(|n| (n.children.clone(), n.parent))
                     .unwrap_or_default();
+                if let Some(lid) = state.js_nodes.get(&id).and_then(|n| n.layout_id) { state.layout_removed.push(lid); }
                 state.js_nodes.remove(&id);
                 for cid in orphan_children {
                     if let Some(child) = state.js_nodes.get_mut(&cid) {
@@ -737,8 +770,12 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
                         reveal_focus_if_needed(state, new_focus);
                     }
                 }
-                // Clean up all per-node state for the removed node.
-                state.dirty_nodes.remove(&id);
+                // Keep the removed id in dirty_nodes until this frame's damage is
+                // computed. compute_frame_damage erases where it was last drawn
+                // (prev_visual); the parent's own bounds miss an overflowing child
+                // such as a dropdown, tooltip or shadow. record_visual_bounds then
+                // drops the dead entry after the frame.
+                state.dirty_nodes.insert(id);
                 state.dirty_subtrees.remove(&id);
                 state.prev_resolved.remove(&id);
                 state.scene_cache.remove(&id);
@@ -799,7 +836,12 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
                 // nowhere for composed text to go.
                 state.window.set_ime_allowed(id.is_some());
             }
+            SceneCommand::CanvasExport { id, req_id, width, height, scale, region, raw } => {
+                // Rendered right here, after the canvas's own draws (they are in this same command list).
+                crate::canvas_export::handle(state, id, req_id, width, height, scale, region, raw);
+            }
             SceneCommand::CanvasUpdate { id, cmds, append } => {
+                state.canvas_pixels.invalidate(id);
                 if append {
                     // Overflow continuation: extend the existing command list.
                     // The frame is still being assembled, so nothing eases.
@@ -833,18 +875,13 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
                 }
             }
             #[cfg(feature = "camera")]
-            SceneCommand::OpenCamera { handle_id, device_index } => {
-                let frame_buf       = Arc::new(Mutex::new(None::<(u32, u32, Vec<u8>)>));
-                let last_raw_frame  = Arc::new(Mutex::new(None::<(u32, u32, Vec<u8>)>));
-                let stop_flag       = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let capture_fps     = Arc::new(std::sync::atomic::AtomicU32::new(30));
-                let record_frame_tx = Arc::new(Mutex::new(None::<std::sync::mpsc::SyncSender<(u32, u32, Vec<u8>)>>));
-                let buf_clone      = Arc::clone(&frame_buf);
-                let raw_clone      = Arc::clone(&last_raw_frame);
-                let stop_clone     = Arc::clone(&stop_flag);
-                let fps_clone      = Arc::clone(&capture_fps);
-                let rec_tx_clone   = Arc::clone(&record_frame_tx);
-                let redraw         = Arc::clone(&state.request_redraw);
+            SceneCommand::OpenCamera { handle_id, device_index, size_hint } => {
+                let feed        = crate::camera_feed::CameraFeed::new(Arc::clone(&state.request_redraw));
+                let stop_flag   = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let capture_fps = Arc::new(std::sync::atomic::AtomicU32::new(30));
+                let thread_feed = feed.clone();
+                let stop_clone  = Arc::clone(&stop_flag);
+                let fps_clone   = Arc::clone(&capture_fps);
 
                 std::thread::spawn(move || {
                     use nokhwa::utils::{CameraIndex, RequestedFormat, RequestedFormatType};
@@ -855,33 +892,39 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
                         Ok(c)  => c,
                         Err(e) => { log::warn!("[camera] open failed: {e}"); return; }
                     };
+                    // A preview of a known size does not need the camera's largest stream: ask for one about that size, which also cuts
+                    // the cost of decoding every frame.
+                    if let Some(hint) = size_hint {
+                        if let Ok(formats) = cam.compatible_camera_formats() {
+                            if let Some(f) = pick_camera_format(&formats, hint) {
+                                let _ = cam.set_camera_requset(RequestedFormat::new::<RgbAFormat>(RequestedFormatType::Exact(f)));
+                            }
+                        }
+                    }
                     if let Err(e) = cam.open_stream() {
                         log::warn!("[camera] stream open failed: {e}"); return;
                     }
 
-                    let actual_fps = cam.camera_format().frame_rate().clamp(1, 240);
+                    let format = cam.camera_format();
+                    let actual_fps = format.frame_rate().clamp(1, 240);
                     fps_clone.store(actual_fps, std::sync::atomic::Ordering::Relaxed);
-                    log::info!("[camera] stream open (nokhwa reports {}fps)", actual_fps);
+                    log::info!("[camera] stream open: {}x{} (nokhwa reports {}fps)", format.width(), format.height(), actual_fps);
 
                     // No pre-throttling — forward every frame as it arrives.
-                    // The recording thread measures actual inter-frame intervals and uses
-                    // that rate as the encoder FPS, so playback speed is always correct.
+                    // The recorder gives each frame its capture time, so playback speed is right whatever rate the camera delivers.
+                    // Frames are decoded into buffers from a pool and shared (never copied) with the preview, the still-photo slot and the
+                    // recorder; a buffer is free again once nothing but the pool holds it. Steady state allocates nothing. If every
+                    // buffer is still in use the frame is dropped: a camera that outruns its consumers should not pile frames up.
+                    let mut pool: Vec<Arc<crate::state::FrameBytes>> = Vec::new();
                     while !stop_clone.load(std::sync::atomic::Ordering::Relaxed) {
                         match cam.frame() {
                             Ok(frame) => {
-                                if let Ok(rgba) = frame.decode_image::<RgbAFormat>() {
-                                    let (w, h) = (rgba.width(), rgba.height());
-                                    let data = rgba.into_raw();
-                                    // Keep a permanent copy for CaptureCamera (still photo).
-                                    *raw_clone.lock() = Some((w, h, data.clone()));
-                                    // Forward to recording thread if active (try_send = non-blocking).
-                                    if let Some(tx) = rec_tx_clone.lock().as_ref() {
-                                        let _ = tx.try_send((w, h, data.clone()));
-                                    }
-                                    // Render loop uses take() to detect new frames.
-                                    *buf_clone.lock() = Some((w, h, data));
-                                    // Wake the winit event loop to paint the new frame.
-                                    redraw();
+                                let res = frame.resolution();
+                                let (w, h) = (res.width(), res.height());
+                                let Some(i) = crate::camera_feed::free_buffer(&mut pool, w as usize * h as usize * 4) else { continue };
+                                let Some(buf) = Arc::get_mut(&mut pool[i]) else { continue };
+                                if frame.decode_image_to_buffer::<RgbAFormat>(&mut buf.0).is_ok() {
+                                    thread_feed.publish(w, h, &pool[i]);
                                 }
                             }
                             // No frame ready yet — brief backoff to avoid busy-looping.
@@ -892,22 +935,37 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
                 });
 
                 state.camera_streams.insert(handle_id, CameraStream {
-                    frame_buf,
-                    last_raw_frame,
+                    frame_buf:       feed.frame_buf,
+                    last_raw_frame:  feed.last_raw_frame,
                     stop_flag,
-                    latest_image: None,
+                    latest_image:    None,
                     capture_fps,
-                    record_frame_tx,
-                    record_done_rx: None,
+                    record_frame_tx: feed.record_frame_tx,
+                    record_done_rx:  None,
                 });
             }
-            #[cfg(feature = "camera")]
+            // A camera the camera capability library opened (see `SceneCommand::AttachCapCamera`): its frames are pulled from the library.
+            SceneCommand::AttachCapCamera { handle_id, cap } => {
+                // SAFETY: `cap` is the address of the library's static vtable, which the runtime keeps loaded for the life of the process.
+                let cap: &'static glyx_cap_abi::CameraCap = unsafe { &*(cap as *const glyx_cap_abi::CameraCap) };
+                let feed      = crate::camera_feed::CameraFeed::new(Arc::clone(&state.request_redraw));
+                let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                crate::camera_feed::spawn_cap_poller(cap, handle_id, feed.clone(), Arc::clone(&stop_flag));
+                state.camera_streams.insert(handle_id, CameraStream {
+                    frame_buf:       feed.frame_buf,
+                    last_raw_frame:  feed.last_raw_frame,
+                    stop_flag,
+                    latest_image:    None,
+                    capture_fps:     Arc::new(std::sync::atomic::AtomicU32::new(30)),
+                    record_frame_tx: feed.record_frame_tx,
+                    record_done_rx:  None,
+                });
+            }
             SceneCommand::CloseCamera { handle_id } => {
                 if let Some(stream) = state.camera_streams.remove(&handle_id) {
                     stream.stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             }
-            #[cfg(feature = "camera")]
             SceneCommand::CaptureCamera { handle_id, tx } => {
                 let result = if let Some(stream) = state.camera_streams.get(&handle_id) {
                     // Read last_raw_frame — never taken by render loop, always available.
@@ -915,7 +973,7 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
                         Some((w, h, data)) => {
                             let path = format!("{}/glyx_photo_{}.png",
                                 std::env::temp_dir().display(), handle_id);
-                            match image::save_buffer(&path, &data, w, h, image::ColorType::Rgba8) {
+                            match image::save_buffer(&path, &data.0, w, h, image::ColorType::Rgba8) {
                                 Ok(())  => Ok(path),
                                 Err(e)  => Err(format!("capture save failed: {e}")),
                             }
@@ -927,140 +985,25 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
                 };
                 let _ = tx.0.send(result);
             }
-            #[cfg(feature = "camera")]
-            SceneCommand::StartCameraRecord { handle_id, output_path } => {
+            SceneCommand::StartCameraRecord { handle_id, output_path, audio } => {
                 if let Some(stream) = state.camera_streams.get_mut(&handle_id) {
-                    // Buffer enough frames for FPS calibration before the encoder opens.
-                    // 8 slots: capture thread can pipeline frames while calibration runs.
-                    let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<(u32, u32, Vec<u8>)>(8);
+                    // The recorder takes frames as the camera delivers them (shared, with their arrival times); a short queue, so a recorder that
+                    // falls behind makes the camera drop frames instead of holding them (see `camera_record`).
+                    let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<crate::camera_record::RecFrame>(crate::camera_record::REC_QUEUE);
                     let (done_tx, done_rx)   = std::sync::mpsc::channel::<Result<String, String>>();
                     *stream.record_frame_tx.lock() = Some(frame_tx);
                     stream.record_done_rx = Some(done_rx);
-
-                    std::thread::spawn(move || {
-                        // ── Phase 1: Calibrate actual frame delivery rate ──────────────────
-                        // Collect up to CAL_FRAMES to measure inter-frame intervals.
-                        // Using (N-1) intervals / elapsed avoids including thread-spawn lag.
-                        const CAL_FRAMES: usize = 8;
-                        let frame_timeout = std::time::Duration::from_secs(2);
-                        let mut buffered: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(CAL_FRAMES);
-                        let mut t_first: Option<std::time::Instant> = None;
-                        let mut t_last  = std::time::Instant::now();
-
-                        loop {
-                            if buffered.len() >= CAL_FRAMES { break; }
-                            match frame_rx.recv_timeout(frame_timeout) {
-                                Ok(f) => {
-                                    let now = std::time::Instant::now();
-                                    if t_first.is_none() { t_first = Some(now); }
-                                    t_last = now;
-                                    buffered.push(f);
-                                }
-                                Err(_) => break, // channel closed or timeout
-                            }
+                    let fps_hint = stream.capture_fps.load(std::sync::atomic::Ordering::Relaxed);
+                    // The microphone is opened here (it starts capturing now) and handed to the recorder, which ends it with the recording.
+                    let mic = if audio {
+                        match glyx_sysapi::microphone::MicCapture::start(None) {
+                            Ok(m) => Some(m),
+                            Err(e) => { log::warn!("[camera] recording without audio: {e}"); None }
                         }
-
-                        if buffered.is_empty() {
-                            let _ = done_tx.send(Err("no frames received".to_string()));
-                            return;
-                        }
-
-                        let fps: u32 = if buffered.len() >= 2 {
-                            let span = (t_last - t_first.unwrap()).as_secs_f64().max(0.001);
-                            let intervals = (buffered.len() - 1) as f64;
-                            ((intervals / span).round() as u32).clamp(5, 60)
-                        } else {
-                            24 // single-frame recording — conservative default
-                        };
-                        log::info!("[camera] encoder fps={fps} (measured over {} calibration frames)", buffered.len());
-
-                        let (w, h) = (buffered[0].0, buffered[0].1);
-
-                        // ── Phase 2: Open encoder and write all frames ────────────────────
-                        if let Some(media) = glyx_media::get_media() {
-                            match media.encoder_open(&output_path, w, h, fps) {
-                                Ok(enc) => {
-                                    let mut ok = true;
-                                    // drain(): the calibration frames (~4-8 MB each) are
-                                    // freed as they're written, not held all recording long.
-                                    for (_, _, data) in buffered.drain(..) {
-                                        if media.encoder_write_rgba(&enc, &data).is_err() { ok = false; break; }
-                                    }
-                                    buffered.shrink_to_fit();
-                                    if ok {
-                                        for (_, _, data) in frame_rx.iter() {
-                                            if media.encoder_write_rgba(&enc, &data).is_err() { ok = false; break; }
-                                        }
-                                    }
-                                    media.encoder_close(enc);
-                                    let _ = done_tx.send(if ok {
-                                        Ok(output_path)
-                                    } else {
-                                        Err("glyx-media encoder write failed".to_string())
-                                    });
-                                    return;
-                                }
-                                Err(e) => {
-                                    log::warn!("[camera] glyx-media encoder unavailable: {e}, falling back to ffmpeg");
-                                }
-                            }
-                        }
-
-                        // ── Fallback: subprocess ffmpeg ───────────────────────────────────
-                        use std::process::{Command, Stdio};
-                        use std::io::Write;
-
-                        let ffmpeg_bin = find_ffmpeg();
-                        let fps_str = fps.to_string();
-                        let child = Command::new(&ffmpeg_bin)
-                            .args([
-                                "-y",
-                                "-f", "rawvideo",
-                                "-pixel_format", "rgba",
-                                "-video_size", &format!("{}x{}", w, h),
-                                "-framerate", &fps_str,
-                                "-i", "pipe:0",
-                                "-vf", "format=yuv420p",
-                                "-c:v", "libx264",
-                                "-preset", "ultrafast",
-                                "-crf", "23",
-                                &output_path,
-                            ])
-                            .stdin(Stdio::piped())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .spawn();
-
-                        let mut child = match child {
-                            Ok(c)  => c,
-                            Err(e) => {
-                                let _ = done_tx.send(Err(format!(
-                                    "ffmpeg not found (tried '{ffmpeg_bin}'): {e}\n\
-                                     Install ffmpeg and make sure it is in PATH, \
-                                     or set the FFMPEG_PATH environment variable."
-                                )));
-                                return;
-                            }
-                        };
-
-                        let mut stdin = child.stdin.take().unwrap();
-                        for (_, _, data) in buffered.drain(..) {
-                            if stdin.write_all(&data).is_err() { break; }
-                        }
-                        drop(buffered);
-                        while let Ok((_, _, data)) = frame_rx.recv() {
-                            if stdin.write_all(&data).is_err() { break; }
-                        }
-                        drop(stdin); // close stdin → ffmpeg finalises the MP4
-                        match child.wait() {
-                            Ok(status) if status.success() => { let _ = done_tx.send(Ok(output_path)); }
-                            Ok(status) => { let _ = done_tx.send(Err(format!("ffmpeg exited with {status}"))); }
-                            Err(e)     => { let _ = done_tx.send(Err(format!("ffmpeg wait error: {e}"))); }
-                        }
-                    });
+                    } else { None };
+                    std::thread::spawn(move || crate::camera_record::run(frame_rx, done_tx, output_path, fps_hint, mic));
                 }
             }
-            #[cfg(feature = "camera")]
             SceneCommand::StopCameraRecord { handle_id, tx } => {
                 if let Some(stream) = state.camera_streams.get_mut(&handle_id) {
                     // Drop the sender — signals recording thread to stop.
@@ -1084,13 +1027,14 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
 
             // ── Video player ──────────────────────────────────────────────────
             SceneCommand::OpenVideo { handle_id, url } => {
-                let frame_buf      = Arc::new(Mutex::new(None::<(u32, u32, Vec<u8>)>));
+                let frame_buf      = Arc::new(Mutex::new(None::<(u32, u32, Arc<crate::state::FrameBytes>)>));
                 let stop_flag      = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let pause_flag     = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let audio_stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let video_volume   = Arc::new(Mutex::new(1.0_f32));
                 let (seek_tx, seek_rx) = std::sync::mpsc::sync_channel::<f64>(4);
                 let events = Arc::new(Mutex::new(std::collections::VecDeque::<String>::new()));
+                let target_size = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
                 // Audio is the master clock; the video thread follows it.
                 let clock = Arc::new(crate::av_clock::AvClock::default());
@@ -1103,6 +1047,7 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
                 let stop_clone  = Arc::clone(&stop_flag);
                 let pause_clone = Arc::clone(&pause_flag);
                 let ev_clone    = Arc::clone(&events);
+                let target_clone = Arc::clone(&target_size);
                 let redraw      = Arc::clone(&state.request_redraw);
 
                 std::thread::spawn(move || {
@@ -1130,14 +1075,28 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
                     };
 
                     let (w, h, fps) = (dec.width, dec.height, dec.fps);
-                    let rgba_size   = (w * h * 4) as usize;
+                    // The size frames come out at: the source's until the video has been drawn and the decoder is asked for the drawn size.
+                    let (mut out_w, mut out_h) = (w, h);
+                    let mut size_changed_at: Option<std::time::Instant> = None;
                     let duration_secs = media.decoder_duration(&dec);
                     let meta_msg = format!(
                         r#"{{"type":"metadata","id":{handle_id},"width":{w},"height":{h},"fps":{fps:.3},"durationSecs":{duration_secs:.3}}}"#
                     );
                     ev_clone.lock().push_back(meta_msg);
 
-                    let mut rgba_buf = vec![0u8; rgba_size];
+                    // Decoded frames go straight into a buffer from this pool and are shared with the renderer instead of copied: a
+                    // buffer is free again once nothing but the pool holds it (the renderer let go of the image that showed it). Steady
+                    // state allocates nothing; at 1080p that is 8 MB a frame that was allocated, filled and freed 30 times a second.
+                    let mut pool: Vec<Arc<crate::state::FrameBytes>> = Vec::new();
+                    let next_free = |pool: &mut Vec<Arc<crate::state::FrameBytes>>, stop: &std::sync::atomic::AtomicBool, rgba_size: usize| -> usize {
+                        loop {
+                            if let Some(i) = pool.iter().position(|b| Arc::strong_count(b) == 1) { return i; }
+                            // Up to four frames: one being shown, one waiting to be taken, one being decoded, one spare.
+                            if pool.len() < 4 { pool.push(Arc::new(crate::state::FrameBytes(vec![0u8; rgba_size]))); return pool.len() - 1; }
+                            if stop.load(std::sync::atomic::Ordering::Relaxed) { return 0; }
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                    };
 
                     let mut wall_start: Option<std::time::Instant> = None;
                     let mut pts_start  = 0f64;
@@ -1169,7 +1128,25 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
                             seek_target = Some(secs);
                         }
 
-                        match media.decoder_next_frame(&dec, &mut rgba_buf) {
+                        // Frames at the size the video is drawn at, not the source's: scaling is the decoder's (a SIMD scaler) instead of
+                        // the renderer sampling a bigger picture pixel by pixel, a 4K frame is 3.7 MB at 720p instead of 33, and drawn 1:1
+                        // it is copied. Asked for once the size has held still for a moment (a layout that is moving would re-make the
+                        // scaler every frame), never above the source.
+                        {
+                            let want = target_clone.load(std::sync::atomic::Ordering::Relaxed);
+                            let (tw, th) = ((want >> 32) as u32, (want & 0xFFFF_FFFF) as u32);
+                            let (tw, th) = if tw == 0 || th == 0 { (w, h) } else { (tw.min(w), th.min(h)) };
+                            if (tw, th) != (out_w, out_h) && size_changed_at.map_or(true, |t| t.elapsed().as_millis() >= 250) {
+                                if media.decoder_set_output_size(&dec, tw, th) {
+                                    (out_w, out_h) = (tw, th);
+                                    pool.clear(); // the buffers still shown are dropped by whoever holds them; new ones are the new size
+                                }
+                                size_changed_at = Some(std::time::Instant::now());
+                            }
+                        }
+                        let cur = next_free(&mut pool, &stop_clone, (out_w * out_h * 4) as usize);
+                        let Some(target) = Arc::get_mut(&mut pool[cur]) else { continue };
+                        match media.decoder_next_frame(&dec, &mut target.0) {
                             Ok(Some(pts)) => {
                                 use crate::av_clock::{frame_timing, FrameTiming};
                                 // A jump arrived while this frame decoded: it's from before
@@ -1190,15 +1167,16 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
                                     seek_target = None;
                                     last_shown = std::time::Instant::now();
                                 }
-                                let show = |buf: &[u8]| {
-                                    *buf_clone.lock() = Some((w, h, buf.to_vec()));
+                                let frame = Arc::clone(&pool[cur]);
+                                let show = || {
+                                    *buf_clone.lock() = Some((out_w, out_h, Arc::clone(&frame)));
                                     (redraw)(); // wake the event loop so this frame is painted immediately
                                 };
 
                                 // Audio still opening (after start or a seek): show this
                                 // frame as a poster and wait for it, up to 2 s.
                                 if clock_clone.is_pending() {
-                                    show(&rgba_buf);
+                                    show();
                                     last_shown = std::time::Instant::now();
                                     let t0 = std::time::Instant::now();
                                     while clock_clone.is_pending() && t0.elapsed().as_secs_f64() < 2.0
@@ -1215,7 +1193,7 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
                                     wall_start = None;
                                     match frame_timing(pts, audio_pos, last_shown.elapsed().as_secs_f64()) {
                                         FrameTiming::Drop => { dropped += 1; continue; }
-                                        FrameTiming::ShowNow => { show(&rgba_buf); last_shown = std::time::Instant::now(); }
+                                        FrameTiming::ShowNow => { show(); last_shown = std::time::Instant::now(); }
                                         FrameTiming::ShowAfter(secs) => {
                                             // Wait in short steps so a jump isn't held up.
                                             let until = std::time::Instant::now() + std::time::Duration::from_secs_f64(secs);
@@ -1225,7 +1203,7 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
                                                 std::thread::sleep(left.min(std::time::Duration::from_millis(5)));
                                             }
                                             take_seek!();
-                                            show(&rgba_buf);
+                                            show();
                                             last_shown = std::time::Instant::now();
                                         }
                                     }
@@ -1244,7 +1222,7 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
                                     }
                                 } else {
                                     // No audio: pace by the wall clock.
-                                    show(&rgba_buf);
+                                    show();
                                     last_shown = std::time::Instant::now();
                                     let ws = wall_start.get_or_insert_with(|| {
                                         pts_start = pts;
@@ -1290,6 +1268,7 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
                     video_volume,
                     url: url_stored,
                     clock,
+                    target_size,
                 });
             }
 
@@ -1372,7 +1351,7 @@ pub(crate) fn update_dirty_from_layout(state: &mut PerWindowState) -> bool {
             None => true, // new node — treat as dirty
         };
         if changed {
-            state.dirty_nodes.insert(js_id);
+            if state.dirty_nodes.insert(js_id) { state.layout_only_dirty.insert(js_id); }
             any_changed = true;
         }
     }
@@ -1394,13 +1373,14 @@ pub(crate) fn update_dirty_from_layout(state: &mut PerWindowState) -> bool {
 /// rect), so a moving/rotating node erases its old pixels.
 ///
 /// Full-frame bailout conditions (correctness over cleverness):
-/// - a dirty node is missing from the tree or has no resolved layout
-///   (just removed / not yet laid out),
+/// - a dirty node exists but has no resolved layout (not yet laid out). A
+///   dirty id that is no longer in the tree (removed) is not a bailout: its
+///   last drawn bounds (`prev_visual`) are repainted, if it was ever drawn,
 /// - `dirty_nodes` is empty (callers treat that as "render everything").
 ///
 /// Scroll handling: a node inside a scrolled ancestor renders at
-/// `resolved.y - Σ ancestor offsets`, which this function does not replay.
-/// Instead, the OUTERMOST ancestor with a non-zero `scroll_offset_y` is used
+/// `resolved.{x,y} - Σ ancestor offsets`, which this function does not replay.
+/// Instead, the OUTERMOST ancestor with a non-zero `scroll_offset_x` / `_y` is used
 /// as the damage contribution — its own rect is absolute-correct and clips
 /// its content, so it bounds the node's old and new visual positions.
 pub(crate) fn compute_frame_damage(
@@ -1433,7 +1413,13 @@ pub(crate) fn compute_frame_damage(
     };
 
     for &id in &state.dirty_nodes {
-        if !state.js_nodes.contains_key(&id) { return None; }
+        // A node removed this frame that was marked dirty after (or before) it went: repaint where it was last drawn, if it
+        // ever was. Its parent is dirty too, but an overflowing child (a shadow, a tooltip) can reach past the parent. One
+        // removed long ago has nothing on screen any more. Either way this is no reason to repaint the whole window.
+        if !state.js_nodes.contains_key(&id) {
+            if let Some(&(l, t, r, b)) = state.prev_visual.get(&id) { add(&mut rects, l, t, r - l, b - t); }
+            continue;
+        }
 
         // A canvas that changed only in part damages just that part (see
         // `canvas_damage`) — but only while it is where it was, unscrolled and
@@ -1446,6 +1432,16 @@ pub(crate) fn compute_frame_damage(
                     add(&mut rects, x, y, w, h);
                     continue;
                 }
+            }
+        }
+
+        // A node inside scrollers that did not move since the last frame is where its layout, less the scroll those scrollers pass on,
+        // puts it: damage just that, not the whole scroller (see `scrolled_bounds`).
+        if outermost_scrolled_ancestor(&state.js_nodes, id).is_some() {
+            if let Some((now, before)) = scrolled_bounds(state, &rect_of, overrides, id) {
+                add(&mut rects, now.0, now.1, now.2 - now.0, now.3 - now.1);
+                if let Some(b) = before { add(&mut rects, b.0, b.1, b.2 - b.0, b.3 - b.1); }
+                continue;
             }
         }
 
@@ -1469,6 +1465,45 @@ pub(crate) fn compute_frame_damage(
 
     let rects = crate::damage_rects::coalesce(rects);
     (!rects.is_empty()).then_some(rects)
+}
+
+/// Where a node inside scrollers is on screen now and where it was drawn last frame, in window pixels: `(now, before)`; `None` when that
+/// cannot be told (the caller then damages the outermost scroller whole, as it always did).
+///
+/// A scroller passes its children the scroll they are drawn with (`PerWindowState::scroll_drawn`, recorded as it was drawn, the scrolls of
+/// the scrollers around it included). While no scroller above the node is itself dirty (so none moved since that frame was drawn) the
+/// node's screen position is its layout rectangle less that scroll, both for where it is and where it was. A change in a page that is
+/// scrolled, a chart's hover on a long dashboard, then costs the chart and not the page. Any transform above the node, a scroller that
+/// was not drawn last frame, or a dirty scroller above it, and the answer is `None`.
+fn scrolled_bounds(
+    state:     &PerWindowState,
+    rect_of:   &dyn Fn(u32) -> Option<(f64, f64, f64, f64)>,
+    overrides: &std::collections::HashMap<u32, crate::motion::Overrides>,
+    id:        u32,
+) -> Option<((f64, f64, f64, f64), Option<(f64, f64, f64, f64)>)> {
+    let mut inner: Option<u32> = None;
+    let mut cur = state.js_nodes.get(&id)?.parent;
+    for _ in 0..state.js_nodes.len() {
+        let Some(pid) = cur else { break };
+        let a = state.js_nodes.get(&pid)?;
+        if a.transform.is_some() { return None; }
+        if a.props.scroll_offset_x.is_some() || a.props.scroll_offset_y.is_some() {
+            if state.dirty_nodes.contains(&pid) { return None; }
+            inner.get_or_insert(pid);
+        }
+        cur = a.parent;
+    }
+    let &(cx, cy, serial) = state.scroll_drawn.get(&inner?)?;
+    if serial != state.frame_serial { return None; }
+    let (l, t, r, b) = visual_bounds(&state.js_nodes, rect_of, overrides, id)?;
+    let now = (l - cx, t - cy, r - cx, b - cy);
+    // Where it was drawn: its bounds when last recorded or, failing that, its layout rectangle of the last frame.
+    let before = match (state.prev_visual.get(&id), state.prev_resolved.get(&id)) {
+        (Some(&(pl, pt, pr, pb)), _) => Some((pl - cx, pt - cy, pr - cx, pb - cy)),
+        (None, Some(p)) => Some((f64::from(p.x) - cx, f64::from(p.y) - cy, f64::from(p.x + p.width) - cx, f64::from(p.y + p.height) - cy)),
+        _ => None,
+    };
+    Some((now, before))
 }
 
 /// Screen-space bounds `(l, t, r, b)` of what node `id` draws: its layout
@@ -1539,7 +1574,7 @@ pub(crate) fn record_visual_bounds(
 /// Find the topmost solid (click-opaque) node covering window-relative
 /// point `(x, y)`, or `None`.
 ///
-/// Ports `events.js`'s `findTopmostSolid` to native code, computed once per
+/// Ports `events.ts`'s `findTopmostSolid` to native code, computed once per
 /// real input event (see the `MouseButton`/`CursorMoved` construction sites
 /// in `lib.rs`) instead of JS calling `__glyx_getLayout` once per candidate
 /// node on every click and every cursor move. JS owned none of the state
@@ -1591,7 +1626,7 @@ fn hit_test_solid_impl(
     }
 
     // Is `ancestor_id` an ancestor of `descendant_id`? Walks up the persistent
-    // `parent` chain, same direction as `events.js`'s `isAncestorOf`.
+    // `parent` chain, same direction as `events.ts`'s `isAncestorOf`.
     let is_ancestor_of = |ancestor_id: u32, descendant_id: u32| -> bool {
         let mut cur = js_nodes.get(&descendant_id).and_then(|n| n.parent);
         while let Some(id) = cur {
@@ -1610,7 +1645,7 @@ fn hit_test_solid_impl(
     }
 
     // Effective z-index: a node's own z-index, or its highest ancestor's if
-    // that's greater — matches `events.js`'s `effectiveZ`.
+    // that's greater — matches `events.ts`'s `effectiveZ`.
     let effective_z = |id: u32| -> i32 {
         let mut z = js_nodes.get(&id).and_then(|n| n.props.z_index).unwrap_or(0);
         let mut cur = js_nodes.get(&id).and_then(|n| n.parent);
@@ -1696,7 +1731,7 @@ pub(crate) fn shrink_oversized_collections(state: &mut PerWindowState) {
 }
 
 /// Walk `id`'s persistent `parent` chain and return the **outermost**
-/// ancestor with a non-zero `scroll_offset_y` (if any). The chain is kept up
+/// ancestor with a non-zero `scroll_offset_x` / `_y` (if any). The chain is kept up
 /// to date by `apply_scene_commands`, so this is O(tree depth) with no
 /// per-frame child→parent map. Terminates on a stale link (parent id no
 /// longer present) because `js_nodes.get` then yields `None`.
@@ -1717,7 +1752,7 @@ fn outermost_scrolled_ancestor(
     for _ in 0..js_nodes.len() {
         let Some(pid) = js_nodes.get(&cur).and_then(|n| n.parent) else { break };
         if let Some(pn) = js_nodes.get(&pid) {
-            if pn.props.scroll_offset_y.unwrap_or(0.0) != 0.0 {
+            if pn.props.scroll_offset_y.unwrap_or(0.0) != 0.0 || pn.props.scroll_offset_x.unwrap_or(0.0) != 0.0 {
                 outer = Some(pid);
             }
         }
@@ -1805,10 +1840,10 @@ pub(crate) fn build_dirty_subtrees(state: &mut PerWindowState) {
     //
     // Most visual prop changes (background, border, shadow, transform) are
     // rendered at the container level and do NOT affect cached leaf scenes.
-    // Only opacity and scroll_offset_y changes require descendant cascade:
+    // Only opacity and scroll_offset_x / _y changes require descendant cascade:
     //   • opacity:         child_opacity is a product through the tree; cached
     //                      leaf draw-calls used the old multiplied opacity.
-    //   • scroll_offset_y: absolute y-positions are baked into cached leaf scenes.
+    //   • scroll_offset_x / _y: absolute positions are baked into cached leaf scenes.
     //
     // This avoids invalidating 100 cached leaf nodes when only a hover color
     // changes on a container, saving the majority of O4b cache hits in practice.

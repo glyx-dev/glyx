@@ -4,6 +4,9 @@
 
 ## [0.2.1] - 2026-12-04
 
+### Security
+- `zip` 2 → 9 (the crate that writes `glyx package` archives; fixes the "Zip Cloaking" and symlink advisories), and locked `rustls` 0.23.46, `rand` 0.8.6 and `cookie` 0.18.3 for their advisories.
+
 ### Added
 - **`glyx keys`: the keys that sign your app's own updates.** `glyx keys new` makes an Ed25519 pair (the private key as 32 raw bytes, never written over an existing file, mode 600 on Unix) and prints the public key and the `updater.publicKeys` config to add; `glyx keys sign <file> --key <file>` (or `--key-env <VARIABLE>`, for a CI secret as base64 or hex) writes `<file>.sig`; `glyx keys verify <file> --public <key>` checks a file as an installed app would; `glyx keys public --key <file>` prints the public key. Needed because an app's updates were checked against Glyx's own key. 7 tests.
 - **`glyx build` and `glyx package` ship the AVX2 build of the `ai` module** next to the plain one on x86-64 (Windows, Linux, Intel Macs), downloaded and signature-checked like the other modules; a release without it (an older one) is not an error and the plain module is used. The app carries the module twice. The lock file pins it as `ai_avx2`.

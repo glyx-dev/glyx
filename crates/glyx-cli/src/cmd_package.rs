@@ -1094,7 +1094,7 @@ mod zip_tests {
         let out = base.join("app.zip");
         zip_dir(&dir, &out).unwrap();
         let mut z = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
-        let names: Vec<String> = (0..z.len()).map(|i| z.by_index(i).unwrap().name().to_string()).collect();
+        let names: Vec<String> = (0..z.len()).map(|i| z.by_index(i).unwrap().name().unwrap().to_string()).collect();
         assert_eq!(names, vec!["app.exe", "js/", "js/dist/", "js/dist/app.js"]);
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -16,11 +16,12 @@ export const shell = {
    * happens rather than a single result at the end, use `shell.spawn()`.
    * @param {string} bin - exact binary name, must be in `shellExec.allow`.
    * @param {string[]} [args]
+   * @param {{ timeoutMs?: number }} [opts] - the process is killed after `timeoutMs` (default 30000)
    * @returns {Promise<{stdout: string, stderr: string, exitCode: number}>}
    */
-  run(bin: any, args: any[] = []) {
+  run(bin: any, args: any[] = [], opts: { timeoutMs?: number } = {}) {
     if (typeof __glyx_shell_run === 'undefined') return _noBinding('shell.run');
-    return __glyx_shell_run(bin, JSON.stringify(args)).then(JSON.parse);
+    return __glyx_shell_run(bin, JSON.stringify(args), JSON.stringify({ timeoutMs: opts.timeoutMs })).then(JSON.parse);
   },
   /**
    * Start `bin` with `args` and get its output as it is produced, instead of all at the end (`run`). `bin` must be in `shellExec.allow`, and

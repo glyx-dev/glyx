@@ -5,9 +5,13 @@ Changes to the native runtime and renderer (`glyx-core`, and the crates it drive
 ## [Unreleased]
 
 ### Fixed
-- **The prebuilt runners have `fetch`, `WebSocket`, the updater and `shell.run`/`shell.spawn`.** They were built with `--no-default-features --features <engine>` and none of those features, so in an app run by the downloaded runner (every app made with `glyx create`, `glyx dev` or `glyx build` without a Rust toolchain) `fetch()` rejected with "`__glyx_fetch` binding is not available" and `shell.run()` with "binding not available". `glyx-runner`'s `v8` and `quickjs` features now include a new `apis` feature that turns them on. Each is still refused until the app's config grants it (`network`, `shellExec`, `updater`).
+- **The prebuilt runners have `fetch`, `WebSocket`, the updater and `shell.run`/`shell.spawn`.** They were built with `--no-default-features --features <engine>` and none of those features, so in an app run by the downloaded runner (every app made with `glyx create`, `glyx dev` or `glyx build` without a Rust toolchain) `fetch()` rejected with "`__glyx_fetch` binding is not available" and `shell.run()` with "binding not available". `glyx-runner`'s `v8` and `quickjs` features now include a new `apis` feature that turns them on, together with `canvas3d` (the 3D renderer behind `<Canvas3D>`, which also drew nothing in a JS-only app; about 1 MB, and no GPU memory until a `<Canvas3D>` renders). Each is still refused until the app's config grants it (`network`, `shellExec`, `updater`).
+
+### Changed
+- **`shell.run` and `shell.spawn` no longer refuse arguments containing `& | ; $` or a backtick.** Arguments are an argv array and never reach a shell, so the filter protected nothing, and it refused URLs with a query string, ffmpeg filter graphs and sed scripts.
 
 ### Added
+- **`shell.run(bin, args, { timeoutMs })`**: the 30 s limit can be changed per call (`shell.spawn` has had `timeoutMs` and has no default limit).
 - **The window's scale factor reaches JavaScript** (`__glyx_getScaleFactor`, on V8 and QuickJS): physical pixels per logical pixel, read from the window, so it follows a move to another display.
 
 ## [0.2.1] - 2026-12-04

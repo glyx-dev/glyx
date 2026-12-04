@@ -1129,8 +1129,8 @@ fn do_register<'js>(ctx: Ctx<'js>, reg: RegisterState) -> rquickjs::Result<()> {
         let queue = reg.queue.clone();
         let tokio = reg.tokio.clone();
         let redraw = reg.redraw.clone();
-        let f = Function::new(ctx.clone(), move |ctx: Ctx<'js>, bin: String, args: Opt<Option<String>>| {
-            crate::quickjs_shell::shell_run(ctx, bin, args, Arc::clone(&queue), tokio.clone(), redraw.clone())
+        let f = Function::new(ctx.clone(), move |ctx: Ctx<'js>, bin: String, args: Opt<Option<String>>, opts: Opt<Option<String>>| {
+            crate::quickjs_shell::shell_run(ctx, bin, args, opts, Arc::clone(&queue), tokio.clone(), redraw.clone())
         })?;
         globals.set("__glyx_shell_run", f)?;
     }

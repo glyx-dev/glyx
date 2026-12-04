@@ -25,6 +25,7 @@ pub fn shell_run_callback(
     let scope = &mut v8::ContextScope::new(scope, ctx);
     let bin       = v8_arg_to_string(scope, &args, 0);
     let args_json = v8_arg_to_string(scope, &args, 1);
+    let opts_json = v8_arg_to_string(scope, &args, 2);   // { timeoutMs? }, absent from an older wrapper
 
     let data  = args.data();
     let ext   = v8::Local::<v8::External>::try_from(data).unwrap();
@@ -36,7 +37,9 @@ pub fn shell_run_callback(
     state.tokio.spawn(async move {
         let result: Result<String, String> = async {
             let argv: Vec<String> = serde_json::from_str(&args_json).unwrap_or_default();
-            let out = shell_run_core(&bin, argv).await?;
+            let timeout_ms = serde_json::from_str::<serde_json::Value>(&opts_json).ok()
+                .and_then(|o| o.get("timeoutMs").and_then(|v| v.as_u64()));
+            let out = shell_run_core(&bin, argv, timeout_ms).await?;
             serde_json::to_string(&serde_json::json!({
                 "stdout": out.stdout, "stderr": out.stderr, "exitCode": out.exit_code,
             })).map_err(|e| e.to_string())

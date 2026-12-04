@@ -204,3 +204,25 @@ describe('streamLines', () => {
     expect(lines).toEqual(['line one', 'line two']);
   });
 });
+
+describe('shell.run', () => {
+  afterEach(() => { delete g.__glyx_shell_run; });
+
+  test('passes the arguments as given (no filtering) and the timeout as an option', async () => {
+    const seen: any[] = [];
+    g.__glyx_shell_run = (bin: string, argsJson: string, optsJson: string) => {
+      seen.push({ bin, args: JSON.parse(argsJson), opts: JSON.parse(optsJson) });
+      return Promise.resolve(JSON.stringify({ stdout: 'ok', stderr: '', exitCode: 0 }));
+    };
+    const out = await shell.run('ffmpeg', ['-i', 'https://x/y?a=1&b=2', '-vf', 'scale=1280:-1;fps=30', '$HOME', '`id`'], { timeoutMs: 600000 });
+    expect(out).toEqual({ stdout: 'ok', stderr: '', exitCode: 0 });
+    expect(seen).toEqual([{ bin: 'ffmpeg', args: ['-i', 'https://x/y?a=1&b=2', '-vf', 'scale=1280:-1;fps=30', '$HOME', '`id`'], opts: { timeoutMs: 600000 } }]);
+  });
+
+  test('without options the timeout is left to the runtime (30 s)', async () => {
+    let opts = '';
+    g.__glyx_shell_run = (_b: string, _a: string, o: string) => { opts = o; return Promise.resolve('{"stdout":"","stderr":"","exitCode":0}'); };
+    await shell.run('git', ['status']);
+    expect(JSON.parse(opts)).toEqual({});
+  });
+});

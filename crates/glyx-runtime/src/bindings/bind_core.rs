@@ -969,6 +969,21 @@ pub fn has_a11y_callback(
 
 // Window control bindings
 
+/// `__glyx_getScaleFactor() -> number`: physical pixels per logical pixel for the window (1 when there is no window).
+pub fn get_scale_factor_callback(
+    scope: &mut v8::PinScope<'_, '_, v8::Context>,
+    args:   v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let ctx = scope.get_current_context();
+    let scope = &mut v8::ContextScope::new(scope, ctx);
+    let data  = args.data();
+    let ext   = v8::Local::<v8::External>::try_from(data).unwrap();
+    let state = unsafe { &*(ext.value() as *const AsyncState) };
+    let factor = state.window.as_ref().map(|c| (c.get_scale_factor)()).unwrap_or(1.0);
+    rv.set(v8::Number::new(scope, factor).into());
+}
+
 pub fn get_window_size_callback(
     scope: &mut v8::PinScope<'_, '_, v8::Context>,
     args:   v8::FunctionCallbackArguments,

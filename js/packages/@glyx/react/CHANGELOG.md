@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- **`glyxWindow.getScaleFactor()`, `useScaleFactor()` and `globalThis.devicePixelRatio`**: physical pixels per logical pixel (1 at 100%, 2 on a Retina or 200% display). Window and layout sizes are physical pixels, so an app multiplies a length by it to look the same on every display. `useScaleFactor()` updates when the window moves to a display with another scale. 2 tests.
+
 ## [0.2.1] - 2026-12-04
 
 ### Added

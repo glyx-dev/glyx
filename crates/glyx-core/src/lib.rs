@@ -879,12 +879,14 @@ fn build_window_controller(
     let w9 = Arc::clone(&window);
     let w10 = Arc::clone(&window);
     let w11 = Arc::clone(&window);
+    let w_scale = Arc::clone(&window);
 
     WindowController {
         get_window_size: Arc::new(move || {
             let s = w1.inner_size();
             (s.width, s.height)
         }),
+        get_scale_factor: Arc::new(move || w_scale.scale_factor()),
         get_screen_size: Arc::new(move || {
             let monitor = w2.current_monitor()?;
             let s = monitor.size();

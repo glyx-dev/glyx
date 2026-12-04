@@ -381,6 +381,8 @@ pub enum InputEvent {
 pub struct WindowController {
     pub get_window_size:   Arc<dyn Fn() -> (u32, u32) + Send + Sync>,
     pub get_screen_size:   Arc<dyn Fn() -> Option<(u32, u32)> + Send + Sync>,
+    /// The window's scale factor: physical pixels per logical pixel (1.0 at 100%, 2.0 on a Retina or 200% display).
+    pub get_scale_factor:  Arc<dyn Fn() -> f64 + Send + Sync>,
     pub request_redraw:    RedrawRequest,
     pub set_fullscreen:    Arc<dyn Fn(bool) + Send + Sync>,
     pub set_maximized:     Arc<dyn Fn(bool) + Send + Sync>,
@@ -2082,6 +2084,7 @@ pub fn register_all(
     register!("__glyx_text_caret_at",  text_caret_at_callback);
 
     register!("__glyx_getWindowSize", get_window_size_callback);
+    register!("__glyx_getScaleFactor", get_scale_factor_callback);
     register!("__glyx_getScreenSize", get_screen_size_callback);
     register!("__glyx_setFullscreen", set_fullscreen_callback);
     register!("__glyx_setMaximized",  set_maximized_callback);

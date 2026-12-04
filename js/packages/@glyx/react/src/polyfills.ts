@@ -224,3 +224,8 @@ if (typeof TextEncoder === 'undefined') {
     }
   };
 }
+
+// The browser's name for the window's scale factor (physical pixels per logical pixel). A getter, so it follows the window to another display.
+if (typeof (globalThis as any).devicePixelRatio === 'undefined' && typeof __glyx_getScaleFactor !== 'undefined') {
+  Object.defineProperty(globalThis, 'devicePixelRatio', { get: () => Number(__glyx_getScaleFactor()) || 1, configurable: true });
+}

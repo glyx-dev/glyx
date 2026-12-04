@@ -928,6 +928,9 @@ fn do_register<'js>(ctx: Ctx<'js>, reg: RegisterState) -> rquickjs::Result<()> {
         })?;
         globals.set("__glyx_getWindowSize", f)?;
 
+        let getter = w.get_scale_factor.clone();
+        globals.set("__glyx_getScaleFactor", Function::new(ctx.clone(), move || getter())?)?;
+
         let getter = w.get_screen_size.clone();
         let f = Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<rquickjs::Value<'js>> {
             match getter() {

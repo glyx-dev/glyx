@@ -55,6 +55,10 @@ jobs:
     needs: versions
     runs-on: ${{ matrix.platform.os }}
     container: ${{ matrix.platform.container }}
+    env:
+      # One optimisation pass over the whole program instead of one per crate: about 4% smaller, for a slower link. Only here, so
+      # that a local `cargo build --release` stays as quick as it is.
+      CARGO_PROFILE_RELEASE_LTO: fat
     strategy:
       fail-fast: false
       matrix:
@@ -89,6 +93,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.platform.target }}
+          components: llvm-tools
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -106,6 +111,16 @@ jobs:
             echo "lean=glyx-runner-${{ matrix.platform.target }}${{ matrix.platform.bin_suffix }}" >> "$GITHUB_OUTPUT"
             echo "dev=glyx-runner-dev-${{ matrix.platform.target }}${{ matrix.platform.bin_suffix }}" >> "$GITHUB_OUTPUT"
           fi
+
+      # V8's prebuilt library carries 10 MB of ICU data that apps get from their own icudtl.dat; see the script.
+      - name: V8 library without ICU data
+        if: matrix.engine == 'v8'
+        shell: bash
+        run: |
+          bash .github/scripts/slim_v8.sh "${{ matrix.platform.target }}" v8-slim/v8.lib
+          lib="$PWD/v8-slim/v8.lib"
+          command -v cygpath > /dev/null && lib="$(cygpath -m "$lib")"
+          echo "RUSTY_V8_ARCHIVE=$lib" >> "$GITHUB_ENV"
 
       - name: Build lean runner
         # --no-default-features drops "dev"; the engine feature must be
@@ -130,6 +145,16 @@ jobs:
         run: |
           cp "target/${{ matrix.platform.target }}/release/glyx-runner${{ matrix.platform.bin_suffix }}" \
              "${{ steps.names.outputs.dev }}"
+
+      # The last guard against shipping the data twice again: its table of contents names over 2,000 entries.
+      - name: Check there is no ICU data in the runners
+        shell: bash
+        run: |
+          for f in "${{ steps.names.outputs.lean }}" "${{ steps.names.outputs.dev }}"; do
+            n="$(grep -aoE 'icudt[0-9]+l/[a-z]' "$f" | wc -l | tr -d ' ')"
+            [ "$n" -lt 100 ] || { echo "::error::$f contains ICU data ($n entries)"; exit 1; }
+            ls -l "$f"
+          done
 
       - name: Check the glibc the binaries need (Linux)
         if: runner.os == 'Linux'
@@ -289,7 +314,7 @@ jobs:
             ${{ env.ASSET }}.sig
 
   # ── ICU data ───────────────────────────────────────────────────────────────
-  # The V8 runners are built without embedded ICU data, so `Intl` and `toLocaleString()` need an
+  # The V8 runners are built without ICU data (.github/scripts/slim_v8.sh), so `Intl` and `toLocaleString()` need an
   # `icudtl.dat`. `glyx dev` / `glyx build` / `glyx package` trim one to the app's locales; in the source
   # checkout they start from crates/glyx-runtime/icudtl.dat, and everywhere else from this asset, which
   # the CLI downloads and verifies (crates/glyx-cli/src/icu_trim.rs). It is loaded straight into V8, so

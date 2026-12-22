@@ -1458,7 +1458,9 @@ fn copy_app_payload(dest_root: &Path, bin: &Path) -> Result<()> {
     if let Some(icu) = bin.parent().map(|d| d.join("icudtl.dat")).filter(|p| p.exists()) {
         std::fs::copy(&icu, dest_root.join("icudtl.dat")).context("copy icudtl.dat")?;
         println!("  ICU data: icudtl.dat ({} KB)", std::fs::metadata(&icu)?.len() / 1024);
-    } else {
+    } else if cmd_build::embedded_icu_len(bin) > 0 {
+        println!("  ICU data: inside the executable, so that an update brings its own");
+    } else if read_engine_from_config() != "quickjs" {
         println!("  ⚠ no icudtl.dat next to {}: Intl.* and toLocaleString() won't work (run `glyx build`)", bin.display());
     }
     copy_media_dll_if_needed(dest_root)

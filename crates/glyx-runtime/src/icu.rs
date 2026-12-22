@@ -4,15 +4,23 @@
 //! [`init`] from [`crate::init_v8`].
 //!
 //! Data source precedence:
-//!   1. External file — `$GLYX_ICU_DATA`, else `icudtl.dat` next to the exe.
+//!   1. `$GLYX_ICU_DATA`, else the data inside the executable ([`use_data`]), else
+//!      `icudtl.dat` next to it.
 //!      This lets `glyx build` / `glyx package` ship a *trimmed* dataset
 //!      (only the app's declared locales) so packaged apps stay light.
 //!   2. Embedded `icudtl.dat` — only when the `embed-icu` feature is on
 //!      (default for tests/dev; OFF for app builds via `glyx-core`).
 //!
-//! See `glyx-icu-integration.md` for the trimming design.
+//! The trimming is in glyx-cli's `icu_trim.rs`.
 
-use std::sync::Once;
+use std::sync::{Mutex, Once};
+
+static GIVEN: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
+/// Use `data` (what the runner found in its own executable) instead of the `icudtl.dat` next to it. Call before the first runtime.
+pub fn use_data(data: Vec<u8>) {
+    *GIVEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(data);
+}
 
 #[cfg(feature = "embed-icu")]
 const ICU_DATA: &[u8] = include_bytes!("../icudtl.dat");
@@ -25,6 +33,9 @@ fn load_external_icu() -> Option<&'static [u8]> {
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(p) = std::env::var("GLYX_ICU_DATA") {
         candidates.push(std::path::PathBuf::from(p));
+    } else if let Some(data) = GIVEN.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        log::debug!("ICU: using the data inside the executable");
+        return Some(data.leak());
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -64,9 +75,10 @@ pub fn init() {
             }
         }
 
-        log::warn!(
-            "ICU data not loaded — Intl.* / toLocaleString() will be unavailable. \
-             Ship icudtl.dat next to the executable or enable the `embed-icu` feature."
+        // The released runners have no copy of their own (.github/scripts/slim_v8.sh); a local build still has V8's.
+        log::error!(
+            "ICU data not loaded: Intl and toLocaleString() may throw, and formatting a date may end the app. \
+             Ship the icudtl.dat that `glyx build` puts next to the executable."
         );
     });
 }

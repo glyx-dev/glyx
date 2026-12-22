@@ -23,7 +23,7 @@ pub(super) fn cmd_build(
         .context("Run `glyx build` from the project root (where glyx.config.ts or package.json lives)")?;
 
     let bin_path = match mode {
-        "snapshot" => build_snapshot_mode(target, &project_name, p)?,
+        "snapshot" => build_snapshot_mode(target, &project_name, p, icupkg.clone())?,
         "bundle"   => build_bundle_mode(target, &project_name, p)?,
         "portable" => build_portable_mode(target, &project_name, p)?,
         other => bail!("Unknown build mode '{other}'. Use: snapshot, bundle, portable"),
@@ -32,10 +32,10 @@ pub(super) fn cmd_build(
     // Ship icudtl.dat next to the binary: trimmed to the app's locales so packaged apps stay light, or
     // the full data if it cannot be trimmed here (V8 projects only; QuickJS has no ICU).
     if let Some(ref bin) = bin_path {
-        if let Some(dir) = bin.parent() {
-            if let Err(e) = super::icu_trim::trim_icu_for_app(&project_name, dir, icupkg) {
-                log::warn!("ICU trim skipped: {e}");
-            }
+        if let Some(dir) = bin.parent().filter(|_| embedded_icu_len(bin) == 0) {
+            // Not a warning: the runner has no ICU data of its own, so the app would throw on its first `Intl` call.
+            super::icu_trim::trim_icu_for_app(&project_name, dir, icupkg)
+                .context("could not get the ICU data (icudtl.dat) the app needs for Intl and toLocaleString()")?;
         }
     }
 
@@ -132,7 +132,7 @@ pub(super) fn run_perf_check(bin: &Path, budget_ms: f64, duration_secs: u64) -> 
 /// For native projects: `cargo build --release -p <project_name>`
 /// For JS-only projects: `cargo build --release --no-default-features -p glyx-runner`
 ///                        then rename the output binary to <project_name>[.exe]
-pub(super) fn build_snapshot_mode(target: Option<&str>, project_name: &str, p: pm::Pm) -> Result<Option<PathBuf>> {
+pub(super) fn build_snapshot_mode(target: Option<&str>, project_name: &str, p: pm::Pm, icupkg: Option<PathBuf>) -> Result<Option<PathBuf>> {
     println!("[snapshot mode] JS bundle → V8 snapshot + embedded app.js → self-contained binary");
 
     let Some((entry, output)) = read_dev_config() else {
@@ -201,7 +201,7 @@ pub(super) fn build_snapshot_mode(target: Option<&str>, project_name: &str, p: p
                 empty
             }
         };
-        append_trailer_snapshot(target, project_name, &snap, &abs_bundle, &abs_config)?
+        append_trailer_snapshot(target, project_name, &snap, &abs_bundle, &abs_config, icupkg)?
     };
 
     // Build cap DLLs declared in glyx.config and place them next to the binary.
@@ -308,7 +308,7 @@ pub(super) fn build_portable_mode(target: Option<&str>, project_name: &str, p: p
 ///                              [u32 LE n][n bytes: the app compiled by the embedded runner's
 ///                              engine (QuickJS bytecode)][the source]; other bits reserved
 ///   56       4    crc32        u32 LE  CRC32 of snap+js+cfg payload bytes
-///   60       4    reserved     u32 LE  = 0
+///   60       4    icu_len      u32 LE  the ICU data right before the snapshot; 0 = `icudtl.dat` ships next to the exe
 ///   64       8    magic        u64 LE  = b"GLYXTRL"
 ///
 /// Cross-compilation note: the runner binary must match the target OS/arch.
@@ -320,6 +320,7 @@ pub(super) fn append_trailer_snapshot(
     snapshot:     &Path,
     app_js:       &Path,
     app_config:   &Path,
+    icupkg:       Option<PathBuf>,
 ) -> Result<PathBuf> {
     if target.is_some() {
         println!("⚠ Cross-compilation for JS-only snapshot: the cached runner must be built for the target platform.");
@@ -354,7 +355,22 @@ pub(super) fn append_trailer_snapshot(
         None => (js_source, 0),
     };
 
-    write_trailer(&dest, &snap_bytes, &js_section, &config_bytes, flags)?;
+    // An update replaces only the executable, so an app that updates itself carries its ICU data inside: the `icudtl.dat` already
+    // installed next to it may be one that an earlier version trimmed too far, or missing.
+    let icu = if updates_itself(&config_bytes) {
+        let dir = PathBuf::from("target/glyx/icu-embedded");
+        let _ = std::fs::remove_file(PathBuf::from("target/release/icudtl.dat"));
+        match super::icu_trim::trim_icu_for_app(project_name, &dir, icupkg)
+            .context("could not get the ICU data the app needs for Intl and toLocaleString()")?
+        {
+            Some(dat) => std::fs::read(&dat).with_context(|| format!("read {}", dat.display()))?,
+            None => Vec::new(), // QuickJS has no ICU
+        }
+    } else {
+        Vec::new()
+    };
+
+    write_trailer(&dest, &TrailerBytes { icu, snapshot: snap_bytes, js: js_section, config: config_bytes, flags })?;
     println!("✓ Binary: {} (no cargo recompile)", dest.display());
 
     Ok(std::env::current_dir()?.join(dest))
@@ -417,8 +433,9 @@ fn retry_while_locked<T>(tries: u32, delay: std::time::Duration, mut op: impl Fn
     }
 }
 
-pub(super) fn write_trailer(dest: &Path, snap_bytes: &[u8], js_bytes: &[u8], config_bytes: &[u8], flags: u32) -> Result<u32> {
+pub(super) fn write_trailer(dest: &Path, payload: &TrailerBytes) -> Result<u32> {
     use std::io::Write;
+    let TrailerBytes { icu, snapshot: snap_bytes, js: js_bytes, config: config_bytes, flags } = payload;
 
     const MAGIC:   u64 = 0x4C52_5458_4F4C_4556; // b"GLYXTRL" little-endian
     const VERSION: u32 = 1;
@@ -431,7 +448,7 @@ pub(super) fn write_trailer(dest: &Path, snap_bytes: &[u8], js_bytes: &[u8], con
     let crc32 = digest.finalize();
 
     let base_len    = std::fs::metadata(dest)?.len();
-    let snap_offset = base_len;
+    let snap_offset = base_len + icu.len() as u64;
     let js_offset   = snap_offset + snap_bytes.len() as u64;
     let cfg_offset  = js_offset   + js_bytes.len()   as u64;
 
@@ -440,6 +457,7 @@ pub(super) fn write_trailer(dest: &Path, snap_bytes: &[u8], js_bytes: &[u8], con
     let mut file = retry_while_locked(LOCK_RETRIES, LOCK_RETRY_DELAY, || std::fs::OpenOptions::new().append(true).open(dest))
         .with_context(|| format!("open {} for append", dest.display()))?;
 
+    file.write_all(icu)         .context("write ICU data")?;
     file.write_all(snap_bytes)  .context("write snapshot")?;
     file.write_all(js_bytes)    .context("write app JS")?;
     file.write_all(config_bytes).context("write config")?;
@@ -454,7 +472,7 @@ pub(super) fn write_trailer(dest: &Path, snap_bytes: &[u8], js_bytes: &[u8], con
     file.write_all(&VERSION.to_le_bytes())                   .context("write footer")?;
     file.write_all(&flags.to_le_bytes())                     .context("write footer")?;
     file.write_all(&crc32.to_le_bytes())                     .context("write footer")?;
-    file.write_all(&0u32.to_le_bytes())                      .context("write footer")?; // reserved
+    file.write_all(&u32::try_from(icu.len())?.to_le_bytes()) .context("write footer")?; // the ICU data ends where the snapshot starts
     file.write_all(&MAGIC.to_le_bytes())                     .context("write footer")?;
 
     println!("✓ Trailer: snapshot={} KB  js={} KB  config={} B  crc32={:#010x}",
@@ -470,6 +488,8 @@ const TRAILER_MAGIC: u64 = 0x4C52_5458_4F4C_4556;
 
 /// Parsed trailer payload, as read back by `strip_trailer`.
 pub(super) struct TrailerBytes {
+    /// The app's ICU data, empty when it ships as `icudtl.dat` next to the executable.
+    pub icu:      Vec<u8>,
     pub snapshot: Vec<u8>,
     pub js:       Vec<u8>,
     pub config:   Vec<u8>,
@@ -508,6 +528,13 @@ pub(super) fn strip_trailer(path: &Path) -> Result<Option<TrailerBytes>> {
     let cfg_len  = u64::from_le_bytes(footer[40..48].try_into().unwrap()) as usize;
     let flags    = u32::from_le_bytes(footer[52..56].try_into().unwrap());
 
+    let icu_len  = u32::from_le_bytes(footer[60..64].try_into().unwrap());
+    let runner_len = snap_off.checked_sub(icu_len as u64).context("the trailer's ICU section does not fit")?;
+
+    let mut icu = vec![0u8; icu_len as usize];
+    f.seek(SeekFrom::Start(runner_len))?;
+    f.read_exact(&mut icu).context("read trailer ICU section")?;
+
     let mut snapshot = vec![0u8; snap_len];
     f.seek(SeekFrom::Start(snap_off))?;
     f.read_exact(&mut snapshot).context("read trailer snapshot section")?;
@@ -523,9 +550,31 @@ pub(super) fn strip_trailer(path: &Path) -> Result<Option<TrailerBytes>> {
     drop(f);
     // Truncate back to the bare runner (everything before the trailer).
     let file = std::fs::OpenOptions::new().write(true).open(path)?;
-    file.set_len(snap_off)?;
+    file.set_len(runner_len)?;
 
-    Ok(Some(TrailerBytes { snapshot, js, config, flags }))
+    Ok(Some(TrailerBytes { icu, snapshot, js, config, flags }))
+}
+
+/// Whether the resolved config turns the `updater` capability on.
+fn updates_itself(config: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(config).ok()
+        .and_then(|c| c.pointer("/capabilities/updater").and_then(|v| v.as_bool())).unwrap_or(false)
+}
+
+/// The length of the ICU data inside `exe` (see `append_trailer_snapshot`); 0 when it has none, or no trailer.
+pub(super) fn embedded_icu_len(exe: &Path) -> u32 {
+    use std::io::{Read, Seek, SeekFrom};
+    let read = || -> std::io::Result<[u8; 72]> {
+        let mut f = std::fs::File::open(exe)?;
+        f.seek(SeekFrom::End(-(TRAILER_FOOTER_SIZE as i64)))?;
+        let mut footer = [0u8; 72];
+        f.read_exact(&mut footer)?;
+        Ok(footer)
+    };
+    match read() {
+        Ok(f) if f[64..72] == TRAILER_MAGIC.to_le_bytes() => u32::from_le_bytes([f[60], f[61], f[62], f[63]]),
+        _ => 0,
+    }
 }
 
 /// For JS-only bundle/portable builds: find the cached prod runner and copy it
@@ -1092,4 +1141,33 @@ pub(super) fn find_or_build_snapshot_binary() -> Result<PathBuf> {
     let path = glyx_home.join("target/release").join(bin_name);
     if path.exists() { return Ok(path); }
     bail!("glyx-snapshot binary not found after build at {}", path.display())
+}
+
+#[cfg(test)]
+mod trailer_tests {
+    use super::*;
+
+    #[test]
+    fn a_trailer_comes_back_whole_with_and_without_icu_data() {
+        let exe = std::env::temp_dir().join(format!("glyx-trailer-{}", std::process::id()));
+        for icu in [&b""[..], b"icu data"] {
+            std::fs::write(&exe, b"the runner").unwrap();
+            let payload = TrailerBytes { icu: icu.to_vec(), snapshot: b"snap".to_vec(), js: b"js".to_vec(), config: b"{}".to_vec(), flags: 1 };
+            write_trailer(&exe, &payload).unwrap();
+            assert_eq!(embedded_icu_len(&exe) as usize, icu.len());
+
+            let back = strip_trailer(&exe).unwrap().unwrap();
+            assert_eq!((&back.icu, &back.snapshot, &back.js, &back.config, back.flags), (&payload.icu, &payload.snapshot, &payload.js, &payload.config, 1));
+            assert_eq!(std::fs::read(&exe).unwrap(), b"the runner");
+            assert_eq!(embedded_icu_len(&exe), 0);
+        }
+        let _ = std::fs::remove_file(&exe);
+    }
+
+    #[test]
+    fn only_an_app_with_the_updater_on_updates_itself() {
+        assert!(updates_itself(br#"{"capabilities":{"updater":true}}"#));
+        assert!(!updates_itself(br#"{"capabilities":{"updater":false}}"#));
+        assert!(!updates_itself(br#"{"updater":{"owner":"o"}}"#));
+    }
 }

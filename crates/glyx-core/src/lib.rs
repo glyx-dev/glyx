@@ -357,6 +357,14 @@ pub fn compile_app_js(source: &str, snapshot: Option<&[u8]>) -> Option<Result<Ve
     { let _ = (source, snapshot); None }
 }
 
+/// Use the ICU data the runner found in its own executable (QuickJS has no ICU): see `glyx_runtime::icu`. Call before [`run`].
+pub fn use_icu_data(data: Vec<u8>) {
+    #[cfg(feature = "v8")]
+    glyx_runtime::icu::use_data(data);
+    #[cfg(not(feature = "v8"))]
+    drop(data);
+}
+
 /// Top-level configuration passed to [`run`].
 pub struct AppConfig {
     /// Window / display settings.

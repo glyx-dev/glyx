@@ -1,8 +1,8 @@
 //! Trim `icudtl.dat` to an app's declared locales so packaged apps stay light.
 //!
 //! icupkg (from ICU 77.1) removes named items from the ICU common-data
-//! package. We keep the `root` bundle plus every requested locale and its
-//! parent prefixes, and remove all *other top-level locale `.res` bundles*
+//! package. We keep every bundle of the requested languages and all data that
+//! is not one language's, and remove the *top-level bundles of other languages*
 //! (e.g. `fr.res`, `ja.res`, `ar_EG.res`). Subtrees such as `coll/`, `brkitr/`,
 //! `cnv`, `nrm`, `curr/`, `unit/` are left intact so `Intl` core keeps working;
 //! locale-scoped data inside those subtrees is small and safe to keep.
@@ -15,27 +15,23 @@ use anyhow::{bail, Context, Result};
 use super::cmd_package::{ensure_icupkg, icupkg_command};
 use super::signed_asset;
 
-/// Locales we always retain: `root` is required for ICU fallback, and we add
-/// every requested locale together with all of its parent prefixes
-/// (`de_DE` → `de_DE`, `de`).
-fn keep_set(locales: &[String]) -> HashSet<String> {
-    let mut keep: HashSet<String> = HashSet::new();
-    keep.insert("root".to_string());
-    for loc in locales {
-        let loc = loc.trim();
-        if loc.is_empty() {
-            continue;
-        }
-        let mut prefix = String::new();
-        for part in loc.split('_') {
-            if !prefix.is_empty() {
-                prefix.push('_');
-            }
-            prefix.push_str(part);
-            keep.insert(prefix.clone());
-        }
-    }
-    keep
+/// The languages of the declared locales: `["en-GB", "zh_TW"]` is `en` and `zh`. A language is kept whole, with all its regions and
+/// scripts (30 KB for English): `zh_TW` is an alias that needs `zh_Hant_TW`, and an app that declares `en` still writes a British date
+/// the British way.
+fn languages(locales: &[String]) -> HashSet<String> {
+    locales.iter().filter_map(|l| l.trim().split(['_', '-']).next()).filter(|l| !l.is_empty()).map(str::to_ascii_lowercase).collect()
+}
+
+/// The language of a top-level locale bundle (`de.res` and `de_AT.res` are `de`); `None` for everything else in the package: things in a
+/// subtree (`curr/de.res`), and the rest of the top level.
+///
+/// The rest of the top level belongs to every language and must stay: `plurals`, `zoneinfo64` and `metaZones` (time zones),
+/// `supplementalData`, `numberingSystems`, `pool` (the strings the other bundles share), `res_index`... Without those `Intl` throws,
+/// and V8 ends the process on the first date it formats.
+fn bundle_language(item: &str) -> Option<&str> {
+    let name = item.strip_suffix(".res")?;
+    let language = name.split('_').next().unwrap_or("");
+    (name != "res_index" && (2..=3).contains(&language.len()) && language.bytes().all(|b| b.is_ascii_lowercase())).then_some(language)
 }
 
 /// Trim `in_dat` to `locales`, writing the result to `out_dat`.
@@ -71,14 +67,12 @@ pub(super) fn trim_icu_data(
         );
     }
 
-    let keep = keep_set(locales);
+    let keep = languages(locales);
     let remove: Vec<String> = listing
         .lines()
         .map(|l| l.trim())
         .filter(|l| !l.is_empty())
-        // Top-level locale bundles only (no subtree like curr/de.res).
-        .filter(|l| l.ends_with(".res") && !l.contains('/'))
-        .filter(|l| !keep.contains(&l.replace(".res", "")))
+        .filter(|l| bundle_language(l).is_some_and(|language| !keep.contains(language)))
         .map(|l| l.to_string())
         .collect();
 
@@ -228,6 +222,28 @@ fn engine_uses_icu(engine: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// They were removed once, which nobody saw because V8's library had a second, full copy of the data.
+    #[test]
+    fn data_shared_by_all_languages_is_never_a_locale_bundle() {
+        for shared in ["currencyNumericCodes", "dayPeriods", "genderList", "grammaticalFeatures", "icustd", "icuver", "keyTypeData", "langInfo",
+            "metaZones", "metadata", "numberingSystems", "pluralRanges", "plurals", "pool", "res_index", "root", "supplementalData",
+            "timezoneTypes", "units", "windowsZones", "zoneinfo64"] {
+            assert_eq!(super::bundle_language(&format!("{shared}.res")), None, "{shared} must stay");
+        }
+        for (bundle, language) in [("de", "de"), ("fil", "fil"), ("en_US_POSIX", "en"), ("sr_Latn_RS", "sr"), ("es_419", "es"), ("zh_Hant_TW", "zh")] {
+            assert_eq!(super::bundle_language(&format!("{bundle}.res")), Some(language));
+        }
+        for other in ["curr/de.res", "nfkc.nrm", "cnvalias.icu", "brkitr/word.brk"] {
+            assert_eq!(super::bundle_language(other), None, "{other} is not a top-level bundle");
+        }
+    }
+
+    #[test]
+    fn a_declared_locale_keeps_its_whole_language_however_it_is_written() {
+        let kept = super::languages(&["en-GB".into(), " zh_TW ".into(), "FR".into(), "".into()]);
+        assert_eq!(kept, ["en", "zh", "fr"].map(String::from).into());
+    }
 
     #[test]
     fn only_the_v8_engine_uses_icu_data() {

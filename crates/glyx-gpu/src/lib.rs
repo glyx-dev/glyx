@@ -4,7 +4,9 @@
 //! `Queue`, or `Surface` directly. Other crates receive a `&GpuContext`
 //! and call methods on it.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use winit::window::Window;
 
@@ -31,6 +33,39 @@ pub struct GpuContext {
     pub surface: wgpu::Surface<'static>,
     pub config:  wgpu::SurfaceConfiguration,
     pub adapter: wgpu::Adapter,
+    /// The GPU stopped finishing work, or the device was lost: see [`GpuContext::is_hung`].
+    hung:        Arc<AtomicBool>,
+}
+
+/// What acquiring the next frame's texture gave.
+pub enum Acquired {
+    Ready(wgpu::SurfaceTexture),
+    /// The window is not visible. Draw when it is again; nothing else needs doing.
+    Occluded,
+    /// No texture was free in time. The surface is fine: try again shortly.
+    Busy,
+    /// The surface no longer matches the window: call [`GpuContext::reconfigure`] and try again.
+    Outdated,
+}
+
+/// How long a wait for the GPU may take before it is given up on. Far above any real frame; Windows resets a stuck GPU after 2 s.
+const GPU_WAIT_LIMIT: Duration = Duration::from_secs(3);
+
+/// Wait for the work submitted so far, for at most `limit`. `false` means it did not finish.
+///
+/// It waits in short slices on purpose. wgpu's Metal wait returns only once the command buffer's status is `Completed`, and one that
+/// failed ends as `Error`, so a single wait without a timeout never returns; its completion is recorded all the same, and the next
+/// slice sees it. (The same slices are in the vendored Vello's `read_bump`.)
+pub fn wait_for_gpu(device: &wgpu::Device, limit: Duration) -> bool {
+    const SLICE: Duration = Duration::from_millis(50);
+    let start = Instant::now();
+    loop {
+        match device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(SLICE) }) {
+            Ok(_) => return true,
+            Err(_) if start.elapsed() >= limit => return false,
+            Err(_) => {}
+        }
+    }
 }
 
 impl GpuContext {
@@ -118,6 +153,18 @@ impl GpuContext {
             )
             .await?;
 
+        let hung = Arc::new(AtomicBool::new(false));
+        device.set_device_lost_callback({
+            let hung = Arc::clone(&hung);
+            move |reason, message| {
+                // `Destroyed` is our own doing (the context was dropped).
+                if !matches!(reason, wgpu::DeviceLostReason::Destroyed) {
+                    log::error!("GPU device lost: {message}");
+                    hung.store(true, Ordering::Relaxed);
+                }
+            }
+        });
+
         let caps   = surface.get_capabilities(&adapter);
         // Prefer sRGB surface formats; fall back to whatever is available.
         let format = caps
@@ -172,7 +219,7 @@ impl GpuContext {
         };
         surface.configure(&device, &config);
 
-        Ok(Self { device, queue, surface, config, adapter })
+        Ok(Self { device, queue, surface, config, adapter, hung })
     }
 
     /// Reconfigure the surface after a window resize.
@@ -187,19 +234,47 @@ impl GpuContext {
         }
         self.config.width  = w;
         self.config.height = h;
-        self.surface.configure(&self.device, &self.config);
+        self.reconfigure();
         log::debug!("Surface reconfigured: {}×{}", w, h);
+    }
+
+    /// Configure the surface again as it is (it was lost, or no longer matches the window).
+    ///
+    /// wgpu waits inside `configure` for the GPU to go idle, with no limit, so that wait is done here first, with one; if the GPU does
+    /// not finish, the surface is left alone and the context counts as hung.
+    pub fn reconfigure(&self) {
+        if self.is_hung() || !self.wait_idle() { return; }
+        self.surface.configure(&self.device, &self.config);
+    }
+
+    /// Whether the GPU has stopped finishing work or its device was lost. Nothing more should be drawn with this context, and it should
+    /// not be dropped either while work is stuck (wgpu waits for it again there): replace it and `std::mem::forget` it.
+    pub fn is_hung(&self) -> bool { self.hung.load(Ordering::Relaxed) }
+
+    /// Record that a wait on this context's device gave up.
+    pub fn mark_hung(&self) {
+        if !self.hung.swap(true, Ordering::Relaxed) {
+            log::error!("The GPU did not finish its work within {} s.", GPU_WAIT_LIMIT.as_secs());
+        }
+    }
+
+    /// Wait until the GPU has finished what it was given. `false`: it did not in time, and the context is now marked hung.
+    pub fn wait_idle(&self) -> bool {
+        let done = wait_for_gpu(&self.device, GPU_WAIT_LIMIT);
+        if !done { self.mark_hung(); }
+        done
     }
 
     /// Acquire the next frame texture.
     ///
-    /// Returns `None` on `Outdated`/`Lost` — the caller should call
-    /// `resize()` with the current window size and retry next frame.
-    pub fn current_texture(&self) -> Option<wgpu::SurfaceTexture> {
+    /// Anything but `Ready` means this frame cannot be shown; see [`Acquired`] for what to do.
+    pub fn current_texture(&self) -> Acquired {
+        use wgpu::CurrentSurfaceTexture as Current;
         match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t)    => Some(t),
-            wgpu::CurrentSurfaceTexture::Suboptimal(t) => Some(t),
-            _ => None,
+            Current::Success(t) | Current::Suboptimal(t)            => Acquired::Ready(t),
+            Current::Occluded                                       => Acquired::Occluded,
+            Current::Timeout                                        => Acquired::Busy,
+            Current::Outdated | Current::Lost | Current::Validation => Acquired::Outdated,
         }
     }
 
@@ -264,12 +339,8 @@ impl GpuContext {
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
         // Only this call makes the mapping callback above actually fire.
-        while self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).is_ok() {
-            if let Ok(r) = rx.try_recv() {
-                if r.is_err() { return Vec::new(); }
-                break;
-            }
-        }
+        if !self.wait_idle() { return Vec::new(); }
+        if !matches!(rx.try_recv(), Ok(Ok(()))) { return Vec::new(); }
         let data = slice.get_mapped_range();
         // BGRA is the common native swapchain order; anything else (RGBA) is
         // read as is. Either way the alpha byte is dropped, matching the

@@ -232,6 +232,9 @@ pub(super) struct PerWindowState {
     /// True while a wake-up timer for the idle downgrade check is in flight.
     #[cfg(feature = "canvas3d")]
     pub(super) downgrade_timer_armed: bool,
+    /// The last frame could not be shown (window not visible, no surface texture free, surface lost, GPU stuck). The next one draws
+    /// even if nothing changed since, or the window would keep showing what was there before.
+    pub(super) frame_owed: bool,
     pub(super) renderer:     AnyRenderer,
     pub(super) text_sys:     TextSystem,
     pub(super) layout:       LayoutTree,

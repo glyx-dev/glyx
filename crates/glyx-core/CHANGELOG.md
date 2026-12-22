@@ -11,6 +11,9 @@ Changes to the native runtime and renderer (`glyx-core`, and the crates it drive
 ### Fixed
 - **The automatic JavaScript heap limit starts at 128 MB (V8, production).** It was sized from the bundle with a floor of 24 MB, so a small app that held a lot of data was killed ("JavaScript out of memory"): a list of 2,500 rows was enough. It is a limit, not a reservation. `maxJsHeapMb` still overrides it.
 - **The Linux binaries start on glibc 2.35 and later again** (Ubuntu 22.04, Debian 12). 0.2.1 and 0.2.2 needed 2.43, the version of the system they were built on. They are built in an `ubuntu:22.04` container now, and a release fails if a binary needs a newer glibc.
+- **A GPU that stops responding no longer freezes the app.** Every wait for the GPU on the main thread has a limit (3 s) and is made in short slices, because wgpu's Metal wait never returns for a command buffer that failed. When the limit passes, or the device is lost, the window logs it and goes on with the CPU renderer.
+- **`renderMode: 'auto'` picks the CPU renderer on Intel Macs.** With a discrete AMD GPU, Vello froze apps there within seconds. `renderMode: 'gpu'` still selects Vello.
+- **A lost or outdated surface is really configured again.** The code meant to do it returned early because the size had not changed. A window that is not visible, or has no texture free, no longer counts as lost, and a frame that could not be shown is drawn as soon as it can be.
 
 ## [0.2.2] - 2026-12-04
 

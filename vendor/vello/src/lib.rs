@@ -284,6 +284,10 @@ pub enum Error {
     #[cfg(feature = "wgpu")]
     #[error("Failed to async map a buffer")]
     BufferAsyncError(#[from] wgpu::BufferAsyncError),
+    /// Glyx patch: the GPU did not finish a pass in time (see `Renderer::read_bump`).
+    #[cfg(feature = "wgpu")]
+    #[error("The GPU did not finish in time")]
+    GpuTimeout,
     /// Failed to download an internal buffer for debug visualization.
     #[cfg(feature = "wgpu")]
     #[cfg(feature = "debug_layers")]
@@ -829,9 +833,26 @@ impl Renderer {
             let _ = tx.send(r);
         });
         // Only polling makes the mapping callback fire; it also waits for the pass.
-        let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
-        rx.recv()
-            .map_err(|_| Error::UnavailableBufferUsed("vello.bump_buf", "allocation counter readback"))??;
+        // In slices, with a limit: a Metal command buffer that fails never reaches the
+        // status wgpu's wait looks for, so one wait without a timeout hangs the caller
+        // for good, while the next slice sees that it is over. A GPU that really is
+        // stuck gives an error instead of a frozen window.
+        const SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+        let start = std::time::Instant::now();
+        loop {
+            let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(SLICE) });
+            match rx.try_recv() {
+                Ok(mapped) => break mapped?,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err(Error::UnavailableBufferUsed("vello.bump_buf", "allocation counter readback"));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) if start.elapsed() >= LIMIT => {
+                    return Err(Error::GpuTimeout);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let data = slice.get_mapped_range();
         let bump: BumpAllocators = bytemuck::pod_read_unaligned(&data);
         drop(data);

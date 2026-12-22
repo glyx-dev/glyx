@@ -280,7 +280,10 @@ impl GlyxRenderer {
                 height:              h,
                 antialiasing_method: AaConfig::Area,
             },
-        ).map_err(|e| RendererError::Render(e.to_string()))?;
+        ).map_err(|e| {
+            if matches!(e, vello::Error::GpuTimeout) { gpu.mark_hung(); }
+            RendererError::Render(e.to_string())
+        })?;
 
         // Raw (non-sRGB) view: Vello's compute pass already wrote final,
         // correctly gamma-encoded bytes into `self.target` — blitting through

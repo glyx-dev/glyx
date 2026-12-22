@@ -600,6 +600,41 @@ fn composite_splash_frame(
     buf
 }
 
+/// Move a window whose GPU stopped working (`GpuContext::is_hung`) to the CPU renderer, so the app goes on instead of freezing.
+/// `false` when that is not possible either; it is tried once.
+///
+/// The GPU objects are leaked, not dropped: dropping wgpu's queue waits for the stuck work and then aborts the process.
+fn fall_back_to_cpu(s: &mut PerWindowState, background: [u8; 4]) -> bool {
+    if s.gpu_upgrade_failed { return false; }
+    // Also keeps a Canvas3D node from bringing the GPU back.
+    s.gpu_upgrade_failed = true;
+    let present = match soft_present::SoftPresent::new(Arc::clone(&s.window)) {
+        Ok(p) => p,
+        Err(e) => {
+            log::error!("The GPU stopped responding and the CPU renderer is not available: {e}");
+            return false;
+        }
+    };
+    log::error!("The GPU stopped responding; this window now uses the CPU renderer. To start with it: renderMode: 'skia', or GLYX_CPU_RENDER=1.");
+    let size = s.window.inner_size();
+    let mut renderer = AnyRenderer::TinySkia(glyx_renderer::TinySkiaRenderer::new_cpu_only(size.width.max(1), size.height.max(1)));
+    renderer.set_background_color(rgba_to_vello(background));
+    std::mem::forget(std::mem::replace(&mut s.renderer, renderer));
+    std::mem::forget(std::mem::replace(&mut s.gpu, Present::Soft(present)));
+    #[cfg(feature = "canvas3d")]
+    {
+        std::mem::forget(s.renderer_3d.take());
+        s.gpu_was_upgraded = false;
+    }
+    s.scene_cache.clear();
+    s.scene_cache_new.clear();
+    s.boundary_scene_cache.clear();
+    s.boundary_scene_cache_new.clear();
+    s.canvas_pixels.clear();
+    s.pipeline_cache_saved = false;
+    true
+}
+
 /// Returns `true` if any descendant of `id` with `pressable=true` covers (cx, cy).
 /// Used by the drag check to yield window-drag priority to interactive children
 /// inside a `glyxDraggable` region (e.g. buttons inside a custom title bar).
@@ -1718,6 +1753,7 @@ pub fn run(mut config: AppConfig) -> bool {
                     gpu:          present,
                     window:       Arc::clone(&window),
                     gpu_upgrade_failed: false,
+                    frame_owed:         false,
                     #[cfg(feature = "canvas3d")]
                     gpu_was_upgraded: false,
                     #[cfg(feature = "canvas3d")]
@@ -2572,7 +2608,7 @@ pub fn run(mut config: AppConfig) -> bool {
                 //     Full Vello render only when scene changed OR overlay text is due
                 //     for its 250ms refresh.  All other overlay-timer ticks blit the
                 //     previous frame — skipping all 35 compute passes.
-                let scene_needs_gpu = pre_changed || post_changed || transitions_active || media_changed || blink_changed;
+                let scene_needs_gpu = pre_changed || post_changed || transitions_active || media_changed || blink_changed || s.frame_owed;
 
                 // Release: skip entirely when nothing changed.
                 #[cfg(not(feature = "dev"))]
@@ -2656,22 +2692,41 @@ pub fn run(mut config: AppConfig) -> bool {
 
                 // 7. Acquire swapchain texture (wgpu present path only; soft
                 //    present writes straight into the OS surface buffer).
-                let mut surface_lost = false;
+                if matches!(&s.gpu, Present::Gpu(gpu) if gpu.is_hung()) {
+                    s.frame_owed = true;
+                    if fall_back_to_cpu(s, window_bg) { (s.request_redraw)(); }
+                    return;
+                }
                 let texture = match &s.gpu {
-                    Present::Gpu(gpu) => match gpu.current_texture() {
-                        Some(t) => Some(t),
-                        None    => { surface_lost = true; None }
-                    },
+                    Present::Gpu(gpu) => {
+                        // Try again soon rather than at once: a surface that keeps failing must not spin the event loop.
+                        let retry_soon = || {
+                            let req = Arc::clone(&s.request_redraw);
+                            tokio_handle.spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(16)).await;
+                                req();
+                            });
+                        };
+                        match gpu.current_texture() {
+                            glyx_gpu::Acquired::Ready(t) => Some(t),
+                            // Drawn when the window is visible again (`ShellEvent::Occluded`).
+                            glyx_gpu::Acquired::Occluded => { s.frame_owed = true; return; }
+                            glyx_gpu::Acquired::Busy => { retry_soon(); s.frame_owed = true; return; }
+                            glyx_gpu::Acquired::Outdated => {
+                                // Said once per run of failures, not every frame of it.
+                                if !s.frame_owed { log::warn!("Surface lost or outdated; reconfiguring."); }
+                                gpu.reconfigure();
+                                retry_soon();
+                                s.frame_owed = true;
+                                return;
+                            }
+                        }
+                    }
                     Present::Soft(_) => None,
                     #[cfg(target_os = "windows")]
                     Present::Direct2D(_) => None,
                 };
-                if surface_lost {
-                    log::warn!("Surface lost or outdated; reconfiguring.");
-                    let (w, h) = (s.gpu.width(), s.gpu.height());
-                    s.gpu.resize(w, h);
-                    return;
-                }
+                s.frame_owed = false;
 
                 // ── Overlay timer reschedule ───────────────────────────────────
                 // Placed here — before any early return — so the timer keeps
@@ -3317,6 +3372,11 @@ pub fn run(mut config: AppConfig) -> bool {
                         let texture = texture.expect("wgpu path always acquires a texture");
                         if let Err(e) = s.renderer.render_frame(gpu, &texture, frame) {
                             log::error!("Render error: {}", e);
+                            // The next frame replaces the renderer (see `fall_back_to_cpu`).
+                            if gpu.is_hung() {
+                                s.frame_owed = true;
+                                (s.request_redraw)();
+                            }
                             return;
                         }
 
@@ -3676,7 +3736,12 @@ pub fn run(mut config: AppConfig) -> bool {
                 }
             }
 
-            ShellEvent::Occluded { .. } => {} // un-occlude: nothing to do, buffers reallocate lazily
+            ShellEvent::Occluded { window_handle, .. } => {
+                // Visible again. Buffers reallocate lazily; a frame that could not be shown while it was hidden is drawn now.
+                if let Some(s) = windows.get(&window_handle) {
+                    if s.frame_owed { (s.request_redraw)(); }
+                }
+            }
 
             ShellEvent::FocusChanged { focused: false, .. } => {
                 // Window lost focus — user switched to another app.
@@ -3762,15 +3827,23 @@ mod tests {
 
     #[test]
     fn auto_selects_vello_for_intel_arc() {
-        assert_eq!(resolve_backend(RenderMode::Auto, GpuTier::DiscreteIntel, false), BackendKind::Vello { use_cpu: false });
+        assert_eq!(resolve_backend(RenderMode::Auto, GpuTier::DiscreteIntel, false), auto_for_discrete(INTEL_MAC));
     }
 
     #[test]
     fn auto_selects_vello_gpu_for_discrete() {
         assert_eq!(
             resolve_backend(RenderMode::Auto, GpuTier::Discrete, false),
-            BackendKind::Vello { use_cpu: false },
+            auto_for_discrete(INTEL_MAC),
         );
+    }
+
+    #[test]
+    fn auto_avoids_vello_on_an_intel_mac() {
+        assert_eq!(auto_for_discrete(true), BackendKind::TinySkia);
+        assert_eq!(auto_for_discrete(false), BackendKind::Vello { use_cpu: false });
+        // Asking for the GPU still gets it.
+        assert_eq!(resolve_backend(RenderMode::Gpu, GpuTier::Discrete, false), BackendKind::Vello { use_cpu: false });
     }
 
     #[test]

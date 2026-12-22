@@ -380,6 +380,16 @@ pub(super) fn parse_scale_override(v: Option<&str>) -> Option<f64> {
     (f.is_finite() && (0.5..=8.0).contains(&f)).then_some(f)
 }
 
+/// An x86-64 Mac: its discrete GPUs are AMD ones on a Metal driver that no longer gets fixes.
+pub(super) const INTEL_MAC: bool = cfg!(all(target_os = "macos", target_arch = "x86_64"));
+
+/// What `Auto` picks for a discrete GPU: Vello, except on an Intel Mac. There Vello froze whole apps within seconds (reported on a
+/// Radeon Pro 5300M, macOS 26: the main thread waited for a command buffer that never completed). An explicit `renderMode: 'gpu'`
+/// still gets Vello.
+pub(super) fn auto_for_discrete(intel_mac: bool) -> BackendKind {
+    if intel_mac { BackendKind::TinySkia } else { BackendKind::Vello { use_cpu: false } }
+}
+
 /// Resolve the configured render mode + detected GPU tier to a concrete backend.
 ///
 /// `RenderMode::Direct2D` is never selected by `Auto` — it's Windows-only and
@@ -392,7 +402,7 @@ pub(super) fn resolve_backend(mode: RenderMode, tier: GpuTier, force_cpu: bool) 
             let tier = if force_cpu { GpuTier::None } else { tier };
             match tier {
                 GpuTier::None | GpuTier::Integrated => BackendKind::TinySkia,
-                GpuTier::DiscreteIntel | GpuTier::Discrete => BackendKind::Vello { use_cpu: false },
+                GpuTier::DiscreteIntel | GpuTier::Discrete => auto_for_discrete(INTEL_MAC),
             }
         }
         RenderMode::Cpu      => BackendKind::Vello { use_cpu: true },

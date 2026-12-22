@@ -183,6 +183,17 @@ pub static DEFS: &[Def] = &[
         doc: "Upper bound on frames per second for continuous redraws (animation, video, drags). 0 follows the monitor's refresh rate; 60 halves animation cost on a 120 Hz display; 1 to 14 act as 15. Changes at once. Applies to the CPU present path only: the GPU and Direct2D paths present at the display's vsync.",
     },
     Def {
+        name: "js.jit",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(true),
+        scope: Scope::Startup,
+        safety: Safety::Developer,
+        env: Some("GLYX_NO_JIT"),
+        parse_env: Some(off_when_one),
+        config_key: None,
+        doc: "Compile JavaScript to machine code (V8 only). Off interprets it: about 3x slower on a big React update, a few MB less memory, no executable memory. The variable GLYX_NO_JIT=1 turns it off.",
+    },
+    Def {
         name: "js.heapMb",
         kind: Kind::Int { min: 0, max: 512 },
         default: DefaultValue::Int(0),

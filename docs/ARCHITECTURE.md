@@ -252,11 +252,13 @@ Visual-only: `color`, `background_color`, `border_color`, `border_width`, `borde
 **Memory configuration** (production builds):
 
 ```rust
-params.set_flags_from_string("--lite-mode --optimize-for-size --no-expose-wasm");
-params.heap_limits(2 * 1024 * 1024, 256 * 1024 * 1024);  // 2MB initial, 256MB max
+v8::V8::set_flags_from_string("--optimize-for-size --sparkplug --maglev --no-turbofan");
+params.heap_limits(2 * 1024 * 1024, max_heap_mb * 1024 * 1024);  // 2 MB initial
 ```
 
-`--lite-mode` disables Turbofan (the optimizing JIT compiler). This trades peak throughput for ~60-80% less code-space memory. Desktop UI code rarely benefits from Turbofan anyway — hot paths are in Rust, not JS.
+JS is compiled by Sparkplug (baseline) and Maglev (mid-tier); Turbofan stays off, because it costs memory for little more speed on UI code. `GLYX_NO_JIT=1` switches to `--lite-mode`, which implies `--jitless`: no compiler runs and all JS is interpreted, about 3x slower on a large React update.
+
+**macOS signing**: an app signed with the hardened runtime needs the `com.apple.security.cs.allow-jit` entitlement. Without it macOS refuses executable memory; Glyx notices, logs a warning and runs JS interpreted.
 
 **Evaluation**:
 

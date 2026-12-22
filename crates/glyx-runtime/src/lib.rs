@@ -760,6 +760,58 @@ impl Drop for CancellableTask {
 #[cfg(feature = "v8")]
 static V8_INIT: Once = Once::new();
 
+/// V8's flags for this process.
+///
+/// With `jit`: Sparkplug (a fast baseline compiler) and Maglev (the mid-tier optimiser), without Turbofan. On a React update of
+/// 1,000 rows that is about 3x faster than interpreting, for a few MB of code and feedback; Turbofan adds memory for little more.
+///
+/// Without it: `--lite-mode`. That is NOT "Sparkplug without Turbofan": in V8's flag-definitions.h it implies `--jitless`, which
+/// turns every compiler off, so all JS is interpreted (and regular expressions too). It is for processes that may not have
+/// executable memory (see `jit_memory_allowed`) or apps that want the smallest heap (`GLYX_NO_JIT=1`).
+///
+/// `--optimize-for-size` keeps the young generation at 1 MB and prefers smaller output in either case.
+/// `release` makes `eval()` and `new Function()` throw in every context of the process; debug builds leave them on, for hot reload
+/// and DevTools.
+#[cfg(feature = "v8")]
+fn v8_flags(jit: bool, release: bool) -> String {
+    let mut flags = String::from(if jit {
+        "--optimize-for-size --sparkplug --maglev --no-turbofan"
+    } else {
+        "--lite-mode --optimize-for-size"
+    });
+    if release { flags.push_str(" --disallow-code-generation-from-strings"); }
+    flags
+}
+
+/// Whether the OS lets this process have executable memory. An app signed with macOS's hardened runtime and without the
+/// `com.apple.security.cs.allow-jit` entitlement does not get any, and V8 aborts when it cannot allocate its code pages: such an app
+/// runs interpreted, with a warning, instead of crashing at launch.
+#[cfg(all(feature = "v8", target_os = "macos"))]
+fn jit_memory_allowed() -> bool {
+    use std::ffi::c_void;
+    extern "C" {
+        fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> i32;
+    }
+    const PROT_RWX: i32 = 0x1 | 0x2 | 0x4;
+    const MAP_PRIVATE_ANON_JIT: i32 = 0x0002 | 0x1000 | 0x0800;
+    const LEN: usize = 16 * 1024;
+    // SAFETY: a fresh anonymous mapping, never written or run, unmapped straight away.
+    let ok = unsafe {
+        let p = mmap(std::ptr::null_mut(), LEN, PROT_RWX, MAP_PRIVATE_ANON_JIT, -1, 0);
+        let ok = p as isize != -1;
+        if ok { munmap(p, LEN); }
+        ok
+    };
+    if !ok {
+        log::warn!("macOS refused executable memory, so JavaScript runs interpreted (about 3x slower). Sign the app with the com.apple.security.cs.allow-jit entitlement.");
+    }
+    ok
+}
+
+#[cfg(all(feature = "v8", not(target_os = "macos")))]
+fn jit_memory_allowed() -> bool { true }
+
 /// Initialise the V8 platform.
 ///
 /// Must be called exactly once before any `GlyxRuntime` is created.
@@ -769,30 +821,9 @@ pub fn init_v8() {
     V8_INIT.call_once(|| {
         // Set flags BEFORE platform init — V8 ignores flags set afterwards.
         //
-        // --lite-mode:
-        //   Skips Turbofan (the expensive optimising JIT) and uses Sparkplug
-        //   (a fast single-pass baseline compiler) instead.  Cuts JIT code-space
-        //   by ~60-80 %.  JS still runs compiled — not interpreted — so the CPU
-        //   cost is modest (~10-20 % slower hot paths).
-        //
-        // --optimize-for-size:
-        //   Tells every tier (parser, bytecode, JIT) to prefer smaller output
-        //   over maximum throughput.  Works in tandem with --lite-mode.
-        //
-        // (--no-expose-wasm / --expose-gc were removed in V8 15.x.)
-        // In release, also pass --disallow-code-generation-from-strings so
-        // eval() and new Function() throw at the V8 flag level (applies to
-        // every context in this process, including any created by extensions).
-        // Debug builds leave this off so hot-reload and devtools work normally.
-        #[cfg(not(debug_assertions))]
-        v8::V8::set_flags_from_string(
-            "--lite-mode --optimize-for-size \
-             --disallow-code-generation-from-strings"
-        );
-        #[cfg(debug_assertions)]
-        v8::V8::set_flags_from_string(
-            "--lite-mode --optimize-for-size"
-        );
+        // See `v8_flags` for which compilers run and why.
+        let jit = glyx_settings::global().bool("js.jit") && jit_memory_allowed();
+        v8::V8::set_flags_from_string(&v8_flags(jit, !cfg!(debug_assertions)));
         // Source-map position translation in stack traces is handled via the
         // ScriptOrigin source_map_url set on each eval() call (runtime.rs).
         // The --enable_source_maps V8 flag was removed in V8 9.x.
@@ -818,6 +849,27 @@ pub enum RuntimeError {
     NoTokioRuntime,
     #[error("IO error in async binding: {0}")]
     Io(#[from] std::io::Error),
+}
+
+#[cfg(all(test, feature = "v8"))]
+mod v8_flag_tests {
+    use super::v8_flags;
+
+    /// `--lite-mode` implies `--jitless`, which silently undoes the compilers asked for next to it.
+    #[test]
+    fn lite_mode_is_only_used_without_the_jit() {
+        assert!(!v8_flags(true, true).contains("lite-mode"));
+        assert!(v8_flags(true, true).contains("--maglev"));
+        assert!(v8_flags(false, true).contains("--lite-mode"));
+    }
+
+    #[test]
+    fn eval_is_only_refused_in_release() {
+        for jit in [true, false] {
+            assert!(v8_flags(jit, true).contains("--disallow-code-generation-from-strings"));
+            assert!(!v8_flags(jit, false).contains("--disallow-code-generation-from-strings"));
+        }
+    }
 }
 
 #[cfg(all(test, feature = "v8"))]

@@ -112,3 +112,7 @@ updater  = ["dep:self_update", "dep:ed25519-dalek", "dep:reqwest"]
 shell    = []
 # jsc = []    # future: JavaScriptCore (iOS/macOS)
 # quickjs = [] # future: QuickJS (embedded/WASM)
+
+[[example]]
+name = "js_bench"
+required-features = ["v8"]

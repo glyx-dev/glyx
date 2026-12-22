@@ -15,7 +15,8 @@ target="${1:?target triple}"
 out="${2:?output library}"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 
-version="$(tr -d '\r' < "$root/Cargo.lock" | awk '/^name = "v8"$/ { getline; gsub(/[^0-9.]/, ""); print; exit }')"
+# awk reads to the end instead of exiting at the match: an early exit breaks tr's pipe, and pipefail fails the step (it did on macOS).
+version="$(tr -d '\r' < "$root/Cargo.lock" | awk '/^name = "v8"$/ && !v { getline; gsub(/[^0-9.]/, ""); v = $0 } END { print v }')"
 [ -n "$version" ] || { echo "::error::no v8 crate in Cargo.lock"; exit 1; }
 case "$target" in
   *windows*) lib="rusty_v8_release_$target.lib"; obj=icudtl_dat.obj ;;

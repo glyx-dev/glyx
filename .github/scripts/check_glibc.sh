@@ -15,7 +15,7 @@ for f in "$@"; do
   [ -n "$need" ] || { echo "::error::$f: no glibc symbols found (is it a dynamic Linux binary?)"; failed=1; continue; }
   if [ "$(printf '%s\n%s\n' "$need" "$max" | sort -V | tail -n 1)" != "$max" ]; then
     echo "::error::$f needs glibc $need; the limit is $max. Symbols:"
-    grep -F "GLIBC_$need" <<< "$symbols" | awk '{print "  " $NF}' | sort -u | head -n 20
+    grep -F "GLIBC_$need" <<< "$symbols" | awk '{print "  " $NF}' | sort -u | head -n 20 || true
     failed=1
   else
     echo "$f: needs glibc $need (limit $max)"

@@ -151,7 +151,8 @@ jobs:
         shell: bash
         run: |
           for f in "${{ steps.names.outputs.lean }}" "${{ steps.names.outputs.dev }}"; do
-            n="$(grep -aoE 'icudt[0-9]+l/[a-z]' "$f" | wc -l | tr -d ' ')"
+            # grep exits 1 when it finds nothing, the result we want; the step's pipefail would fail on it.
+            n="$({ grep -aoE 'icudt[0-9]+l/[a-z]' "$f" || true; } | wc -l | tr -d ' ')"
             [ "$n" -lt 100 ] || { echo "::error::$f contains ICU data ($n entries)"; exit 1; }
             ls -l "$f"
           done

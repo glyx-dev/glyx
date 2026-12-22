@@ -3926,12 +3926,13 @@ mod tests {
     fn dev_heap_cap_leaves_room_for_a_hot_reload_to_double_the_live_heap() {
         use crate::config::calc_heap_mb;
         const MB: usize = 1024 * 1024;
-        // A small bundle: the production cap stays tight, dev gets the 128 MB floor.
-        assert_eq!(calc_heap_mb(MB, false), 24);
+        // A small bundle: both get the 128 MB floor.
+        assert_eq!(calc_heap_mb(MB, false), 128);
         assert_eq!(calc_heap_mb(MB, true), 128);
         // The 3.24 MB big-table bundle that overflowed at 38 MB on reload.
-        assert_eq!(calc_heap_mb(3 * MB + MB / 4, false), 39);
+        assert_eq!(calc_heap_mb(3 * MB + MB / 4, false), 128);
         assert_eq!(calc_heap_mb(3 * MB + MB / 4, true), 128);
+        assert_eq!(calc_heap_mb(16 * MB, false), 192);
         // Large bundles scale, and nothing passes the 512 MB ceiling.
         assert_eq!(calc_heap_mb(20 * MB, true), 512);
     }

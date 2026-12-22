@@ -722,15 +722,17 @@ pub(super) fn load_splash_state() -> Option<SplashState> {
 /// Dev mode gets three times the headroom and a 128 MB floor: a hot reload evaluates the new bundle
 /// in the same isolate while the old app's React tree and data are still alive, so the live heap
 /// briefly doubles (a 5000-row table's data alone overflowed the old 32 MB floor on reload).
-/// Prod floor is 24 MB — enough headroom for the React + framework baseline
-/// without squeezing small bundles into OOM territory.
+/// Prod floor is 128 MB. What an app holds has little to do with the size of its bundle: at the former
+/// floor of 24 MB, a 0.2 MB app that mounted a list of 2,500 rows was killed by V8 ("JavaScript out of
+/// memory", which cannot be caught). It is a limit, not a reservation: the heap starts at 2 MB and only
+/// grows with what the app keeps.
 ///
 /// V8-only — QuickJS has no isolate-heap-limit equivalent wired up yet.
 #[cfg(feature = "v8")]
 pub(super) fn calc_heap_mb(bundle_bytes: usize, is_dev: bool) -> usize {
     const MB: usize = 1024 * 1024;
-    let base = ((bundle_bytes * 12) / MB).max(24).min(256);
-    if is_dev { (base * 3).clamp(128, 512) } else { base }
+    let by_bundle = (bundle_bytes * 12) / MB;
+    if is_dev { (by_bundle.clamp(24, 256) * 3).clamp(128, 512) } else { by_bundle.clamp(128, 256) }
 }
 
 /// Load the Glyx config from the current working directory.

@@ -2,10 +2,9 @@
 //!
 //! icupkg (from ICU 77.1) removes named items from the ICU common-data
 //! package. We keep every bundle of the requested languages and all data that
-//! is not one language's, and remove the *top-level bundles of other languages*
-//! (e.g. `fr.res`, `ja.res`, `ar_EG.res`). Subtrees such as `coll/`, `brkitr/`,
-//! `cnv`, `nrm`, `curr/`, `unit/` are left intact so `Intl` core keeps working;
-//! locale-scoped data inside those subtrees is small and safe to keep.
+//! is not one language's, and remove the bundles of the other languages, at
+//! the top level (`fr.res`, `ar_EG.res`) and in the folders of names and sort
+//! orders (`curr/fr.res`, `coll/ja.res`): 10.8 MB becomes 6 MB.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -15,28 +14,43 @@ use anyhow::{bail, Context, Result};
 use super::cmd_package::{ensure_icupkg, icupkg_command};
 use super::signed_asset;
 
-/// The languages of the declared locales: `["en-GB", "zh_TW"]` is `en` and `zh`. A language is kept whole, with all its regions and
+/// The languages to keep for the declared locales: `["fr-CA", "zh_TW"]` is `fr` and `zh`, and always `en`, which so much code names
+/// itself (`toLocaleString('en-US')`). A language is kept whole, with all its regions and
 /// scripts (30 KB for English): `zh_TW` is an alias that needs `zh_Hant_TW`, and an app that declares `en` still writes a British date
 /// the British way.
 fn languages(locales: &[String]) -> HashSet<String> {
-    locales.iter().filter_map(|l| l.trim().split(['_', '-']).next()).filter(|l| !l.is_empty()).map(str::to_ascii_lowercase).collect()
+    let declared = locales.iter().filter_map(|l| l.trim().split(['_', '-']).next()).filter(|l| !l.is_empty()).map(str::to_ascii_lowercase);
+    let mut keep: HashSet<String> = declared.chain(["en".to_string()]).collect();
+    // Bundles that are only an alias of another language's, or inherit from it (every such pair in ICU 77 but the obsolete `no_NO_NY`; `hi_Latn` needs `en`).
+    for (language, base) in [("in", "id"), ("iw", "he"), ("mo", "ro"), ("nb", "no"), ("nn", "no"), ("sh", "sr"), ("tl", "fil")] {
+        if keep.contains(language) { keep.insert(base.to_string()); }
+    }
+    keep
 }
 
-/// The language of a top-level locale bundle (`de.res` and `de_AT.res` are `de`); `None` for everything else in the package: things in a
-/// subtree (`curr/de.res`), and the rest of the top level.
+/// Folders of the package with one bundle per language: sort orders, and the names of currencies, languages, regions, units and time
+/// zones. Not `brkitr` (word and line breaks: text in any script needs them), `rbnf` and `translit` (a few KB each).
+const LANGUAGE_FOLDERS: [&str; 6] = ["coll", "curr", "lang", "region", "unit", "zone"];
+
+/// The language of a locale bundle, at the top level or in one of [`LANGUAGE_FOLDERS`]: `de.res`, `de_AT.res` and `curr/de.res` are all
+/// `de`. `None` for everything else in the package.
 ///
-/// The rest of the top level belongs to every language and must stay: `plurals`, `zoneinfo64` and `metaZones` (time zones),
-/// `supplementalData`, `numberingSystems`, `pool` (the strings the other bundles share), `res_index`... Without those `Intl` throws,
-/// and V8 ends the process on the first date it formats.
+/// The rest belongs to every language and must stay: `plurals`, `zoneinfo64` and `metaZones` (time zones), `supplementalData`,
+/// `numberingSystems`, `root` and `pool` (the strings the other bundles share, in every folder), `res_index`... Without those `Intl`
+/// throws, and V8 ends the process on the first date it formats.
 fn bundle_language(item: &str) -> Option<&str> {
     let name = item.strip_suffix(".res")?;
+    let name = match name.split_once('/') {
+        Some((folder, name)) => LANGUAGE_FOLDERS.contains(&folder).then_some(name)?,
+        None => name,
+    };
     let language = name.split('_').next().unwrap_or("");
     (name != "res_index" && (2..=3).contains(&language.len()) && language.bytes().all(|b| b.is_ascii_lowercase())).then_some(language)
 }
 
 /// Trim `in_dat` to `locales`, writing the result to `out_dat`.
 ///
-/// Conservative trim: only top-level locale `.res` bundles are removed. Returns
+/// Only the bundles of languages that are not kept are removed (see [`languages`]). Returns
 /// the number of items removed (for reporting). On empty trim it just copies.
 /// `icupkg` is an optional override path (from `--icupkg` / `$GLYX_ICUPKG`).
 pub(super) fn trim_icu_data(
@@ -231,11 +245,13 @@ mod tests {
             "timezoneTypes", "units", "windowsZones", "zoneinfo64"] {
             assert_eq!(super::bundle_language(&format!("{shared}.res")), None, "{shared} must stay");
         }
-        for (bundle, language) in [("de", "de"), ("fil", "fil"), ("en_US_POSIX", "en"), ("sr_Latn_RS", "sr"), ("es_419", "es"), ("zh_Hant_TW", "zh")] {
-            assert_eq!(super::bundle_language(&format!("{bundle}.res")), Some(language));
+        for shared in ["curr/pool.res", "curr/root.res", "curr/supplementalData.res", "curr/res_index.res", "zone/tzdbNames.res", "coll/ucadata.icu",
+            "coll/root.res", "brkitr/ja.res", "brkitr/thaidict.dict", "translit/el.res", "rbnf/ja.res", "nfkc.nrm", "cnvalias.icu"] {
+            assert_eq!(super::bundle_language(shared), None, "{shared} must stay");
         }
-        for other in ["curr/de.res", "nfkc.nrm", "cnvalias.icu", "brkitr/word.brk"] {
-            assert_eq!(super::bundle_language(other), None, "{other} is not a top-level bundle");
+        for (bundle, language) in [("de", "de"), ("fil", "fil"), ("en_US_POSIX", "en"), ("sr_Latn_RS", "sr"), ("es_419", "es"), ("zh_Hant_TW", "zh"),
+            ("curr/de", "de"), ("coll/de__PHONEBOOK", "de"), ("zone/pt_PT", "pt")] {
+            assert_eq!(super::bundle_language(&format!("{bundle}.res")), Some(language));
         }
     }
 
@@ -243,6 +259,13 @@ mod tests {
     fn a_declared_locale_keeps_its_whole_language_however_it_is_written() {
         let kept = super::languages(&["en-GB".into(), " zh_TW ".into(), "FR".into(), "".into()]);
         assert_eq!(kept, ["en", "zh", "fr"].map(String::from).into());
+    }
+
+    #[test]
+    fn a_language_kept_in_another_ones_bundle_brings_it_along_and_english_always_stays() {
+        assert_eq!(super::languages(&["nb-NO".into()]), ["en", "nb", "no"].map(String::from).into());
+        assert_eq!(super::languages(&["tl".into()]), ["en", "tl", "fil"].map(String::from).into());
+        assert_eq!(super::languages(&[]), ["en"].map(String::from).into());
     }
 
     #[test]

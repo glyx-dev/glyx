@@ -309,7 +309,8 @@ export interface GlyxConfig {
    *  `toLocaleString()` format correctly (numbers, dates, currency, plurals).
    *  Defaults to `['en']`. Glyx trims the bundled ICU data to just these
    *  languages at build time (`en` covers `en-GB` too), keeping packaged apps
-   *  light: a language that is not listed is formatted with the default formats. */
+   *  light: a language that is not listed is formatted and sorted the default
+   *  way. English is always included. */
   locales?: string[];
   /**
    * Font files the app ships, so `fontFamily` can name them: `['assets/fonts/Inter.ttf']`, or objects with a `src`. Paths are

@@ -18,6 +18,7 @@ glyx-security = { path = "../glyx-security" }
 globset       = "0.4"
 glyx-settings = { path = "../glyx-settings", features = ["json"] }
 glyx-db       = { path = "../glyx-db" }
+rustc-hash    = "2"
 glyx-tray     = { path = "../glyx-tray" }
 serde_json     = { workspace = true }
 rfd                 = { workspace = true }

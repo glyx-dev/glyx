@@ -6,6 +6,7 @@ Changes to the native runtime and renderer (`glyx-core`, and the crates it drive
 
 ### Changed
 - **JavaScript on V8 is compiled again.** The runtime passed `--lite-mode`, which in current V8 implies `--jitless`: every compiler was off and all JS was interpreted. It now runs Sparkplug and Maglev, without Turbofan: a React update of 1,000 rows went from 14.6 ms to 4.8 ms, for about 3 to 5 MB more memory (Linux x86-64, `benches/js-engine`). `GLYX_NO_JIT=1` (setting `js.jit`) brings the interpreter back. A macOS app signed with the hardened runtime needs the `com.apple.security.cs.allow-jit` entitlement; without it the app logs a warning and runs interpreted. Code caches made by an earlier version are refused and the source is compiled instead.
+- **Frames where nothing moved no longer walk every node.** The comparison with the last frame's layout runs only after a layout pass, and the hit-testing rects are published again only when layout, the tree, a scroll offset or a prop they depend on changed. The maps keyed by node and layout ids use a faster hasher.
 
 ## [0.2.2] - 2026-12-04
 

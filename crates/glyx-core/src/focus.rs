@@ -30,7 +30,7 @@ fn is_focusable(node: &JsNode) -> bool {
 /// Tab presses, and landing on the inner stop didn't focus the field at all
 /// (nothing is registered for that id).
 fn is_editor_text_of_focusable_parent(
-    nodes: &std::collections::HashMap<u32, JsNode>,
+    nodes: &glyx_runtime::IdMap<u32, JsNode>,
     node:  &JsNode,
 ) -> bool {
     matches!(node.node_type, NodeType::Text)
@@ -42,7 +42,7 @@ fn is_editor_text_of_focusable_parent(
 /// — the natural default Tab order. Pure function taking raw data so it's
 /// unit-testable without a full `PerWindowState`.
 pub(super) fn focus_order(
-    nodes: &std::collections::HashMap<u32, JsNode>,
+    nodes: &glyx_runtime::IdMap<u32, JsNode>,
     root: u32,
 ) -> Vec<u32> {
     let mut order = Vec::new();
@@ -125,8 +125,8 @@ mod tests {
     //        ├─ 2 (container, not focusable)
     //        │   └─ 3 (textbox)
     //        └─ 4 (button, disabled)
-    fn sample_tree() -> HashMap<u32, JsNode> {
-        let mut nodes = HashMap::new();
+    fn sample_tree() -> glyx_runtime::IdMap<u32, JsNode> {
+        let mut nodes = glyx_runtime::IdMap::default();
         nodes.insert(0, node(None, &[1, 2, 4], None));
         nodes.insert(1, node(Some(0), &[], Some("button")));
         nodes.insert(2, node(Some(0), &[3], None));
@@ -162,7 +162,7 @@ mod tests {
 
     #[test]
     fn focus_order_infers_focusability_from_show_cursor_and_pressable_without_explicit_role() {
-        let mut nodes = HashMap::new();
+        let mut nodes = glyx_runtime::IdMap::default();
         nodes.insert(0, node(None, &[1, 2], None));
         let mut input = node(Some(0), &[], None);
         input.props.show_cursor = Some(true);
@@ -178,7 +178,7 @@ mod tests {
         // TextInput: outer `textbox` view (1) wrapping the editor Text (2,
         // showCursor set). Only the field itself is a Tab stop — the inner
         // node used to be a second one that didn't even focus the field.
-        let mut nodes = HashMap::new();
+        let mut nodes = glyx_runtime::IdMap::default();
         nodes.insert(0, node(None, &[1, 3], None));
         nodes.insert(1, node(Some(0), &[2], Some("textbox")));
         let mut inner = JsNode::new(NodeType::Text, NodeProps::default());

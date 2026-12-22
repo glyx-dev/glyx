@@ -22,7 +22,7 @@ pub(crate) fn rect(s: &PerWindowState, id: u32) -> Option<[f32; 4]> {
 /// Nodes attached to the rendered tree, parents before children, in child
 /// order. Detached nodes (created but never appended, or removed) are left
 /// out: they aren't on screen.
-pub(crate) fn attached(nodes: &HashMap<u32, JsNode>, root: Option<u32>) -> Vec<u32> {
+pub(crate) fn attached(nodes: &glyx_runtime::IdMap<u32, JsNode>, root: Option<u32>) -> Vec<u32> {
     let mut out = Vec::new();
     let mut stack: Vec<u32> = root.into_iter().collect();
     while let Some(id) = stack.pop() {
@@ -184,7 +184,7 @@ pub(crate) fn layout_detail(s: &PerWindowState, id: u32) -> Option<Value> {
 }
 
 /// Root-first ancestry of a node.
-pub(crate) fn path_to(nodes: &HashMap<u32, JsNode>, id: u32) -> Vec<u32> {
+pub(crate) fn path_to(nodes: &glyx_runtime::IdMap<u32, JsNode>, id: u32) -> Vec<u32> {
     let mut path = vec![id];
     let mut cur = id;
     while let Some(p) = nodes.get(&cur).and_then(|n| n.parent) {
@@ -641,7 +641,7 @@ pub(crate) fn contrast_ratio(fg: [u8; 4], bg: [u8; 4]) -> f64 {
 }
 
 /// Has visible text somewhere in its subtree (a name for screen readers).
-fn has_text(nodes: &HashMap<u32, JsNode>, id: u32, depth: u32) -> bool {
+fn has_text(nodes: &glyx_runtime::IdMap<u32, JsNode>, id: u32, depth: u32) -> bool {
     let Some(n) = nodes.get(&id) else { return false };
     if n.props.text.as_deref().is_some_and(|t| !t.trim().is_empty()) { return true; }
     depth < 16 && n.children.iter().any(|&c| has_text(nodes, c, depth + 1))
@@ -650,7 +650,7 @@ fn has_text(nodes: &HashMap<u32, JsNode>, id: u32, depth: u32) -> bool {
 /// What's behind the text at `id`, as drawn: the nearest opaque background
 /// above it with every translucent background in between blended on top.
 /// `None` when nothing opaque is found (the window's colour isn't known here).
-fn background(nodes: &HashMap<u32, JsNode>, id: u32) -> Option<[u8; 4]> {
+fn background(nodes: &glyx_runtime::IdMap<u32, JsNode>, id: u32) -> Option<[u8; 4]> {
     let mut layers = Vec::new(); // translucent backgrounds, nearest first
     let mut cur = Some(id);
     for _ in 0..64 {
@@ -668,7 +668,7 @@ fn background(nodes: &HashMap<u32, JsNode>, id: u32) -> Option<[u8; 4]> {
 }
 
 /// Product of `opacity` from `id` up to the root.
-fn subtree_opacity(nodes: &HashMap<u32, JsNode>, id: Option<u32>) -> f64 {
+fn subtree_opacity(nodes: &glyx_runtime::IdMap<u32, JsNode>, id: Option<u32>) -> f64 {
     let (mut o, mut cur) = (1.0, id);
     for _ in 0..64 {
         let Some(n) = cur.and_then(|c| nodes.get(&c)) else { break };
@@ -684,7 +684,7 @@ fn with_opacity(c: [u8; 4], o: f64) -> [u8; 4] {
 
 /// Problems a screen-reader or low-vision user would hit, from the element
 /// props alone (so it works without the `a11y` feature).
-pub(crate) fn audit(nodes: &HashMap<u32, JsNode>, root: Option<u32>) -> Vec<Issue> {
+pub(crate) fn audit(nodes: &glyx_runtime::IdMap<u32, JsNode>, root: Option<u32>) -> Vec<Issue> {
     let mut out = Vec::new();
     let named = |n: &JsNode| n.props.aria_label.as_deref().is_some_and(|l| !l.trim().is_empty());
     let hidden_role = |n: &JsNode| matches!(n.props.role.as_deref(), Some("none" | "presentation"));
@@ -735,8 +735,8 @@ mod tests {
         n
     }
 
-    fn tree() -> HashMap<u32, JsNode> {
-        let mut m = HashMap::new();
+    fn tree() -> glyx_runtime::IdMap<u32, JsNode> {
+        let mut m = glyx_runtime::IdMap::default();
         m.insert(1, node(NodeType::View, NodeProps::default(), &[2, 3], None));
         m.insert(2, node(NodeType::Text, NodeProps { text: Some("Save file".into()), ..Default::default() }, &[], Some(1)));
         m.insert(3, node(NodeType::View, NodeProps { test_id: Some("ok".into()), role: Some("button".into()), ..Default::default() }, &[4], Some(1)));
@@ -748,7 +748,7 @@ mod tests {
     #[test]
     fn contrast_sees_translucent_layers_and_opacity() {
         let p = |f: &dyn Fn(&mut NodeProps)| { let mut x = NodeProps::default(); f(&mut x); x };
-        let mut m = HashMap::new();
+        let mut m = glyx_runtime::IdMap::default();
         // Black page, a 50% white card on it, grey text on the card.
         m.insert(1, node(NodeType::View, p(&|x| x.background_color = Some([0, 0, 0, 255])), &[2], None));
         m.insert(2, node(NodeType::View, p(&|x| x.background_color = Some([255, 255, 255, 128])), &[3], Some(1)));
@@ -917,7 +917,7 @@ mod tests {
     #[test]
     fn the_audit_flags_unnamed_controls_images_and_low_contrast() {
         let p = |f: fn(&mut NodeProps)| { let mut x = NodeProps::default(); f(&mut x); x };
-        let mut m = HashMap::new();
+        let mut m = glyx_runtime::IdMap::default();
         m.insert(1, node(NodeType::View, p(|x| x.background_color = Some([255, 255, 255, 255])), &[2, 3, 5, 6, 7, 8], None));
         m.insert(2, node(NodeType::View, p(|x| x.pressable = Some(true)), &[], Some(1)));                        // unnamed
         m.insert(3, node(NodeType::View, p(|x| x.pressable = Some(true)), &[4], Some(1)));                       // named by text

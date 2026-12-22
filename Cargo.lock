@@ -3842,6 +3842,7 @@ dependencies = [
  "rfd",
  "rodio",
  "rquickjs",
+ "rustc-hash 2.1.2",
  "self_update",
  "serde",
  "serde_json",

@@ -3,14 +3,14 @@ use smallvec::SmallVec;
 use crate::render_props::parse_scrollbar_color;
 
 pub(crate) struct RenderCtx<'a> {
-    pub nodes: &'a std::collections::HashMap<u32, JsNode>,
+    pub nodes: &'a glyx_runtime::IdMap<u32, JsNode>,
     /// Current interpolated values for nodes with an active `@glyx-dev/motion`
     /// transition — each present field is read instead of the node's own
     /// prop. See `crate::motion`.
     pub overrides: &'a std::collections::HashMap<u32, crate::motion::Overrides>,
     pub images: &'a std::collections::HashMap<u32, peniko::ImageData>,
     /// `layout_id → rect` index (see `PerWindowState::resolved_by_id`).
-    pub resolved_by_id: &'a std::collections::HashMap<NodeId, ResolvedLayout>,
+    pub resolved_by_id: &'a glyx_runtime::IdMap<NodeId, ResolvedLayout>,
     /// `z_index`-sorted children per js node id, rebuilt only on change by
     /// `scene::reconcile_z_order` — render never sorts (see `sorted_children`).
     pub z_order: &'a std::collections::HashMap<u32, SmallVec<[u32; 4]>>,

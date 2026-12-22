@@ -447,7 +447,7 @@ pub type EventQueue   = Arc<Mutex<VecDeque<InputEvent>>>;
 
 /// Per-node resolved layout cache, updated after each Taffy compute.
 /// Key: JS node id, Value: (x, y, width, height) in physical pixels.
-pub type LayoutCache  = Arc<Mutex<std::collections::HashMap<u32, [f32; 4]>>>;
+pub type LayoutCache  = Arc<Mutex<crate::IdMap<u32, [f32; 4]>>>;
 
 pub fn new_completion_queue() -> CompletionQueue {
     Arc::new(Mutex::new(VecDeque::new()))
@@ -897,7 +897,7 @@ pub fn new_event_queue() -> EventQueue {
 }
 
 pub fn new_layout_cache() -> LayoutCache {
-    Arc::new(Mutex::new(std::collections::HashMap::new()))
+    Arc::new(Mutex::new(crate::IdMap::default()))
 }
 
 // Node types & props   

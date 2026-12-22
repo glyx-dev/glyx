@@ -240,6 +240,12 @@ pub(super) struct PerWindowState {
     pub(super) layout_structure_dirty: bool,
     /// Layout nodes of JS nodes removed since the layout tree was last brought in line with the scene (see `layout::sync_layout_structure`).
     pub(super) layout_removed: Vec<taffy::NodeId>,
+    /// Layout ran since `prev_resolved` was last taken, so the two can differ. While `false` they are equal by construction, and both
+    /// `scene::update_dirty_from_layout` and `scene::snapshot_resolved` (a walk over every node each) have nothing to do.
+    pub(super) layout_moved: bool,
+    /// Something `layout::scroll_walk` reads changed since the hit-testing rects were last published: a layout pass, the tree's shape,
+    /// a scroll offset, or one of the props in `layout::position_props_changed`. While `false`, the walk over every node is skipped.
+    pub(super) positions_stale: bool,
     pub(super) resolved:     Vec<(NodeId, ResolvedLayout)>,
     /// `layout_id → rect` overlay over `resolved`, rebuilt in the same layout
     /// pass — replaces the old `resolved.iter().find()` linear scan.
@@ -256,8 +262,8 @@ pub(super) struct PerWindowState {
     /// Taffy-backed layout pass end-to-end.) Do not go back to a raw-index
     /// `Vec` here without a documented, version-stable way to recover a
     /// small dense index from `NodeId`.
-    pub(super) resolved_by_id: std::collections::HashMap<NodeId, ResolvedLayout>,
-    pub(super) js_nodes:     std::collections::HashMap<u32, JsNode>,
+    pub(super) resolved_by_id: glyx_runtime::IdMap<NodeId, ResolvedLayout>,
+    pub(super) js_nodes:     glyx_runtime::IdMap<u32, JsNode>,
     pub(super) js_root:      Option<u32>,
     /// Active property transitions, keyed by node id — see `crate::motion`
     /// and `scene::tick_transitions`. JS declares a `transition` prop once;
@@ -454,7 +460,7 @@ pub(super) struct PerWindowState {
     /// its content through layout, as a virtualized list's window does, leaves behind (see `scroll_blit`).
     pub(super) layout_only_dirty: std::collections::HashSet<u32>,
     pub(super) dirty_subtrees: std::collections::HashSet<u32>,
-    pub(super) prev_resolved: std::collections::HashMap<u32, ResolvedLayout>,
+    pub(super) prev_resolved: glyx_runtime::IdMap<u32, ResolvedLayout>,
     /// Screen bounds `(l, t, r, b)` each node was last drawn at, transforms
     /// and shadows included (`scene::record_visual_bounds`). Lets partial
     /// redraw erase where a moved/rotated node WAS, not just its layout box.

@@ -839,6 +839,10 @@ pub fn init_v8() {
     });
 }
 
+/// A map keyed by ids Glyx itself hands out (node ids, layout ids). They cannot be chosen to collide, so the default hasher's
+/// protection against that is only a cost, paid for every node on every walk of the tree.
+pub type IdMap<K, V> = std::collections::HashMap<K, V, rustc_hash::FxBuildHasher>;
+
 #[derive(Debug, Error)]
 pub enum RuntimeError {
     #[error("JS exception: {0}")]

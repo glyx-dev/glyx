@@ -10,6 +10,7 @@ Changes to the native runtime and renderer (`glyx-core`, and the crates it drive
 
 ### Fixed
 - **The automatic JavaScript heap limit starts at 128 MB (V8, production).** It was sized from the bundle with a floor of 24 MB, so a small app that held a lot of data was killed ("JavaScript out of memory"): a list of 2,500 rows was enough. It is a limit, not a reservation. `maxJsHeapMb` still overrides it.
+- **The Linux binaries start on glibc 2.35 and later again** (Ubuntu 22.04, Debian 12). 0.2.1 and 0.2.2 needed 2.43, the version of the system they were built on. They are built in an `ubuntu:22.04` container now, and a release fails if a binary needs a newer glibc.
 
 ## [0.2.2] - 2026-12-04
 

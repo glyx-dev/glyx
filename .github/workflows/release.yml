@@ -9,6 +9,10 @@ on:
   workflow_dispatch:
 
 env:
+  # Linux binaries are built in an ubuntu:22.04 container and must not need a newer glibc than its 2.35. A binary needs at least the
+  # glibc it was linked against, so building on `ubuntu-latest` raised the requirement when GitHub moved that label (0.2.1 and 0.2.2
+  # needed 2.43). A container, not the ubuntu-22.04 runner label: that label stops working in April 2027.
+  GLIBC_MAX: "2.35"
   CARGO_TERM_COLOR: always
   RUST_LOG: warn
 
@@ -50,6 +54,7 @@ jobs:
     name: Runner (${{ matrix.platform.target }}, ${{ matrix.engine }})
     needs: versions
     runs-on: ${{ matrix.platform.os }}
+    container: ${{ matrix.platform.container }}
     strategy:
       fail-fast: false
       matrix:
@@ -67,10 +72,18 @@ jobs:
             target: x86_64-apple-darwin
             bin_suffix: ""
           - os: ubuntu-latest
+            container: ubuntu:22.04
             target: x86_64-unknown-linux-gnu
             bin_suffix: ""
 
     steps:
+      # The container is bare: git for the checkout, and the build tools the hosted image would have had.
+      - name: Set up the build container (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential binutils ca-certificates clang cmake curl git openssl pkg-config unzip zstd libasound2-dev libv4l-dev libusb-1.0-0-dev libudev-dev libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libayatana-appindicator3-dev libxdo-dev libdbus-1-dev
+          git config --global --add safe.directory '*'
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
@@ -79,11 +92,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.platform.target }}-runner-${{ matrix.engine }}
-
-      - name: Install system deps (Linux)
-        if: matrix.platform.os == 'ubuntu-latest'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libv4l-dev libusb-1.0-0-dev libudev-dev libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libayatana-appindicator3-dev libxdo-dev libdbus-1-dev
+          # Per build system: build scripts cached on a newer glibc do not run in the container.
+          key: ${{ matrix.platform.target }}-runner-${{ matrix.engine }}${{ matrix.platform.container && '-ubuntu22.04' || '' }}
 
       - name: Compute artifact names
         id: names
@@ -121,6 +131,10 @@ jobs:
           cp "target/${{ matrix.platform.target }}/release/glyx-runner${{ matrix.platform.bin_suffix }}" \
              "${{ steps.names.outputs.dev }}"
 
+      - name: Check the glibc the binaries need (Linux)
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/check_glibc.sh "$GLIBC_MAX" "${{ steps.names.outputs.lean }}" "${{ steps.names.outputs.dev }}"
+
       - uses: actions/upload-artifact@v4
         with:
           name: runner-${{ matrix.platform.target }}-${{ matrix.engine }}
@@ -133,6 +147,7 @@ jobs:
     name: CLI (${{ matrix.target }})
     needs: versions
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
     strategy:
       fail-fast: false
       matrix:
@@ -147,10 +162,18 @@ jobs:
             target: x86_64-apple-darwin
             bin_suffix: ""
           - os: ubuntu-latest
+            container: ubuntu:22.04
             target: x86_64-unknown-linux-gnu
             bin_suffix: ""
 
     steps:
+      # The container is bare: git for the checkout, and the build tools the hosted image would have had.
+      - name: Set up the build container (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential binutils ca-certificates clang cmake curl git openssl pkg-config unzip zstd
+          git config --global --add safe.directory '*'
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
@@ -159,7 +182,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}-cli
+          key: ${{ matrix.target }}-cli${{ matrix.container && '-ubuntu22.04' || '' }}
 
       # The CLI embeds the DevTools UI (`glyx inspect`) at compile time
       # (crates/glyx-cli/build.rs); without this step it would ship only a
@@ -180,6 +203,10 @@ jobs:
           cp "target/${{ matrix.target }}/release/glyx${{ matrix.bin_suffix }}" \
              "glyx-${{ matrix.target }}${{ matrix.bin_suffix }}"
 
+      - name: Check the glibc the binary needs (Linux)
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/check_glibc.sh "$GLIBC_MAX" "glyx-${{ matrix.target }}"
+
       - uses: actions/upload-artifact@v4
         with:
           name: cli-${{ matrix.target }}
@@ -196,6 +223,7 @@ jobs:
     name: V8 snapshot (${{ matrix.target }})
     needs: versions
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
     environment: release
     strategy:
       fail-fast: false
@@ -208,8 +236,16 @@ jobs:
           - os: macos-15-intel
             target: x86_64-apple-darwin
           - os: ubuntu-latest
+            container: ubuntu:22.04
             target: x86_64-unknown-linux-gnu
     steps:
+      # The container is bare: git for the checkout, and the build tools the hosted image would have had.
+      - name: Set up the build container (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential binutils ca-certificates clang cmake curl git openssl pkg-config unzip zstd libasound2-dev libv4l-dev libusb-1.0-0-dev libudev-dev libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libayatana-appindicator3-dev libxdo-dev libdbus-1-dev
+          git config --global --add safe.directory '*'
       - uses: actions/checkout@v4
       # Signing needs OpenSSL 3 (`pkeyutl -sign -rawin`). The Intel macOS image's `openssl` is LibreSSL, which has no -rawin, so put
       # Homebrew's OpenSSL 3 first on the PATH (the Apple silicon image already has one; this is harmless there).
@@ -223,10 +259,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}-snapshot
-      - name: Install system deps (Linux)
-        if: matrix.os == 'ubuntu-latest'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libv4l-dev libusb-1.0-0-dev libudev-dev libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libayatana-appindicator3-dev libxdo-dev libdbus-1-dev
+          key: ${{ matrix.target }}-snapshot${{ matrix.container && '-ubuntu22.04' || '' }}
       - name: Build glyx-snapshot
         run: cargo build --release -p glyx-snapshot
       - name: Create the base snapshot
@@ -413,22 +446,24 @@ jobs:
     name: Cap DLLs (linux)
     needs: versions
     runs-on: ubuntu-latest
+    container: ubuntu:22.04
     environment: release
     strategy:
       fail-fast: false
       matrix:
         cap: [audio, camera, gamepad, hid, ai]
     steps:
+      # The container is bare: git for the checkout, and the build tools the hosted image would have had.
+      - name: Set up the build container
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential binutils ca-certificates clang cmake curl git openssl pkg-config unzip zstd libasound2-dev libv4l-dev libusb-1.0-0-dev libudev-dev libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libayatana-appindicator3-dev libxdo-dev libdbus-1-dev
+          git config --global --add safe.directory '*'
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: linux-cap-${{ matrix.cap }}
-      # libudev-dev is only actually needed for the "gamepad" cap (gilrs), but
-      # installed unconditionally here since apt is cheap and this matrix
-      # runs one job per cap anyway — simpler than a per-cap conditional.
-      - name: Install system deps
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libv4l-dev libusb-1.0-0-dev libudev-dev libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libayatana-appindicator3-dev libxdo-dev libdbus-1-dev
+          key: linux-cap-${{ matrix.cap }}-ubuntu22.04
       - name: Build
         run: cargo build --release -p glyx-cap-${{ matrix.cap }}
       - name: Stage
@@ -454,6 +489,9 @@ jobs:
           echo "$CAP_SIGNING_KEY" > cap-key.pem
           openssl pkeyutl -sign -rawin -inkey cap-key.pem -in "glyx_cap_ai_avx2-linux.so" -out "glyx_cap_ai_avx2-linux.so.sig"
           rm -f cap-key.pem
+      # Loaded into the runner, so they are held to the same limit.
+      - name: Check the glibc the libraries need
+        run: bash .github/scripts/check_glibc.sh "$GLIBC_MAX" glyx_cap_*-linux.so
       - uses: actions/upload-artifact@v4
         with:
           name: cap-${{ matrix.cap }}-linux

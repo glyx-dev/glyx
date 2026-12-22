@@ -357,12 +357,13 @@ pub fn compile_app_js(source: &str, snapshot: Option<&[u8]>) -> Option<Result<Ve
     { let _ = (source, snapshot); None }
 }
 
-/// Use the ICU data the runner found in its own executable (QuickJS has no ICU): see `glyx_runtime::icu`. Call before [`run`].
-pub fn use_icu_data(data: Vec<u8>) {
+/// Use the ICU data the runner found in its own executable, `len` bytes at `offset` (QuickJS has no ICU): see `glyx_runtime::icu`. Call
+/// before [`run`].
+pub fn use_icu_data_in(exe: std::path::PathBuf, offset: u64, len: usize) {
     #[cfg(feature = "v8")]
-    glyx_runtime::icu::use_data(data);
+    glyx_runtime::icu::use_data_in(exe, offset, len);
     #[cfg(not(feature = "v8"))]
-    drop(data);
+    let _ = (exe, offset, len);
 }
 
 /// Top-level configuration passed to [`run`].

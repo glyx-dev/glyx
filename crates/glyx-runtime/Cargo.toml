@@ -4,6 +4,8 @@ version = "0.2.2"
 edition = "2021"
 
 [dependencies]
+# Maps the ICU data (V8 only; glyx-text already brings it in).
+memmap2 = { version = "0.9", optional = true }
 # Optional so a `quickjs`-only build genuinely drops the V8 static lib —
 # see the `v8`/`quickjs` feature definitions below.
 v8             = { workspace = true, optional = true }
@@ -79,7 +81,7 @@ default = ["v8", "embed-icu"]
 # lightweight desktop profile) via `default-features = false, features =
 # ["quickjs", ...]`. Picking one is meant to drop the other's dependency
 # entirely, not just leave it unused — see memory/backend-droppability-goals.md.
-v8 = ["dep:v8"]       # V8 backend — rusty_v8 dep required when enabled
+v8 = ["dep:v8", "dep:memmap2"]       # V8 backend — rusty_v8 dep required when enabled
 quickjs = ["dep:rquickjs"]  # QuickJS backend — required for mobile, optional lightweight desktop profile
 # Use a custom V8 build from the glyx-v8 repo instead of rusty_v8's prebuilt.
 # When enabled, mimalloc is already merged into the V8 archive, so the

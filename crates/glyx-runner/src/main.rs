@@ -44,7 +44,8 @@ struct TrailerPayload {
     js_compiled: Option<Vec<u8>>,
     config_json: String,
     /// The app's ICU data: apps that update themselves carry it, because an update replaces only the executable.
-    icu:         Option<Vec<u8>>,
+    /// Where it is: file, offset, length.
+    icu:         Option<(std::path::PathBuf, u64, usize)>,
 }
 
 /// Try to read an embedded payload appended to this executable.
@@ -92,13 +93,11 @@ fn read_trailer() -> Option<TrailerPayload> {
     if expected_file_end != flen { return None; }
 
     // Read payload sections by seeking to each offset.
-    // The ICU data is outside the CRC: V8 checks its header, and a bad read must not cost the app its JS and config.
-    let icu = (icu_len > 0).then(|| {
-        let mut bytes = vec![0u8; icu_len as usize];
-        f.seek(SeekFrom::Start(snap_off.checked_sub(icu_len as u64)?)).ok()?;
-        f.read_exact(&mut bytes).ok()?;
-        Some(bytes)
-    }).flatten();
+    // The ICU data is not read here: the runtime maps it (see glyx_runtime::icu). It is outside the CRC, which would read all of it.
+    let icu = match icu_len {
+        0 => None,
+        n => Some((exe, snap_off.checked_sub(n as u64)?, n as usize)),
+    };
 
     let mut snapshot = vec![0u8; snap_len];
     f.seek(SeekFrom::Start(snap_off)).ok()?;
@@ -270,7 +269,7 @@ fn main() {
     glyx_core::startup_mark("runner: pending update checked");
 
     let mut config = if let Some(mut payload) = trailer {
-        if let Some(icu) = payload.icu.take() { glyx_core::use_icu_data(icu); }
+        if let Some((exe, offset, len)) = payload.icu.take() { glyx_core::use_icu_data_in(exe, offset, len); }
         eprintln!("[glyx] Loading app from embedded binary trailer.");
         glyx_core::AppConfig::from_trailer(payload.snapshot, payload.js_src, payload.js_compiled, &payload.config_json)
     } else {

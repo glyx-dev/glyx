@@ -195,21 +195,30 @@ pub(super) fn trim_icu_for_app(project_name: &str, bin_dir: &Path, icupkg: Optio
     let full = full_icu_path()?;
     std::fs::create_dir_all(bin_dir)?;
     let out = bin_dir.join("icudtl.dat");
+    // Made in a folder next to it and moved into place: an app that is running has the old one mapped (see `replace_mapped`). A folder
+    // and not another name, because icupkg refuses to write a file whose name does not end in `.dat`.
+    let new_dir = bin_dir.join(".icu-new");
+    std::fs::create_dir_all(&new_dir)?;
+    let new = new_dir.join("icudtl.dat");
 
     let orig = std::fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
     // Trimming is only a size optimisation. If it cannot be done (no `icupkg` for this platform, the
     // download failed, the tool did not run), ship the full data rather than none: without ICU data
     // the app has no `Intl` at all.
-    let removed = match trim_icu_data(&locales, &full, &out, icupkg) {
+    let removed = match trim_icu_data(&locales, &full, &new, icupkg) {
         Ok(n) => n,
         Err(e) => {
             log::warn!("ICU trim skipped ({e:#}); shipping the full ICU data instead");
-            std::fs::copy(&full, &out)
-                .with_context(|| format!("copy {} → {}", full.display(), out.display()))?;
+            std::fs::copy(&full, &new)
+                .with_context(|| format!("copy {} → {}", full.display(), new.display()))?;
+            replace_mapped(&new, &out)?;
+            let _ = std::fs::remove_dir_all(&new_dir);
             println!("✓ ICU data: full ({:.1} MB; could not trim to [{}])", orig as f64 / 1_048_576.0, locales.join(","));
             return Ok(Some(out));
         }
     };
+    replace_mapped(&new, &out)?;
+    let _ = std::fs::remove_dir_all(&new_dir);
     let trimmed = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
     let pct = if orig > 0 {
         (100 * (orig - trimmed) / orig) as u32
@@ -226,6 +235,17 @@ pub(super) fn trim_icu_for_app(project_name: &str, bin_dir: &Path, icupkg: Optio
         pct,
     );
     Ok(Some(out))
+}
+
+/// Move `new` over `old`, which a running app may have mapped: writing into it would change or cut short the data under that app and end
+/// it. A rename leaves the app its old file; Windows refuses one while the file is mapped, so the same data is left in place there.
+fn replace_mapped(new: &Path, old: &Path) -> Result<()> {
+    let same = std::fs::read(new).ok().is_some_and(|n| std::fs::read(old).is_ok_and(|o| n == o));
+    if same {
+        let _ = std::fs::remove_file(new);
+        return Ok(());
+    }
+    std::fs::rename(new, old).with_context(|| format!("replace {} (if the app is running, close it)", old.display()))
 }
 
 /// Only the V8 engine loads ICU data; the QuickJS runtime does not use it.
@@ -266,6 +286,28 @@ mod tests {
         assert_eq!(super::languages(&["nb-NO".into()]), ["en", "nb", "no"].map(String::from).into());
         assert_eq!(super::languages(&["tl".into()]), ["en", "tl", "fil"].map(String::from).into());
         assert_eq!(super::languages(&[]), ["en"].map(String::from).into());
+    }
+
+    #[test]
+    fn replacing_the_data_never_writes_into_the_file_an_app_has_open() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!("glyx-icu-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (new, old) = (dir.join("new"), dir.join("old"));
+        std::fs::write(&old, b"old data").unwrap();
+        let mut open = std::fs::File::open(&old).unwrap();
+
+        std::fs::write(&new, b"new").unwrap();
+        super::replace_mapped(&new, &old).unwrap();
+        assert_eq!(std::fs::read(&old).unwrap(), b"new");
+        let mut seen = String::new();
+        open.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "old data");
+
+        std::fs::write(&new, b"new").unwrap();
+        super::replace_mapped(&new, &old).unwrap();
+        assert!(!new.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

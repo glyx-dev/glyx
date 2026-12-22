@@ -448,7 +448,9 @@ pub(super) fn write_trailer(dest: &Path, payload: &TrailerBytes) -> Result<u32> 
     let crc32 = digest.finalize();
 
     let base_len    = std::fs::metadata(dest)?.len();
-    let snap_offset = base_len + icu.len() as u64;
+    // The runner maps the ICU data straight from the file, and ICU wants it 16-aligned.
+    let padding     = if icu.is_empty() { 0 } else { base_len.next_multiple_of(16) - base_len };
+    let snap_offset = base_len + padding + icu.len() as u64;
     let js_offset   = snap_offset + snap_bytes.len() as u64;
     let cfg_offset  = js_offset   + js_bytes.len()   as u64;
 
@@ -457,6 +459,7 @@ pub(super) fn write_trailer(dest: &Path, payload: &TrailerBytes) -> Result<u32> 
     let mut file = retry_while_locked(LOCK_RETRIES, LOCK_RETRY_DELAY, || std::fs::OpenOptions::new().append(true).open(dest))
         .with_context(|| format!("open {} for append", dest.display()))?;
 
+    file.write_all(&[0u8; 16][..padding as usize]).context("write ICU data")?;
     file.write_all(icu)         .context("write ICU data")?;
     file.write_all(snap_bytes)  .context("write snapshot")?;
     file.write_all(js_bytes)    .context("write app JS")?;
@@ -1158,7 +1161,9 @@ mod trailer_tests {
 
             let back = strip_trailer(&exe).unwrap().unwrap();
             assert_eq!((&back.icu, &back.snapshot, &back.js, &back.config, back.flags), (&payload.icu, &payload.snapshot, &payload.js, &payload.config, 1));
-            assert_eq!(std::fs::read(&exe).unwrap(), b"the runner");
+            // The padding before the ICU data stays behind; it is not part of anything.
+            let left = std::fs::read(&exe).unwrap();
+            assert!(left.starts_with(b"the runner") && left.len() == if icu.is_empty() { 10 } else { 16 });
             assert_eq!(embedded_icu_len(&exe), 0);
         }
         let _ = std::fs::remove_file(&exe);

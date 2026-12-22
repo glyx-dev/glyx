@@ -102,7 +102,7 @@ pub static DEFS: &[Def] = &[
         env: Some("GLYX_RENDER_MODE"),
         parse_env: None,
         config_key: Some("renderMode"),
-        doc: "The rendering backend. auto picks by the GPU found (the CPU renderer on integrated or missing graphics, Vello on a discrete GPU); gpu forces Vello; cpu Vello's CPU path; skia the CPU renderer (tiny-skia); direct2d Direct2D (Windows only, otherwise skia). The startup log's renderMode line says which one ran.",
+        doc: "The rendering backend. auto picks by the GPU found (the CPU renderer on integrated or missing graphics, Vello on a discrete GPU except on Intel Macs, where Vello is not auto-selected because its Metal path can freeze the window on some AMD GPUs); gpu forces Vello; cpu Vello's CPU path; skia the CPU renderer (tiny-skia); direct2d Direct2D (Windows only, otherwise skia). The startup log's renderMode line says which one ran.",
     },
     Def {
         name: "canvas.bufferKB",

@@ -1,6 +1,9 @@
-//! The adaptive Vello scratch buffers must draw exactly what upstream's fixed-size
-//! buffers draw, including for a scene that does not fit the small starting size and
-//! has to grow on its first frame. Needs a GPU adapter; skips (passes) without one.
+//! The adaptive Vello scratch buffers must draw what upstream's fixed-size
+//! buffers draw. The waiting path (the default on Windows/Linux) is
+//! pixel-identical on every frame, including for a scene that has to grow on its
+//! first frame; the non-blocking path (the default on macOS) may be caught out
+//! by an extreme jump for a few frames but must keep catching up. Needs a GPU
+//! adapter; skips (passes) without one.
 
 use vello::kurbo::{Affine, BezPath, Point, Rect, RoundedRect, Stroke};
 use vello::peniko::{Brush, Color, Fill};
@@ -198,6 +201,10 @@ fn adaptive_buffers_draw_what_upstream_sized_buffers_draw() {
         // Adaptive, from a cold start: the first frame has to grow for the heavy scene.
         let mut ad = renderer(&g);
         assert!(ad.adaptive_buffers());
+        // This test is about the wait-and-rerun path's pixels; the non-blocking
+        // path is covered below.
+        ad.set_wait_for_counters(true);
+        assert!(ad.waits_for_counters());
         let before = ad.bump_buffer_bytes();
         let got = render(&g, &mut ad, &scene);
         let after = ad.bump_buffer_bytes();
@@ -234,9 +241,38 @@ fn rects(n: usize, w: f64, h: f64) -> Scene {
 }
 
 #[test]
+fn the_first_frame_asks_for_a_follow_up_and_a_steady_scene_does_not() {
+    let Some(g) = gpu() else { eprintln!("no GPU adapter: skipped"); return; };
+    // The non-blocking path (the default on macOS; opt-in elsewhere).
+    let mut r = renderer(&g);
+    r.set_wait_for_counters(false);
+    assert!(!r.needs_follow_up_frame(), "nothing drawn yet");
+    render(&g, &mut r, &light_scene());
+    assert!(r.needs_follow_up_frame(), "the first frame has no measurement yet");
+    // The shell would keep requesting frames until the counters are seen.
+    let mut follow_ups = 0;
+    while r.needs_follow_up_frame() && follow_ups < 8 {
+        render(&g, &mut r, &light_scene());
+        follow_ups += 1;
+    }
+    assert!(follow_ups > 0, "the follow-up frames must clear the flag");
+    assert!(
+        !r.needs_follow_up_frame(),
+        "the light scene's counters fit within a few frames (took {follow_ups})",
+    );
+    // The waiting path always measures before drawing, so it never leaves a
+    // possibly-incomplete frame for the caller to follow up on.
+    let mut waited = renderer(&g);
+    waited.set_wait_for_counters(true);
+    render(&g, &mut waited, &heavy_scene());
+    assert!(!waited.needs_follow_up_frame());
+}
+
+#[test]
 fn a_steady_scene_draws_in_one_pass_almost_every_frame() {
     let Some(g) = gpu() else { eprintln!("no GPU adapter: skipped"); return; };
     let mut r = renderer(&g);
+    r.set_wait_for_counters(false);
     let scene = light_scene();
     let want = {
         let mut fixed = renderer(&g);
@@ -249,34 +285,49 @@ fn a_steady_scene_draws_in_one_pass_almost_every_frame() {
     }
     let st = r.adaptive_stats();
     eprintln!("steady: {st:?}");
-    assert!(st.waited_frames <= 2, "only the first frame (and at most one more) should wait: {st:?}");
-    assert!(st.pipelined_frames >= 27, "{st:?}");
+    assert!(!r.waits_for_counters(), "the non-blocking path must not wait on counters");
+    assert_eq!(st.waited_frames, 0, "nothing should wait on the non-blocking path: {st:?}");
+    assert_eq!(st.retries, 0, "{st:?}");
+    assert!(st.pipelined_frames >= 29, "{st:?}");
     assert_eq!(st.late_overflows, 0, "{st:?}");
 }
 
 #[test]
-fn a_jump_in_the_number_of_paths_is_caught_before_drawing() {
+fn a_jump_in_the_number_of_paths_self_heals() {
     let Some(g) = gpu() else { eprintln!("no GPU adapter: skipped"); return; };
     let mut r = renderer(&g);
+    r.set_wait_for_counters(false);
     for _ in 0..8 { render(&g, &mut r, &light_scene()); }
     let before = r.adaptive_stats();
     let heavy = heavy_scene();
-    let got = render(&g, &mut r, &heavy);
-    let after = r.adaptive_stats();
 
     let mut fixed = renderer(&g);
     fixed.set_adaptive_buffers(false);
     let want = render(&g, &mut fixed, &heavy);
-    assert_eq!(diff(&want, &got, 1).0, 0, "the frame where the scene got heavy must not show missing content");
-    assert!(after.waited_frames > before.waited_frames, "that frame should have waited for its counters: {before:?} -> {after:?}");
-    assert!(after.retries > before.retries, "and re-run its coarse pass larger: {before:?} -> {after:?}");
+
+    let mut wrong = 0;
+    let mut asked_for_follow_up = false;
+    for _ in 0..12 {
+        let got = render(&g, &mut r, &heavy);
+        asked_for_follow_up |= r.needs_follow_up_frame();
+        if diff(&want, &got, 1).0 != 0 { wrong += 1; }
+    }
+    let after = r.adaptive_stats();
+    eprintln!("heavy jump: {wrong}/12 early frames incomplete; buffers {} MiB; {after:?}", r.bump_buffer_bytes() / MIB);
+    assert!(asked_for_follow_up, "the caller must be told to schedule the healing frame");
+    assert_eq!(
+        diff(&want, &render(&g, &mut r, &heavy), 1).0, 0,
+        "the buffers never healed: {after:?}",
+    );
+    assert!(after.late_overflows > before.late_overflows, "the jump should have been noticed a frame late: {before:?} -> {after:?}");
 }
 
 #[test]
-fn a_scene_that_only_covers_more_area_is_caught_before_drawing() {
-    // Path and segment counts do not change, only how much area the shapes cover. The
-    // scene's tile estimate sees it, so the frame waits for its counters and re-runs its
-    // coarse pass larger, and no frame is drawn with content missing.
+fn a_scene_that_only_covers_more_area_self_heals() {
+    // Path and segment counts do not change, only how much area the shapes cover.
+    // The scene's tile estimate is a hint; without waiting the buffers are
+    // corrected from the counters a frame later, which can take a few frames for
+    // a jump this extreme.
     let Some(g) = gpu() else { eprintln!("no GPU adapter: skipped"); return; };
     let small = rects(800, 6.0, 6.0);
     let large = rects(800, 600.0, 400.0);
@@ -285,42 +336,63 @@ fn a_scene_that_only_covers_more_area_is_caught_before_drawing() {
     let want = render(&g, &mut fixed, &large);
 
     let mut r = renderer(&g);
+    r.set_wait_for_counters(false);
     for _ in 0..8 { render(&g, &mut r, &small); }
     let before = r.adaptive_stats();
-    let mut wrong = 0;
-    for _ in 0..4 {
-        if diff(&want, &render(&g, &mut r, &large), 1).0 != 0 { wrong += 1; }
+    let mut wrong = Vec::new();
+    for frame in 0..10 {
+        if diff(&want, &render(&g, &mut r, &large), 1).0 != 0 { wrong.push(frame); }
     }
     let st = r.adaptive_stats();
-    eprintln!("more area: {wrong} wrong frame(s); {st:?}; buffers {} MiB", r.bump_buffer_bytes() / MIB);
-    assert_eq!(wrong, 0, "a frame was drawn with content missing: {st:?}");
-    assert_eq!(st.late_overflows, 0, "nothing should have been found out a frame late: {st:?}");
-    assert!(st.waited_frames > before.waited_frames && st.retries > before.retries, "the jump should have waited and re-run: {before:?} -> {st:?}");
+    eprintln!("more area: wrong frames {wrong:?}; {st:?}; buffers {} MiB", r.bump_buffer_bytes() / MIB);
+    assert!(!wrong.is_empty() || st.late_overflows > before.late_overflows, "the jump should be exercised");
+    assert!(wrong.len() < 10, "the buffers never healed: {wrong:?} {st:?}");
+    assert_eq!(diff(&want, &render(&g, &mut r, &large), 1).0, 0, "a later frame was drawn with content missing: {st:?}");
+    assert_eq!(st.waited_frames, 0, "the non-blocking path must not wait: {st:?}");
+    assert!(st.late_overflows > before.late_overflows, "the jump should have been noticed a frame late: {before:?} -> {st:?}");
 }
 
 #[test]
-fn a_card_scaling_up_gradually_never_draws_a_bad_frame() {
+fn a_card_scaling_up_gradually_self_heals_without_waiting() {
     // The animation case: the same shapes at growing size, a step at a time.
+    // Without waiting a step can overflow the buffers and lose content for a
+    // frame or two; the buffers must keep catching up as it grows.
     let Some(g) = gpu() else { eprintln!("no GPU adapter: skipped"); return; };
     let mut r = renderer(&g);
+    r.set_wait_for_counters(false);
     let mut fixed = renderer(&g);
     fixed.set_adaptive_buffers(false);
     let mut wrong = 0;
+    let mut run = 0;
+    let mut worst_run = 0;
     for step in 0..24 {
         let side = 12.0 * 1.18f64.powi(step); // +18% per frame, 12 px up to ~600 px
         let scene = rects(700, side.min(600.0), (side * 0.66).min(400.0));
         let want = render(&g, &mut fixed, &scene);
         let before = r.adaptive_stats();
         let bad = diff(&want, &render(&g, &mut r, &scene), 1).0 != 0;
-        if bad { wrong += 1; }
+        if bad {
+            wrong += 1;
+            run += 1;
+            worst_run = worst_run.max(run);
+        } else {
+            run = 0;
+        }
         let after = r.adaptive_stats();
         eprintln!("  step {step:2} side {:6.1} tiles~{:8} {} waited+{} piped+{} retries+{} late+{} buffers {} MiB",
             side.min(600.0), scene.tile_estimate(), if bad { "WRONG" } else { "ok   " },
             after.waited_frames - before.waited_frames, after.pipelined_frames - before.pipelined_frames,
             after.retries - before.retries, after.late_overflows - before.late_overflows, r.bump_buffer_bytes() / MIB);
     }
+    // One more frame of the final step's scene must be correct.
+    let side = 12.0 * 1.18f64.powi(23);
+    let final_scene = rects(700, side.min(600.0), (side * 0.66).min(400.0));
+    let final_want = render(&g, &mut fixed, &final_scene);
+    assert_eq!(diff(&final_want, &render(&g, &mut r, &final_scene), 1).0, 0, "the buffers never healed");
     let st = r.adaptive_stats();
-    eprintln!("scaling: {wrong} wrong frame(s); {st:?}");
-    assert_eq!(wrong, 0, "{st:?}");
-    assert_eq!(st.late_overflows, 0, "{st:?}");
+    eprintln!("scaling: {wrong} wrong frame(s), longest run {worst_run}; {st:?}");
+    assert!(wrong < 24, "no frame was ever correct: {st:?}");
+    assert!(worst_run <= 4, "the buffers fell {worst_run} frames behind in a row: {st:?}");
+    assert_eq!(st.waited_frames, 0, "the non-blocking path must not wait: {st:?}");
+    assert_eq!(st.retries, 0, "{st:?}");
 }

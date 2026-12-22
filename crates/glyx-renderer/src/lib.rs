@@ -231,6 +231,19 @@ impl GlyxRenderer {
         }
     }
 
+    /// Whether the last frame may be incomplete and needs one more full render.
+    ///
+    /// On macOS, Vello asks for its allocation counters on every changed scene
+    /// and on frames that could outgrow the scratch buffers (first frame, resize,
+    /// bigger scene). Those are drawn without waiting, so the shell schedules one
+    /// more frame while the counters are pending; it reads them and, if they
+    /// overflowed, redraws with larger buffers. Risky frames wait before drawing
+    /// by default on Windows and Linux, so they never need a follow-up there;
+    /// other changed frames are pipelined and can report one.
+    pub fn needs_follow_up_frame(&self) -> bool {
+        self.renderer.needs_follow_up_frame()
+    }
+
     /// Start a new frame.
     ///
     /// Moves the renderer's cached Scene (reset) into the returned FrameBuilder.
@@ -1222,6 +1235,18 @@ impl AnyRenderer {
             AnyRenderer::TinySkia(r) => r.trim_resources(),
             #[cfg(target_os = "windows")]
             AnyRenderer::Direct2D(r) => r.trim_resources(),
+        }
+    }
+
+    /// Whether the last frame may be incomplete and needs one more full render
+    /// (see [`GlyxRenderer::needs_follow_up_frame`]). Only Vello's adaptive
+    /// buffers can be caught out.
+    pub fn needs_follow_up_frame(&self) -> bool {
+        match self {
+            AnyRenderer::Vello(r)    => r.needs_follow_up_frame(),
+            AnyRenderer::TinySkia(_) => false,
+            #[cfg(target_os = "windows")]
+            AnyRenderer::Direct2D(_) => false,
         }
     }
 

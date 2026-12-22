@@ -520,9 +520,21 @@ impl Devtools {
                 server.respond(req.conn, &req.id, Err(ErrorBody::new(codes::NO_SUCH_WINDOW, "the window closed")));
                 return false;
             };
-            let ready = s.gpu_screenshot.as_mut().and_then(|slot| slot.result.take());
+            let ready = s.gpu_screenshot.as_mut().and_then(|slot| {
+                let (w, h, rx) = slot.result.as_ref()?;
+                match rx.try_recv() {
+                    Ok(px) => Some((*w, *h, px)),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((*w, *h, Vec::new())),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                }
+            });
             if let Some((w, h, px)) = ready {
                 s.gpu_screenshot = None;
+                if px.is_empty() {
+                    server.respond(req.conn, &req.id, Err(ErrorBody::new(codes::TIMEOUT,
+                        "GPU screenshot readback did not complete")));
+                    return false;
+                }
                 let result = inspect::png(w, h, &px, req.crop).map_err(ErrorBody::invalid_params).map(|(cw, ch, png)| json!({
                     "format": "png",
                     "width": cw,

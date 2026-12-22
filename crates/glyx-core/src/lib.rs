@@ -659,7 +659,7 @@ fn capture_gpu_screenshot(
     let Some(slot) = slot.as_mut() else { return };
     if slot.result.is_some() { return; }
     let (w, h) = (texture.texture.width(), texture.texture.height());
-    slot.result = Some((w, h, gpu.read_texture_rgba(&texture.texture, w, h)));
+    slot.result = Some((w, h, gpu.read_texture_rgba_async(&texture.texture, w, h)));
 }
 
 fn has_pressable_descendant_at(
@@ -1342,6 +1342,16 @@ pub fn run(mut config: AppConfig) -> bool {
                 let (probe_tier, probe_name) = gpu_probe::probe();
                 startup_mark("core: GPU adapter probe done");
                 let backend_kind = resolve_backend(render_mode_config, probe_tier, force_cpu);
+                // Intel Macs + Vello is the configuration that can freeze on some
+                // discrete AMD GPUs. 'auto' now avoids it; an explicit 'gpu' pin is
+                // still allowed, with the workaround in the log.
+                #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+                if render_mode_config == RenderMode::Gpu {
+                    log::warn!(
+                        "[glyx] renderMode='gpu' on Intel macOS uses Vello's Metal path; \
+                         if the window freezes, use renderMode: 'skia' (or GLYX_RENDER_MODE=skia)."
+                    );
+                }
                 // renderMode:'gpu' forced on a tier the 'auto' heuristic would have
                 // routed to TinySkia (integrated/virtual GPU, or no adapter) puts
                 // Vello's persistent compute buffer pool on what is effectively
@@ -1900,6 +1910,7 @@ pub fn run(mut config: AppConfig) -> bool {
                     boundary_scene_cache:     std::collections::HashMap::new(),
                     boundary_scene_cache_new: std::collections::HashMap::new(),
                     pipeline_cache_saved:     false,
+                    adaptive_follow_up:       false,
                     #[cfg(feature = "dev")]
                     #[cfg(feature = "dev")]
                     devtools_highlight: None,
@@ -2617,7 +2628,10 @@ pub fn run(mut config: AppConfig) -> bool {
                 //     Full Vello render only when scene changed OR overlay text is due
                 //     for its 250ms refresh.  All other overlay-timer ticks blit the
                 //     previous frame — skipping all 35 compute passes.
-                let scene_needs_gpu = pre_changed || post_changed || transitions_active || media_changed || blink_changed || s.frame_owed;
+                let scene_needs_gpu = pre_changed || post_changed || transitions_active || media_changed || blink_changed || s.frame_owed
+                    // A Vello frame drawn before its scratch-buffer counters were seen may be missing content; force a full render
+                    // so the next frame harvests them (and redraws if they overflowed).
+                    || s.adaptive_follow_up;
 
                 // Release: skip entirely when nothing changed.
                 #[cfg(not(feature = "dev"))]
@@ -2706,7 +2720,7 @@ pub fn run(mut config: AppConfig) -> bool {
                     if fall_back_to_cpu(s, window_bg) { (s.request_redraw)(); }
                     return;
                 }
-                let texture = match &s.gpu {
+                let texture = match &mut s.gpu {
                     Present::Gpu(gpu) => {
                         // Try again soon rather than at once: a surface that keeps failing must not spin the event loop.
                         let retry_soon = || {
@@ -2723,12 +2737,21 @@ pub fn run(mut config: AppConfig) -> bool {
                             glyx_gpu::Acquired::Busy => { retry_soon(); s.frame_owed = true; return; }
                             glyx_gpu::Acquired::Outdated => {
                                 // Said once per run of failures, not every frame of it.
-                                if !s.frame_owed { log::warn!("Surface lost or outdated; reconfiguring."); }
+                                if !s.frame_owed { log::warn!("Surface outdated; reconfiguring."); }
                                 gpu.reconfigure();
                                 retry_soon();
                                 s.frame_owed = true;
                                 return;
                             }
+                            glyx_gpu::Acquired::Lost => {
+                                log::warn!("Surface lost; creating it again.");
+                                // On failure the context is marked hung, and the next frame moves the window to the CPU renderer.
+                                gpu.recreate_surface();
+                                retry_soon();
+                                s.frame_owed = true;
+                                return;
+                            }
+                            glyx_gpu::Acquired::Invalid => { retry_soon(); s.frame_owed = true; return; }
                         }
                     }
                     Present::Soft(_) => None,
@@ -3387,6 +3410,15 @@ pub fn run(mut config: AppConfig) -> bool {
                                 (s.request_redraw)();
                             }
                             return;
+                        }
+                        // Vello draws frames that may outgrow its scratch buffers
+                        // without waiting for the GPU; it asks for the counters to
+                        // be read next frame instead. Schedule that frame, and its
+                        // gate check above keeps it a full render even when the
+                        // scene did not change.
+                        s.adaptive_follow_up = s.renderer.needs_follow_up_frame();
+                        if s.adaptive_follow_up {
+                            (s.request_redraw)();
                         }
 
                         // 3D overlays — blitted on top of Vello with LoadOp::Load.

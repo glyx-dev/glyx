@@ -343,10 +343,28 @@ pub struct Renderer {
     demand: adaptive::DemandTracker,
     /// Glyx patch: size the bump buffers from the scene (see `adaptive`).
     adaptive_buffers: bool,
+    /// Glyx patch: wait for the counters before drawing.
+    ///
+    /// On by default on Windows and Linux, where the wait is a short stall on
+    /// frames that could outgrow the buffers and keeps those frames pixel-correct.
+    /// Off by default on macOS, where the redraw runs inside AppKit's draw
+    /// callback and an unbounded wait can freeze the window; there a risky frame
+    /// draws at once, asks for its counters, and reports
+    /// [`Renderer::needs_follow_up_frame`].
+    wait_for_counters: bool,
     /// Glyx patch: when a frame waits for its allocation counters.
     sync: adaptive::SyncPolicy,
     /// Glyx patch: the previous frame's counters, on their way back from the GPU.
     pending_bump: Option<PendingBump>,
+    /// Glyx patch: signature of the scene last drawn. A scene that changed asks
+    /// for its counters even if [`adaptive::SyncPolicy`] does not expect it to
+    /// outgrow the buffers, so a growth the size estimate misses is still seen.
+    last_sig: Option<adaptive::SceneSig>,
+    /// Glyx patch: the last pipelined frame was drawn without knowing whether its
+    /// counters fit (a first frame, a resize, a changed or bigger scene, or after
+    /// a late overflow), or its counters are still in flight, so it may need one
+    /// more frame to be correct.
+    last_frame_risky: bool,
     /// Glyx patch: how adaptive frames were drawn.
     stats: AdaptiveStats,
     #[cfg(feature = "debug_layers")]
@@ -493,8 +511,12 @@ impl Renderer {
             bump_capacity: adaptive::BumpCapacity::FLOOR,
             demand: adaptive::DemandTracker::default(),
             adaptive_buffers,
+            // See `wait_for_counters`: macOS pipelines, everywhere else waits.
+            wait_for_counters: cfg!(not(target_os = "macos")),
             sync: adaptive::SyncPolicy::default(),
             pending_bump: None,
+            last_sig: None,
+            last_frame_risky: false,
             stats: AdaptiveStats::default(),
             #[cfg(feature = "debug_layers")]
             debug,
@@ -567,15 +589,22 @@ impl Renderer {
 
     /// Glyx patch: `render_to_texture` with the bump buffers sized from the scene.
     ///
-    /// Almost every frame draws in one pass, exactly like upstream, and its
-    /// allocation counters are read back a frame later without waiting for them: if
-    /// the buffers turn out to have been too small, they grow and the next frame
-    /// waits. A frame waits for its counters before drawing (the CPU blocks on the
-    /// GPU, a few milliseconds) only when overflowing is likely, see
-    /// [`adaptive::SyncPolicy`]: then a pass that does not fit is discarded before
-    /// anything is drawn and run again larger, so those frames never show missing
-    /// content. A scene that outgrows its buffers without any of the signs (more
-    /// area covered rather than more paths) can show one frame with content missing.
+    /// Risky frames are those [`adaptive::SyncPolicy`] would have waited for: the
+    /// first one, a new output size, a scene noticeably bigger than the last
+    /// measured one, or right after a late overflow.
+    ///
+    /// On Windows and Linux such a frame waits for its counters and re-runs a
+    /// pass that did not fit before anything is drawn, so no frame is ever wrong.
+    /// On macOS it draws at once and asks for its counters, which are read a
+    /// frame later: a pass that did not fit is grown with extra headroom and the
+    /// next frame is correct (a very large jump can need a few frames). Every
+    /// changed scene also asks for its counters, so a growth that the size
+    /// estimate misses is seen too; a static scene stops asking after its
+    /// counters are seen. Frames whose counters are still in flight report
+    /// [`Renderer::needs_follow_up_frame`] and the caller should schedule one
+    /// more frame. macOS cannot wait: the redraw runs inside AppKit's draw
+    /// callback, where an unbounded `device.poll(PollType::Wait)` can freeze the
+    /// whole window (reported on an Intel Mac with an AMD Radeon Pro 5300M).
     fn render_to_texture_adaptive(
         &mut self,
         device: &Device,
@@ -587,11 +616,28 @@ impl Renderer {
         let sig = adaptive::SceneSig::new(scene.encoding(), scene.tile_estimate());
         // What the previous frame's counters say (this may grow the buffers).
         let may_request = self.harvest_bump(device);
-        if self.sync.needs_sync(sig, (params.width, params.height)) {
-            self.render_waiting(device, queue, scene, texture, params, sig)
+        // Would this frame have waited for its counters? If so, it is drawn
+        // without knowing whether the buffers fit, so the caller must schedule
+        // one more frame (see `needs_follow_up_frame`). Growing from counters
+        // instead of waiting keeps the draw callback free of GPU waits.
+        let risky = self.sync.needs_sync(sig, (params.width, params.height));
+        if self.wait_for_counters && risky {
+            self.last_frame_risky = false;
+            self.render_waiting(device, queue, scene, texture, params, sig)?;
         } else {
-            self.render_pipelined(device, queue, scene, texture, params, sig, may_request)
+            // Any changed scene asks for its counters, even one the size
+            // estimate says fits: if it overflows anyway, the follow-up frame
+            // sees it and draws again with grown buffers. A static scene stops
+            // asking, so it does not keep the event loop awake.
+            let changed = self.last_sig != Some(sig);
+            let request_counters = may_request && (risky || changed);
+            self.render_pipelined(device, queue, scene, texture, params, sig, request_counters)?;
+            // A frame is uncertain until its counters are seen. If the readback
+            // is still in flight, keep asking for a frame to read it.
+            self.last_frame_risky = risky || self.pending_bump.is_some();
         }
+        self.last_sig = Some(sig);
+        Ok(())
     }
 
     /// Draw in one pass and ask for the frame's counters, to be read next frame.
@@ -653,7 +699,7 @@ impl Renderer {
                 });
             }
         }
-        self.sync.frame_drawn(sig, false);
+        self.sync.frame_drawn(sig, request_counters);
         self.stats.pipelined_frames += 1;
         Ok(())
     }
@@ -876,6 +922,37 @@ impl Renderer {
     /// Turn scene-sized buffers on or off (for comparing against upstream's sizes).
     pub fn set_adaptive_buffers(&mut self, on: bool) {
         self.adaptive_buffers = on && !self.options.use_cpu;
+    }
+
+    /// Wait for the allocation counters before drawing (on by default everywhere
+    /// but macOS; see the field docs).
+    ///
+    /// This makes every frame that [`adaptive::SyncPolicy`] considers risky block
+    /// the calling thread on the GPU, so a frame that would not fit is re-run
+    /// before anything is drawn. It exists for tests and benchmarks (and to opt
+    /// out of the wait on Windows/Linux): on macOS the caller is inside the
+    /// window's draw callback, where an unbounded wait can freeze the app. The
+    /// default macOS path never waits.
+    pub fn set_wait_for_counters(&mut self, on: bool) {
+        self.wait_for_counters = on && self.adaptive_buffers;
+    }
+
+    /// Whether the renderer blocks on its allocation counters before drawing.
+    pub fn waits_for_counters(&self) -> bool {
+        self.wait_for_counters
+    }
+
+    /// Whether the frame just drawn may be incomplete and needs one more frame.
+    ///
+    /// True when the last pipelined frame was drawn without knowing whether its
+    /// counters fit (the first frame, a new output size, a changed scene, or
+    /// after a late overflow), or when its counters are still on their way back
+    /// from the GPU. The caller should request another frame, which reads the
+    /// counters without waiting and, if the buffers were too small, draws the
+    /// scene again with larger ones. For a static scene this settles after a
+    /// few frames; an animating scene is redrawing anyway.
+    pub fn needs_follow_up_frame(&self) -> bool {
+        self.adaptive_buffers && self.last_frame_risky
     }
 
     /// Bytes the bump-allocated buffers currently take (what the next frame

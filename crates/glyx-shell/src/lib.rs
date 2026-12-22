@@ -208,7 +208,10 @@ pub enum RenderMode {
     /// to TinySkia with a warning on non-Windows targets. Never auto-selected —
     /// must be requested explicitly via `renderMode: 'direct2d'`.
     Direct2D,
-    /// Auto-detect: discrete GPU → Gpu, no GPU → TinySkia.
+    /// Auto-detect: discrete GPU → Gpu, no GPU → TinySkia. On Intel Macs
+    /// (x86_64) Auto stays on TinySkia even with a discrete GPU, because
+    /// Vello's Metal path can freeze the window on some AMD Radeon Pro
+    /// machines; `Gpu` remains an explicit opt-in there.
     #[default]
     Auto,
 }

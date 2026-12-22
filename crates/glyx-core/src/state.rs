@@ -483,6 +483,12 @@ pub(super) struct PerWindowState {
     pub(super) boundary_scene_cache:     std::collections::HashMap<u32, Scene>,
     pub(super) boundary_scene_cache_new: std::collections::HashMap<u32, Scene>,
     pub(super) pipeline_cache_saved: bool,
+    /// The last Vello frame may be incomplete (its scratch-buffer counters had
+    /// not been seen yet). The next redraw must be a full render, even if the
+    /// scene did not change, so the counters are harvested and the frame is
+    /// re-drawn if the buffers were too small. See
+    /// `GlyxRenderer::needs_follow_up_frame`.
+    pub(super) adaptive_follow_up: bool,
     #[cfg(feature = "dev")]
     pub(super) dev_mode: Option<DevModeState>,
     /// Devtools `Inspector.highlightNode` target, outlined on every frame.
@@ -535,10 +541,10 @@ pub(super) struct PerWindowState {
     #[cfg(feature = "dev")]
     pub(super) frame_details: Option<std::collections::VecDeque<FrameDetail>>,
     /// `Automation.screenshot` on a wgpu-presented window: set while a
-    /// capture is wanted, filled with the swapchain texture's pixels (0RGB,
-    /// same layout as `SoftPresent::last_frame`) by the render loop right
-    /// before `present()`, just once, then read and cleared by the devtools
-    /// pump. `None` the rest of the time — costs nothing when not screenshotting.
+    /// capture is wanted, filled with a receiver for the swapchain texture's
+    /// pixels (0RGB, same layout as `SoftPresent::last_frame`) by the render
+    /// loop before `present()`. GPU waiting and mapping run on a worker; the
+    /// devtools pump collects the result. `None` the rest of the time.
     #[cfg(feature = "dev")]
     pub(super) gpu_screenshot: Option<GpuScreenshotSlot>,
 }
@@ -547,7 +553,7 @@ pub(super) struct PerWindowState {
 #[cfg(feature = "dev")]
 #[derive(Default)]
 pub(super) struct GpuScreenshotSlot {
-    pub(super) result: Option<(u32, u32, Vec<u32>)>,
+    pub(super) result: Option<(u32, u32, std::sync::mpsc::Receiver<Vec<u32>>)>,
 }
 
 impl PerWindowState {

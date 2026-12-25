@@ -51,7 +51,7 @@ pub enum Acquired {
     Outdated,
     /// The surface itself is gone: call [`GpuContext::recreate_surface`] and try again.
     Lost,
-    /// wgpu reported a validation error while acquiring. It has been logged; skip this frame.
+    /// wgpu reported a validation error while acquiring (to its error handler). Skip this frame.
     Invalid,
 }
 
@@ -307,10 +307,7 @@ impl GpuContext {
             Current::Outdated                                       => Acquired::Outdated,
             Current::Lost                                           => Acquired::Lost,
             // Configuring again does not fix a validation error; wgpu has already reported it to the error handler.
-            Current::Validation                                     => {
-                log::warn!("wgpu raised a validation error while acquiring the frame texture; skipping the frame.");
-                Acquired::Invalid
-            }
+            Current::Validation                                     => Acquired::Invalid,
         }
     }
 

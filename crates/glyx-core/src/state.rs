@@ -235,6 +235,9 @@ pub(super) struct PerWindowState {
     /// The last frame could not be shown (window not visible, no surface texture free, surface lost, GPU stuck). The next one draws
     /// even if nothing changed since, or the window would keep showing what was there before.
     pub(super) frame_owed: bool,
+    /// Frames in a row whose surface texture could not be acquired because the surface was outdated, lost or invalid (not merely
+    /// busy or hidden). Reset by the first texture acquired; at `SURFACE_FAILURE_LIMIT` the window moves to the CPU renderer.
+    pub(super) surface_failures: u8,
     pub(super) renderer:     AnyRenderer,
     pub(super) text_sys:     TextSystem,
     pub(super) layout:       LayoutTree,
@@ -484,10 +487,9 @@ pub(super) struct PerWindowState {
     pub(super) boundary_scene_cache_new: std::collections::HashMap<u32, Scene>,
     pub(super) pipeline_cache_saved: bool,
     /// The last Vello frame may be incomplete (its scratch-buffer counters had
-    /// not been seen yet). The next redraw must be a full render, even if the
-    /// scene did not change, so the counters are harvested and the frame is
-    /// re-drawn if the buffers were too small. See
-    /// `GlyxRenderer::needs_follow_up_frame`.
+    /// not been seen yet). The next wake reads them without drawing
+    /// (`GlyxRenderer::check_follow_up`) and renders again only if the frame did
+    /// not fit; while they are in flight it looks again every 4 ms.
     pub(super) adaptive_follow_up: bool,
     #[cfg(feature = "dev")]
     pub(super) dev_mode: Option<DevModeState>,

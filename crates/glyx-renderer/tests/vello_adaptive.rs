@@ -396,3 +396,65 @@ fn a_card_scaling_up_gradually_self_heals_without_waiting() {
     assert_eq!(st.waited_frames, 0, "the non-blocking path must not wait: {st:?}");
     assert_eq!(st.retries, 0, "{st:?}");
 }
+
+/// What the shell does after a frame that reported a follow-up: check the counters
+/// without drawing, every few ms while they are in flight, and render again only
+/// when asked to. Returns how many extra renders that took.
+fn settle(g: &Gpu, r: &mut Renderer, scene: &Scene) -> usize {
+    let mut renders = 0;
+    for _ in 0..200 {
+        match r.check_follow_up(&g.device) {
+            vello::FollowUp::Settled => return renders,
+            vello::FollowUp::Pending => {
+                let _ = g.device.poll(wgpu::PollType::Poll);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            vello::FollowUp::Redraw => {
+                render(g, r, scene);
+                renders += 1;
+            }
+        }
+    }
+    panic!("the follow-up never settled ({renders} extra renders)");
+}
+
+#[test]
+fn a_small_change_that_fits_is_drawn_once() {
+    let Some(g) = gpu() else { eprintln!("no GPU adapter: skipped"); return; };
+    // Both paths: Windows/Linux wait on risky frames and pipeline the rest, macOS pipelines all.
+    for wait in [true, false] {
+        let mut r = renderer(&g);
+        r.set_wait_for_counters(wait);
+        let base = light_scene();
+        render(&g, &mut r, &base);
+        settle(&g, &mut r, &base);
+        // A small change: one more rectangle, like a typed letter.
+        let mut changed = light_scene();
+        changed.fill(Fill::NonZero, Affine::IDENTITY, &Brush::Solid(Color::from_rgba8(240, 240, 240, 255)), None,
+            &Rect::new(600.0, 300.0, 608.0, 316.0));
+        render(&g, &mut r, &changed);
+        assert!(r.needs_follow_up_frame(), "a changed scene is checked (wait={wait})");
+        assert_eq!(settle(&g, &mut r, &changed), 0, "a change that fits must not be drawn twice (wait={wait})");
+        assert!(!r.needs_follow_up_frame(), "settled (wait={wait})");
+    }
+}
+
+#[test]
+fn a_change_that_does_not_fit_is_drawn_again_and_heals() {
+    let Some(g) = gpu() else { eprintln!("no GPU adapter: skipped"); return; };
+    let mut r = renderer(&g);
+    r.set_wait_for_counters(false);
+    let light = light_scene();
+    render(&g, &mut r, &light);
+    settle(&g, &mut r, &light);
+    let heavy = heavy_scene();
+    let want = {
+        let mut fixed = renderer(&g);
+        fixed.set_adaptive_buffers(false);
+        render(&g, &mut fixed, &heavy)
+    };
+    render(&g, &mut r, &heavy);
+    let extra = settle(&g, &mut r, &heavy);
+    assert!(extra > 0, "an overflowing frame must ask to be drawn again");
+    assert_eq!(diff(&want, &render(&g, &mut r, &heavy), 1).0, 0, "the buffers never healed after {extra} extra renders");
+}

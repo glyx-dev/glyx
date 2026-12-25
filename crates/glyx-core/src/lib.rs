@@ -609,22 +609,26 @@ fn composite_splash_frame(
     buf
 }
 
-/// Move a window whose GPU stopped working (`GpuContext::is_hung`) to the CPU renderer, so the app goes on instead of freezing.
+/// Failed surface acquisitions in a row (outdated, lost or invalid) before a window gives up on the GPU; see `surface_failures`.
+const SURFACE_FAILURE_LIMIT: u8 = 5;
+
+/// Move a window whose GPU stopped working (`GpuContext::is_hung`), or whose surface keeps failing, to the CPU renderer, so the app
+/// goes on instead of freezing. `reason` completes the log line.
 /// `false` when that is not possible either; it is tried once.
 ///
 /// The GPU objects are leaked, not dropped: dropping wgpu's queue waits for the stuck work and then aborts the process.
-fn fall_back_to_cpu(s: &mut PerWindowState, background: [u8; 4]) -> bool {
+fn fall_back_to_cpu(s: &mut PerWindowState, background: [u8; 4], reason: &str) -> bool {
     if s.gpu_upgrade_failed { return false; }
     // Also keeps a Canvas3D node from bringing the GPU back.
     s.gpu_upgrade_failed = true;
     let present = match soft_present::SoftPresent::new(Arc::clone(&s.window)) {
         Ok(p) => p,
         Err(e) => {
-            log::error!("The GPU stopped responding and the CPU renderer is not available: {e}");
+            log::error!("This window cannot draw with the GPU ({reason}) and the CPU renderer is not available: {e}");
             return false;
         }
     };
-    log::error!("The GPU stopped responding; this window now uses the CPU renderer. To start with it: renderMode: 'skia', or GLYX_CPU_RENDER=1.");
+    log::error!("This window now uses the CPU renderer: {reason}. To start with it: renderMode: 'skia', or GLYX_CPU_RENDER=1.");
     let size = s.window.inner_size();
     let mut renderer = AnyRenderer::TinySkia(glyx_renderer::TinySkiaRenderer::new_cpu_only(size.width.max(1), size.height.max(1)));
     renderer.set_background_color(rgba_to_vello(background));
@@ -1773,6 +1777,7 @@ pub fn run(mut config: AppConfig) -> bool {
                     window:       Arc::clone(&window),
                     gpu_upgrade_failed: false,
                     frame_owed:         false,
+                    surface_failures:   0,
                     #[cfg(feature = "canvas3d")]
                     gpu_was_upgraded: false,
                     #[cfg(feature = "canvas3d")]
@@ -2628,10 +2633,28 @@ pub fn run(mut config: AppConfig) -> bool {
                 //     Full Vello render only when scene changed OR overlay text is due
                 //     for its 250ms refresh.  All other overlay-timer ticks blit the
                 //     previous frame — skipping all 35 compute passes.
+                // A Vello frame drawn before its scratch-buffer counters were seen may be missing content. Read them without drawing;
+                // render again only if the frame did not fit (or could not ask for them). Still in flight: look again in 4 ms.
+                let follow_up_render = s.adaptive_follow_up && {
+                    let check = match &s.gpu {
+                        Present::Gpu(gpu) => s.renderer.check_follow_up(&gpu.device),
+                        _ => glyx_renderer::FollowUp::Settled,
+                    };
+                    match check {
+                        glyx_renderer::FollowUp::Settled => { s.adaptive_follow_up = false; false }
+                        glyx_renderer::FollowUp::Redraw  => true,
+                        glyx_renderer::FollowUp::Pending => {
+                            let req = Arc::clone(&s.request_redraw);
+                            tokio_handle.spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(4)).await;
+                                req();
+                            });
+                            false
+                        }
+                    }
+                };
                 let scene_needs_gpu = pre_changed || post_changed || transitions_active || media_changed || blink_changed || s.frame_owed
-                    // A Vello frame drawn before its scratch-buffer counters were seen may be missing content; force a full render
-                    // so the next frame harvests them (and redraws if they overflowed).
-                    || s.adaptive_follow_up;
+                    || follow_up_render;
 
                 // Release: skip entirely when nothing changed.
                 #[cfg(not(feature = "dev"))]
@@ -2717,46 +2740,55 @@ pub fn run(mut config: AppConfig) -> bool {
                 //    present writes straight into the OS surface buffer).
                 if matches!(&s.gpu, Present::Gpu(gpu) if gpu.is_hung()) {
                     s.frame_owed = true;
-                    if fall_back_to_cpu(s, window_bg) { (s.request_redraw)(); }
+                    if fall_back_to_cpu(s, window_bg, "the GPU stopped responding") { (s.request_redraw)(); }
                     return;
                 }
-                let texture = match &mut s.gpu {
-                    Present::Gpu(gpu) => {
-                        // Try again soon rather than at once: a surface that keeps failing must not spin the event loop.
-                        let retry_soon = || {
-                            let req = Arc::clone(&s.request_redraw);
-                            tokio_handle.spawn(async move {
-                                tokio::time::sleep(Duration::from_millis(16)).await;
-                                req();
-                            });
-                        };
-                        match gpu.current_texture() {
-                            glyx_gpu::Acquired::Ready(t) => Some(t),
-                            // Drawn when the window is visible again (`ShellEvent::Occluded`).
-                            glyx_gpu::Acquired::Occluded => { s.frame_owed = true; return; }
-                            glyx_gpu::Acquired::Busy => { retry_soon(); s.frame_owed = true; return; }
-                            glyx_gpu::Acquired::Outdated => {
-                                // Said once per run of failures, not every frame of it.
-                                if !s.frame_owed { log::warn!("Surface outdated; reconfiguring."); }
-                                gpu.reconfigure();
-                                retry_soon();
-                                s.frame_owed = true;
-                                return;
-                            }
-                            glyx_gpu::Acquired::Lost => {
-                                log::warn!("Surface lost; creating it again.");
-                                // On failure the context is marked hung, and the next frame moves the window to the CPU renderer.
-                                gpu.recreate_surface();
-                                retry_soon();
-                                s.frame_owed = true;
-                                return;
-                            }
-                            glyx_gpu::Acquired::Invalid => { retry_soon(); s.frame_owed = true; return; }
+                // Try again soon rather than at once: a surface that keeps failing must not spin the event loop.
+                let retry_soon = |req: &Arc<dyn Fn() + Send + Sync>| {
+                    let req = Arc::clone(req);
+                    tokio_handle.spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(16)).await;
+                        req();
+                    });
+                };
+                let acquired = match &s.gpu {
+                    Present::Gpu(gpu) => Some(gpu.current_texture()),
+                    _ => None,
+                };
+                let texture = match acquired {
+                    None => None,
+                    Some(glyx_gpu::Acquired::Ready(t)) => { s.surface_failures = 0; Some(t) }
+                    // Drawn when the window is visible again (`ShellEvent::Occluded`).
+                    Some(glyx_gpu::Acquired::Occluded) => { s.frame_owed = true; return; }
+                    Some(glyx_gpu::Acquired::Busy) => { retry_soon(&s.request_redraw); s.frame_owed = true; return; }
+                    // Outdated, lost or invalid: repaired below, but a surface that fails again straight after every repair would retry
+                    // every 16 ms for good. After a few in a row the window moves to the CPU renderer instead.
+                    Some(failure) => {
+                        s.surface_failures = s.surface_failures.saturating_add(1);
+                        s.frame_owed = true;
+                        if s.surface_failures >= SURFACE_FAILURE_LIMIT {
+                            if fall_back_to_cpu(s, window_bg, "its GPU surface kept failing") { (s.request_redraw)(); }
+                            return;
                         }
+                        // Said once per run of failures, not every frame of it.
+                        let first = s.surface_failures == 1;
+                        if let Present::Gpu(gpu) = &mut s.gpu {
+                            match failure {
+                                glyx_gpu::Acquired::Outdated => {
+                                    if first { log::warn!("Surface outdated; reconfiguring."); }
+                                    gpu.reconfigure();
+                                }
+                                glyx_gpu::Acquired::Lost => {
+                                    if first { log::warn!("Surface lost; creating it again."); }
+                                    // On failure the context is marked hung, and the next frame moves the window to the CPU renderer.
+                                    gpu.recreate_surface();
+                                }
+                                _ => if first { log::warn!("wgpu raised a validation error while acquiring the frame texture; skipping the frame."); },
+                            }
+                        }
+                        retry_soon(&s.request_redraw);
+                        return;
                     }
-                    Present::Soft(_) => None,
-                    #[cfg(target_os = "windows")]
-                    Present::Direct2D(_) => None,
                 };
                 s.frame_owed = false;
 
@@ -3413,9 +3445,9 @@ pub fn run(mut config: AppConfig) -> bool {
                         }
                         // Vello draws frames that may outgrow its scratch buffers
                         // without waiting for the GPU; it asks for the counters to
-                        // be read next frame instead. Schedule that frame, and its
-                        // gate check above keeps it a full render even when the
-                        // scene did not change.
+                        // be read next frame instead. Schedule that wake: the frame
+                        // gate above reads them and renders again only if the
+                        // frame did not fit.
                         s.adaptive_follow_up = s.renderer.needs_follow_up_frame();
                         if s.adaptive_follow_up {
                             (s.request_redraw)();

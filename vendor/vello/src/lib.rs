@@ -365,6 +365,13 @@ pub struct Renderer {
     /// a late overflow), or its counters are still in flight, so it may need one
     /// more frame to be correct.
     last_frame_risky: bool,
+    /// Glyx patch: the last frame was a changed or risky scene drawn without asking
+    /// for its own counters (an earlier request was still outstanding), so nothing
+    /// will ever say whether it fit. The next frame asks for them.
+    last_frame_unverified: bool,
+    /// Glyx patch: set by `harvest_bump` when the counters it read show that their
+    /// frame was drawn with buffers too small for it.
+    harvest_found_overflow: bool,
     /// Glyx patch: how adaptive frames were drawn.
     stats: AdaptiveStats,
     #[cfg(feature = "debug_layers")]
@@ -380,6 +387,17 @@ pub struct Renderer {
 }
 
 /// A frame's allocation counters on their way back from the GPU, read a frame late.
+/// What [`Renderer::check_follow_up`] found (Glyx patch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FollowUp {
+    /// The frame fit, or nothing was uncertain: no more work.
+    Settled,
+    /// The counters are still on their way back from the GPU: check again shortly.
+    Pending,
+    /// Draw the scene again: it did not fit, or its fit is unknown.
+    Redraw,
+}
+
 struct PendingBump {
     proxy: recording::BufferProxy,
     rx: std::sync::mpsc::Receiver<std::result::Result<(), wgpu::BufferAsyncError>>,
@@ -517,6 +535,8 @@ impl Renderer {
             pending_bump: None,
             last_sig: None,
             last_frame_risky: false,
+            last_frame_unverified: false,
+            harvest_found_overflow: false,
             stats: AdaptiveStats::default(),
             #[cfg(feature = "debug_layers")]
             debug,
@@ -623,6 +643,7 @@ impl Renderer {
         let risky = self.sync.needs_sync(sig, (params.width, params.height));
         if self.wait_for_counters && risky {
             self.last_frame_risky = false;
+            self.last_frame_unverified = false;
             self.render_waiting(device, queue, scene, texture, params, sig)?;
         } else {
             // Any changed scene asks for its counters, even one the size
@@ -630,11 +651,14 @@ impl Renderer {
             // sees it and draws again with grown buffers. A static scene stops
             // asking, so it does not keep the event loop awake.
             let changed = self.last_sig != Some(sig);
-            let request_counters = may_request && (risky || changed);
+            let uncertain = risky || changed || self.last_frame_unverified;
+            let request_counters = may_request && uncertain;
             self.render_pipelined(device, queue, scene, texture, params, sig, request_counters)?;
+            self.last_frame_unverified = uncertain && !request_counters;
             // A frame is uncertain until its counters are seen. If the readback
-            // is still in flight, keep asking for a frame to read it.
-            self.last_frame_risky = risky || self.pending_bump.is_some();
+            // is still in flight, or this frame could not ask for its own, the
+            // caller checks again (see `check_follow_up`).
+            self.last_frame_risky = risky || self.pending_bump.is_some() || self.last_frame_unverified;
         }
         self.last_sig = Some(sig);
         Ok(())
@@ -823,6 +847,7 @@ impl Renderer {
                     self.demand.record(&bump);
                     self.sync.measured(pending.sig, pending.used.fill(&bump));
                     if pending.used.overflowed(&bump) {
+                        self.harvest_found_overflow = true;
                         self.stats.late_overflows += 1;
                         log::debug!("vello: a frame was drawn with scratch buffers too small for it ({bump:?})");
                     }
@@ -942,17 +967,44 @@ impl Renderer {
         self.wait_for_counters
     }
 
-    /// Whether the frame just drawn may be incomplete and needs one more frame.
+    /// Whether the frame just drawn may be incomplete until its counters are read.
     ///
     /// True when the last pipelined frame was drawn without knowing whether its
     /// counters fit (the first frame, a new output size, a changed scene, or
     /// after a late overflow), or when its counters are still on their way back
-    /// from the GPU. The caller should request another frame, which reads the
-    /// counters without waiting and, if the buffers were too small, draws the
-    /// scene again with larger ones. For a static scene this settles after a
-    /// few frames; an animating scene is redrawing anyway.
+    /// from the GPU. The caller should wake again shortly and call
+    /// [`Renderer::check_follow_up`], which reads the counters without drawing
+    /// and says whether the scene must be drawn again with larger buffers.
     pub fn needs_follow_up_frame(&self) -> bool {
         self.adaptive_buffers && self.last_frame_risky
+    }
+
+    /// Settle a frame that [`Renderer::needs_follow_up_frame`] reported, without
+    /// drawing and without waiting: read its counters if they have arrived.
+    ///
+    /// [`FollowUp::Redraw`] only when the frame did not fit (the buffers are grown
+    /// already) or could not ask for its counters; a frame that fit is
+    /// [`FollowUp::Settled`] with no second render, so a small change such as a
+    /// typed letter costs one render, not two. [`FollowUp::Pending`]: the GPU has
+    /// not finished that frame yet; check again shortly.
+    pub fn check_follow_up(&mut self, device: &Device) -> FollowUp {
+        if !self.needs_follow_up_frame() {
+            return FollowUp::Settled;
+        }
+        if self.pending_bump.is_none() {
+            // Nothing in flight to read: only a render that asks can tell.
+            return FollowUp::Redraw;
+        }
+        self.harvest_found_overflow = false;
+        self.harvest_bump(device);
+        if self.pending_bump.is_some() {
+            return FollowUp::Pending;
+        }
+        if self.harvest_found_overflow || self.last_frame_unverified {
+            return FollowUp::Redraw;
+        }
+        self.last_frame_risky = false;
+        FollowUp::Settled
     }
 
     /// Bytes the bump-allocated buffers currently take (what the next frame

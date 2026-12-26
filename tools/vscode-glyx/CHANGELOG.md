@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-26
+
+- No changes in this package; released alongside Glyx 0.2.3.
+
 ## [0.2.2] - 2026-12-04
 
 ### Fixed

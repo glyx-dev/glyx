@@ -3183,7 +3183,7 @@ dependencies = [
 
 [[package]]
 name = "glyx-3d"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bytemuck",
  "glam",
@@ -3198,7 +3198,7 @@ dependencies = [
 
 [[package]]
 name = "glyx-ai"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -3217,7 +3217,7 @@ dependencies = [
 
 [[package]]
 name = "glyx-bundler"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "flate2",
  "log",
@@ -3229,11 +3229,11 @@ dependencies = [
 
 [[package]]
 name = "glyx-cap-abi"
-version = "0.2.2"
+version = "0.2.3"
 
 [[package]]
 name = "glyx-cap-ai"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "glyx-ai",
  "glyx-cap-abi",
@@ -3244,7 +3244,7 @@ dependencies = [
 
 [[package]]
 name = "glyx-cap-audio"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "glyx-cap-abi",
  "log",
@@ -3255,7 +3255,7 @@ dependencies = [
 
 [[package]]
 name = "glyx-cap-camera"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "glyx-cap-abi",
  "image",
@@ -3266,7 +3266,7 @@ dependencies = [
 
 [[package]]
 name = "glyx-cap-gamepad"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "gilrs",
  "glyx-cap-abi",
@@ -3276,7 +3276,7 @@ dependencies = [
 
 [[package]]
 name = "glyx-cap-hid"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "glyx-cap-abi",
  "hidapi",
@@ -3287,7 +3287,7 @@ dependencies = [
 
 [[package]]
 name = "glyx-cap-webview"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "glyx-cap-abi",
  "log",
@@ -3301,7 +3301,7 @@ dependencies = [
 
 [[package]]
 name = "glyx-cli"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -3329,7 +3329,7 @@ dependencies = [
 
 [[package]]
 name = "glyx-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "accesskit",
  "arboard",
@@ -3380,7 +3380,7 @@ dependencies = [
 
 [[package]]
 name = "glyx-db"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -3394,7 +3394,7 @@ dependencies = [
 
 [[package]]
 name = "glyx-devtools"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "futures-util",
  "getrandom 0.2.17",
@@ -3410,7 +3410,7 @@ dependencies = [
 
 [[package]]
 name = "glyx-gpu"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "log",
  "thiserror 1.0.69",
@@ -3420,7 +3420,7 @@ dependencies = [
 
 [[package]]
 name = "glyx-layout"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "log",
  "taffy",
@@ -3429,7 +3429,7 @@ dependencies = [
 
 [[package]]
 name = "glyx-macros"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3438,7 +3438,7 @@ dependencies = [
 
 [[package]]
 name = "glyx-media"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "ed25519-dalek",
  "flate2",
@@ -3453,11 +3453,11 @@ dependencies = [
 
 [[package]]
 name = "glyx-perf"
-version = "0.2.2"
+version = "0.2.3"
 
 [[package]]
 name = "glyx-renderer"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "glyx-3d",
  "glyx-gpu",
@@ -3481,7 +3481,7 @@ dependencies = [
 
 [[package]]
 name = "glyx-runner"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "crc32fast",
  "env_logger",
@@ -3493,7 +3493,7 @@ dependencies = [
 
 [[package]]
 name = "glyx-runtime"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3555,7 +3555,7 @@ dependencies = [
 
 [[package]]
 name = "glyx-security"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "globset",
  "log",
@@ -3565,14 +3565,14 @@ dependencies = [
 
 [[package]]
 name = "glyx-settings"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "glyx-shell"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -3583,7 +3583,7 @@ dependencies = [
 
 [[package]]
 name = "glyx-snapshot"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -3595,7 +3595,7 @@ dependencies = [
 
 [[package]]
 name = "glyx-sysapi"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "cpal",
  "dark-light",
@@ -3610,7 +3610,7 @@ dependencies = [
 
 [[package]]
 name = "glyx-text"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "accesskit",
  "glyx-settings",
@@ -3623,7 +3623,7 @@ dependencies = [
 
 [[package]]
 name = "glyx-tray"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "log",
  "muda",
@@ -3634,7 +3634,7 @@ dependencies = [
 
 [[package]]
 name = "glyx-verify"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",

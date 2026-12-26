@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-26
+
 ### Changed
 - The `locales` comment says what trimming does now: a listed language is kept with all its regions (`en` covers `en-GB`), English is always included, and an unlisted language is formatted and sorted the default way.
 

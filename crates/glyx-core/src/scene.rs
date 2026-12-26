@@ -423,6 +423,7 @@ pub(crate) fn tick_scroll(state: &mut PerWindowState) -> bool {
         running |= moving;
         moving
     });
+    state.positions_stale = true;
     running
 }
 
@@ -663,6 +664,7 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
                 sync_scroll(state, id, &mut props);
 
                 if let Some(node) = state.js_nodes.get_mut(&id) {
+                    state.positions_stale |= layout::position_props_changed(&props, &node.props);
                     node.props = props.clone();
                     // Keep the pre-parsed render props in sync (see JsNode::new) —
                     // render never re-parses these strings.
@@ -1350,7 +1352,10 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
         }
     }
     if layout_changed   { state.layout_dirty           = true; }
-    if structure_changed { state.layout_structure_dirty = true; }
+    if structure_changed {
+        state.layout_structure_dirty = true;
+        state.positions_stale        = true;
+    }
     true
 }
 
@@ -1360,8 +1365,9 @@ pub(crate) fn apply_scene_commands(state: &mut PerWindowState, commands: Vec<Sce
 /// Call this **after** `recompute_layout` and **before** `build_dirty_subtrees`.
 /// Returns `true` if at least one node moved/resized (feeds the frame gate).
 pub(crate) fn update_dirty_from_layout(state: &mut PerWindowState) -> bool {
+    if !state.layout_moved { return false; }
     // Build reverse map: Taffy NodeId → JS node u32
-    let node_id_to_js: std::collections::HashMap<NodeId, u32> = state.js_nodes
+    let node_id_to_js: glyx_runtime::IdMap<NodeId, u32> = state.js_nodes
         .iter()
         .filter_map(|(&js_id, node)| node.layout_id.map(|lid| (lid, js_id)))
         .collect();
@@ -1419,7 +1425,7 @@ pub(crate) fn compute_frame_damage(
     }
 
     // layout NodeId → resolved rect
-    let resolved: std::collections::HashMap<NodeId, &ResolvedLayout> =
+    let resolved: glyx_runtime::IdMap<NodeId, &ResolvedLayout> =
         state.resolved.iter().map(|(nid, rl)| (*nid, rl)).collect();
 
     // Every change contributes its own rect; `coalesce` merges the ones worth
@@ -1539,7 +1545,7 @@ fn scrolled_bounds(
 /// runs. Descendants are assumed to lie inside the node's rect (normal flow),
 /// matching the rest of the damage analysis. `None` if a rect is unknown.
 pub(crate) fn visual_bounds(
-    nodes:     &std::collections::HashMap<u32, JsNode>,
+    nodes:     &glyx_runtime::IdMap<u32, JsNode>,
     rect_of:   &dyn Fn(u32) -> Option<(f64, f64, f64, f64)>,
     overrides: &std::collections::HashMap<u32, crate::motion::Overrides>,
     id:        u32,
@@ -1632,8 +1638,8 @@ pub(crate) fn hit_test_solid(state: &PerWindowState, x: f32, y: f32) -> Option<u
 /// `JsRuntime` mock just to reach `layout_cache()`. See `hit_test_solid`'s
 /// doc comment for the algorithm and why this exists.
 fn hit_test_solid_impl(
-    js_nodes: &std::collections::HashMap<u32, JsNode>,
-    cache: &std::collections::HashMap<u32, [f32; 4]>,
+    js_nodes: &glyx_runtime::IdMap<u32, JsNode>,
+    cache: &glyx_runtime::IdMap<u32, [f32; 4]>,
     x: f32, y: f32,
 ) -> Option<u32> {
     let mut covering: SmallVec<[u32; 8]> = SmallVec::new();
@@ -1770,7 +1776,7 @@ pub(crate) fn shrink_oversized_collections(state: &mut PerWindowState) {
 /// (same file) already needs one via its visited-set insert/break; this walk
 /// had none and hung the frame loop under `VirtualizedList`'s row recycling.
 fn outermost_scrolled_ancestor(
-    js_nodes: &std::collections::HashMap<u32, JsNode>,
+    js_nodes: &glyx_runtime::IdMap<u32, JsNode>,
     id: u32,
 ) -> Option<u32> {
     let mut cur = id;
@@ -1790,7 +1796,9 @@ fn outermost_scrolled_ancestor(
 /// Update `prev_resolved` snapshot with the positions computed this frame.
 /// Call this **after** `render_subtree` (once the frame is definitely going to screen).
 pub(crate) fn snapshot_resolved(state: &mut PerWindowState) {
-    let node_id_to_js: std::collections::HashMap<NodeId, u32> = state.js_nodes
+    if !state.layout_moved { return; }
+    state.layout_moved = false;
+    let node_id_to_js: glyx_runtime::IdMap<NodeId, u32> = state.js_nodes
         .iter()
         .filter_map(|(&js_id, node)| node.layout_id.map(|lid| (lid, js_id)))
         .collect();
@@ -2118,7 +2126,7 @@ mod tests {
 
     #[test]
     fn visual_bounds_is_the_layout_rect_without_transform_or_shadow() {
-        let mut nodes = std::collections::HashMap::new();
+        let mut nodes = glyx_runtime::IdMap::default();
         nodes.insert(1, node(None, None));
         let r = [(1, (10.0, 20.0, 30.0, 40.0))];
         let ov = std::collections::HashMap::new();
@@ -2127,7 +2135,7 @@ mod tests {
 
     #[test]
     fn visual_bounds_follows_translate_rotate_and_shadow() {
-        let mut nodes = std::collections::HashMap::new();
+        let mut nodes = glyx_runtime::IdMap::default();
         let mut n = JsNode::new(NodeType::View, NodeProps {
             transform: Some("translate(100, 0)".into()),
             box_shadow: Some("5 5 0 #000000".into()),
@@ -2141,7 +2149,7 @@ mod tests {
         assert_eq!(visual_bounds(&nodes, &rects(&r), &ov, 1), Some((100.0, 0.0, 115.0, 15.0)));
 
         // A 90° rotation about the centre of a 20x10 box swaps its extents.
-        let mut nodes = std::collections::HashMap::new();
+        let mut nodes = glyx_runtime::IdMap::default();
         nodes.insert(2, JsNode::new(NodeType::View, NodeProps { transform: Some("rotate(90)".into()), ..NodeProps::default() }));
         let r = [(2, (0.0, 0.0, 20.0, 10.0))];
         let (l, t, rr, b) = visual_bounds(&nodes, &rects(&r), &ov, 2).unwrap();
@@ -2150,7 +2158,7 @@ mod tests {
 
     #[test]
     fn visual_bounds_applies_ancestor_transforms_and_live_overrides() {
-        let mut nodes = std::collections::HashMap::new();
+        let mut nodes = glyx_runtime::IdMap::default();
         nodes.insert(1, JsNode::new(NodeType::View, NodeProps { transform: Some("translate(50, 0)".into()), ..NodeProps::default() }));
         nodes.insert(2, node(Some(1), None));
         let r = [(1, (0.0, 0.0, 100.0, 100.0)), (2, (10.0, 10.0, 10.0, 10.0))];
@@ -2167,7 +2175,7 @@ mod tests {
 
     #[test]
     fn outermost_scrolled_ancestor_prefers_the_highest_scrolled_link() {
-        let mut nodes = std::collections::HashMap::new();
+        let mut nodes = glyx_runtime::IdMap::default();
         nodes.insert(1, node(None, None));        // root (not scrolled)
         nodes.insert(2, node(Some(1), Some(20.0))); // outer scrolled
         nodes.insert(3, node(Some(2), Some(5.0)));  // inner scrolled
@@ -2181,7 +2189,7 @@ mod tests {
 
     #[test]
     fn outermost_scrolled_ancestor_terminates_on_a_stale_parent_link() {
-        let mut nodes = std::collections::HashMap::new();
+        let mut nodes = glyx_runtime::IdMap::default();
         nodes.insert(10, node(Some(99), None)); // 99 has been removed
         assert_eq!(outermost_scrolled_ancestor(&nodes, 10), None);
     }
@@ -2193,7 +2201,7 @@ mod tests {
         // the frame loop — this reproduces the crash found by actually
         // running bench-app's virtualized benchmark, where this walk had no
         // cycle guard (unlike its sibling in `build_dirty_subtrees`).
-        let mut nodes = std::collections::HashMap::new();
+        let mut nodes = glyx_runtime::IdMap::default();
         nodes.insert(1, node(Some(2), Some(1.0)));
         nodes.insert(2, node(Some(1), Some(1.0))); // 1 <-> 2 cycle
 
@@ -2217,27 +2225,27 @@ mod tests {
 
     #[test]
     fn hit_test_solid_returns_none_when_nothing_covers_the_point() {
-        let mut nodes = std::collections::HashMap::new();
+        let mut nodes = glyx_runtime::IdMap::default();
         nodes.insert(1, solid(None, None, false));
-        let mut cache = std::collections::HashMap::new();
+        let mut cache = glyx_runtime::IdMap::default();
         cache.insert(1, [0.0, 0.0, 10.0, 10.0]);
         assert_eq!(hit_test_solid_impl(&nodes, &cache, 50.0, 50.0), None);
     }
 
     #[test]
     fn hit_test_solid_picks_the_only_covering_node() {
-        let mut nodes = std::collections::HashMap::new();
+        let mut nodes = glyx_runtime::IdMap::default();
         nodes.insert(1, solid(None, None, false));
-        let mut cache = std::collections::HashMap::new();
+        let mut cache = glyx_runtime::IdMap::default();
         cache.insert(1, [0.0, 0.0, 10.0, 10.0]);
         assert_eq!(hit_test_solid_impl(&nodes, &cache, 5.0, 5.0), Some(1));
     }
 
     #[test]
     fn hit_test_solid_skips_pointer_events_none() {
-        let mut nodes = std::collections::HashMap::new();
+        let mut nodes = glyx_runtime::IdMap::default();
         nodes.insert(1, solid(None, None, true)); // covers but pointer-events:none
-        let mut cache = std::collections::HashMap::new();
+        let mut cache = glyx_runtime::IdMap::default();
         cache.insert(1, [0.0, 0.0, 10.0, 10.0]);
         assert_eq!(hit_test_solid_impl(&nodes, &cache, 5.0, 5.0), None);
     }
@@ -2246,10 +2254,10 @@ mod tests {
     fn hit_test_solid_prefers_the_deepest_of_two_overlapping_siblings_by_ancestry() {
         // 1 is the parent of 2; both cover (5,5). The ancestor filter must
         // drop 1 (it's an ancestor of a covering node), leaving 2.
-        let mut nodes = std::collections::HashMap::new();
+        let mut nodes = glyx_runtime::IdMap::default();
         nodes.insert(1, solid(None, None, false));
         nodes.insert(2, solid(Some(1), None, false));
-        let mut cache = std::collections::HashMap::new();
+        let mut cache = glyx_runtime::IdMap::default();
         cache.insert(1, [0.0, 0.0, 10.0, 10.0]);
         cache.insert(2, [0.0, 0.0, 10.0, 10.0]);
         assert_eq!(hit_test_solid_impl(&nodes, &cache, 5.0, 5.0), Some(2));
@@ -2259,10 +2267,10 @@ mod tests {
     fn hit_test_solid_breaks_ties_between_unrelated_siblings_by_z_index() {
         // Two unrelated (non-ancestor) nodes both cover the point; higher
         // z-index wins regardless of id order.
-        let mut nodes = std::collections::HashMap::new();
+        let mut nodes = glyx_runtime::IdMap::default();
         nodes.insert(1, solid(None, Some(5), false));
         nodes.insert(2, solid(None, Some(1), false));
-        let mut cache = std::collections::HashMap::new();
+        let mut cache = glyx_runtime::IdMap::default();
         cache.insert(1, [0.0, 0.0, 10.0, 10.0]);
         cache.insert(2, [0.0, 0.0, 10.0, 10.0]);
         assert_eq!(hit_test_solid_impl(&nodes, &cache, 5.0, 5.0), Some(1));
@@ -2272,10 +2280,10 @@ mod tests {
     fn hit_test_solid_breaks_equal_z_index_ties_by_highest_id() {
         // Equal z-index (both default 0): higher id (created later, "on
         // top") wins — matches solidRegistry's insertion-order rank.
-        let mut nodes = std::collections::HashMap::new();
+        let mut nodes = glyx_runtime::IdMap::default();
         nodes.insert(1, solid(None, None, false));
         nodes.insert(2, solid(None, None, false));
-        let mut cache = std::collections::HashMap::new();
+        let mut cache = glyx_runtime::IdMap::default();
         cache.insert(1, [0.0, 0.0, 10.0, 10.0]);
         cache.insert(2, [0.0, 0.0, 10.0, 10.0]);
         assert_eq!(hit_test_solid_impl(&nodes, &cache, 5.0, 5.0), Some(2));
@@ -2286,11 +2294,11 @@ mod tests {
         // Node 3's own z-index (0) loses to node 2's z-index (1) directly —
         // but node 4 is a plain child of an ancestor (1) with z-index 10,
         // which must beat node 2 via inheritance (`effectiveZ`).
-        let mut nodes = std::collections::HashMap::new();
+        let mut nodes = glyx_runtime::IdMap::default();
         nodes.insert(1, solid(None, Some(10), false));       // high-z overlay layer
         nodes.insert(4, solid(Some(1), None, false));         // leaf inside it, no own z
         nodes.insert(2, solid(None, Some(1), false));         // unrelated sibling, lower z
-        let mut cache = std::collections::HashMap::new();
+        let mut cache = glyx_runtime::IdMap::default();
         cache.insert(1, [0.0, 0.0, 10.0, 10.0]);
         cache.insert(4, [0.0, 0.0, 10.0, 10.0]);
         cache.insert(2, [0.0, 0.0, 10.0, 10.0]);

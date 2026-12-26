@@ -9,11 +9,16 @@
 //! drawn, which on an integrated GPU is real system memory. It has no way to notice
 //! a scene that outgrows them either; the content is silently dropped.
 //!
-//! Here the capacities start small, are read back after the coarse pass (the GPU
-//! reports how much each stage needed), and a pass that did not fit is discarded
-//! before anything is drawn and run again with larger buffers. Capacities shrink
-//! again when demand stays low for a while. All of this is plain arithmetic, kept
-//! apart from the GPU code so it can be tested without a device.
+//! Here the capacities start small and the GPU reports how much each stage needed.
+//! On macOS the counters are read a frame later without waiting, and a frame that
+//! did not fit is drawn again with larger buffers on the next frame (so a big change
+//! can show a few frames with content missing while the buffers catch up). Waiting
+//! for the counters inside the draw callback can freeze a macOS window, so the
+//! wait-and-rerun path is off there. On Windows and Linux that path is the default:
+//! a pass that did not fit is discarded before anything is drawn and run again
+//! immediately, so no frame is wrong. Capacities shrink again when demand stays low
+//! for a while. All of this is plain arithmetic, kept apart from the GPU code so it
+//! can be tested without a device.
 
 use vello_encoding::{BufferSize, BumpAllocators, Layout, RenderConfig};
 
@@ -278,6 +283,9 @@ impl DemandTracker {
 pub struct SceneSig {
     pub items: u64,
     pub tiles: u64,
+    /// Fingerprint of the encoded scene. Counts alone miss content changes
+    /// that keep the same path and tile totals but have different GPU demand.
+    pub content: u64,
 }
 
 impl SceneSig {
@@ -289,6 +297,7 @@ impl SceneSig {
                 + 4 * e.n_clips as u64
                 + 8 * e.resources.glyphs.len() as u64,
             tiles,
+            content: encoding_fingerprint(e),
         }
     }
 
@@ -299,8 +308,30 @@ impl SceneSig {
 
     /// The larger of each part.
     fn max(self, other: SceneSig) -> SceneSig {
-        SceneSig { items: self.items.max(other.items), tiles: self.tiles.max(other.tiles) }
+        SceneSig { items: self.items.max(other.items), tiles: self.tiles.max(other.tiles), content: other.content }
     }
+}
+
+/// Hash the encoded streams, including values rather than just their lengths.
+/// The streams are POD data; hashing their bytes is cheap relative to rendering
+/// and lets a changed scene request counters even when its size estimate matches.
+fn encoding_fingerprint(e: &vello_encoding::Encoding) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytemuck::cast_slice::<_, u8>(&e.path_tags).hash(&mut h);
+    bytemuck::cast_slice::<_, u8>(&e.path_data).hash(&mut h);
+    bytemuck::cast_slice::<_, u8>(&e.draw_tags).hash(&mut h);
+    bytemuck::cast_slice::<_, u8>(&e.draw_data).hash(&mut h);
+    bytemuck::cast_slice::<_, u8>(&e.transforms).hash(&mut h);
+    bytemuck::cast_slice::<_, u8>(&e.styles).hash(&mut h);
+    for glyph in &e.resources.glyphs {
+        glyph.id.hash(&mut h);
+        glyph.x.to_bits().hash(&mut h);
+        glyph.y.to_bits().hash(&mut h);
+    }
+    format!("{:?}", e.resources.color_stops).hash(&mut h);
+    e.resources.patches.len().hash(&mut h);
+    h.finish()
 }
 
 /// `now` is more than `percent` (plus a little slack for noise) above `anchor`.
@@ -365,9 +396,11 @@ impl SyncPolicy {
         self.anchor_fill = self.anchor_fill.max(fill);
     }
 
-    /// Call once per frame drawn. `waited` says the frame waited for its counters,
-    /// which settles a forced wait. Once a window of frames has passed the anchor
-    /// is forgotten, so it follows a scene that got smaller.
+    /// Call once per frame drawn. `waited` says the frame's counters were
+    /// checked — it waited for them, or (on the non-blocking path) asked for
+    /// them to be read next frame — which settles a forced check. Once a window
+    /// of frames has passed the anchor is forgotten, so it follows a scene that
+    /// got smaller.
     pub fn frame_drawn(&mut self, sig: SceneSig, waited: bool) {
         if waited {
             self.force = false;
@@ -543,7 +576,7 @@ mod tests {
     }
 
     fn sig(items: u64) -> SceneSig {
-        SceneSig { items, tiles: items * 10 }
+        SceneSig { items, tiles: items * 10, content: 0 }
     }
 
     #[test]
@@ -573,17 +606,17 @@ mod tests {
     fn covering_much_more_area_with_the_same_paths_waits() {
         // The case counting paths alone could not see: a card scaling up.
         let mut p = SyncPolicy::default();
-        let small = SceneSig { items: 1000, tiles: 2_000 };
+        let small = SceneSig { items: 1000, tiles: 2_000, content: 0 };
         p.needs_sync(small, (1280, 800));
         p.measured(small, 0.1);
-        assert!(!p.needs_sync(SceneSig { items: 1000, tiles: 2_300 }, (1280, 800)), "15% more area is within the margin");
-        assert!(p.needs_sync(SceneSig { items: 1000, tiles: 20_000 }, (1280, 800)), "ten times the area must wait");
+        assert!(!p.needs_sync(SceneSig { items: 1000, tiles: 2_300, content: 0 }, (1280, 800)), "15% more area is within the margin");
+        assert!(p.needs_sync(SceneSig { items: 1000, tiles: 20_000, content: 0 }, (1280, 800)), "ten times the area must wait");
     }
 
     #[test]
     fn the_nearer_the_buffers_were_to_full_the_less_growth_is_allowed() {
-        let base = SceneSig { items: 10_000, tiles: 10_000 };
-        let grown = SceneSig { items: 12_200, tiles: 12_200 }; // +22%
+        let base = SceneSig { items: 10_000, tiles: 10_000, content: 0 };
+        let grown = SceneSig { items: 12_200, tiles: 12_200, content: 0 }; // +22%
         let mut roomy = SyncPolicy::default();
         roomy.needs_sync(base, (1, 1));
         roomy.measured(base, 0.2);
@@ -597,18 +630,18 @@ mod tests {
         let mut full = SyncPolicy::default();
         full.needs_sync(base, (1, 1));
         full.measured(base, 0.95);
-        assert!(full.needs_sync(SceneSig { items: 10_400, tiles: 10_400 }, (1, 1)), "nearly full: even +4% waits");
+        assert!(full.needs_sync(SceneSig { items: 10_400, tiles: 10_400, content: 0 }, (1, 1)), "nearly full: even +4% waits");
         assert!(!full.needs_sync(base, (1, 1)), "but the same scene does not");
     }
 
     #[test]
     fn a_handful_of_tiles_of_noise_is_not_growth() {
         let mut p = SyncPolicy::default();
-        let s = SceneSig { items: 1000, tiles: 100 };
+        let s = SceneSig { items: 1000, tiles: 100, content: 0 };
         p.needs_sync(s, (1, 1));
         p.measured(s, 0.1);
         // 40 more tiles on a base of 100 is +40%, but absolute slack keeps it from waiting.
-        assert!(!p.needs_sync(SceneSig { items: 1000, tiles: 140 }, (1, 1)));
+        assert!(!p.needs_sync(SceneSig { items: 1000, tiles: 140, content: 0 }, (1, 1)));
     }
 
     #[test]

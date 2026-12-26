@@ -1,11 +1,10 @@
 //! Trim `icudtl.dat` to an app's declared locales so packaged apps stay light.
 //!
 //! icupkg (from ICU 77.1) removes named items from the ICU common-data
-//! package. We keep the `root` bundle plus every requested locale and its
-//! parent prefixes, and remove all *other top-level locale `.res` bundles*
-//! (e.g. `fr.res`, `ja.res`, `ar_EG.res`). Subtrees such as `coll/`, `brkitr/`,
-//! `cnv`, `nrm`, `curr/`, `unit/` are left intact so `Intl` core keeps working;
-//! locale-scoped data inside those subtrees is small and safe to keep.
+//! package. We keep every bundle of the requested languages and all data that
+//! is not one language's, and remove the bundles of the other languages, at
+//! the top level (`fr.res`, `ar_EG.res`) and in the folders of names and sort
+//! orders (`curr/fr.res`, `coll/ja.res`): 10.8 MB becomes 6 MB.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -15,32 +14,43 @@ use anyhow::{bail, Context, Result};
 use super::cmd_package::{ensure_icupkg, icupkg_command};
 use super::signed_asset;
 
-/// Locales we always retain: `root` is required for ICU fallback, and we add
-/// every requested locale together with all of its parent prefixes
-/// (`de_DE` → `de_DE`, `de`).
-fn keep_set(locales: &[String]) -> HashSet<String> {
-    let mut keep: HashSet<String> = HashSet::new();
-    keep.insert("root".to_string());
-    for loc in locales {
-        let loc = loc.trim();
-        if loc.is_empty() {
-            continue;
-        }
-        let mut prefix = String::new();
-        for part in loc.split('_') {
-            if !prefix.is_empty() {
-                prefix.push('_');
-            }
-            prefix.push_str(part);
-            keep.insert(prefix.clone());
-        }
+/// The languages to keep for the declared locales: `["fr-CA", "zh_TW"]` is `fr` and `zh`, and always `en`, which so much code names
+/// itself (`toLocaleString('en-US')`). A language is kept whole, with all its regions and
+/// scripts (30 KB for English): `zh_TW` is an alias that needs `zh_Hant_TW`, and an app that declares `en` still writes a British date
+/// the British way.
+fn languages(locales: &[String]) -> HashSet<String> {
+    let declared = locales.iter().filter_map(|l| l.trim().split(['_', '-']).next()).filter(|l| !l.is_empty()).map(str::to_ascii_lowercase);
+    let mut keep: HashSet<String> = declared.chain(["en".to_string()]).collect();
+    // Bundles that are only an alias of another language's, or inherit from it (every such pair in ICU 77 but the obsolete `no_NO_NY`; `hi_Latn` needs `en`).
+    for (language, base) in [("in", "id"), ("iw", "he"), ("mo", "ro"), ("nb", "no"), ("nn", "no"), ("sh", "sr"), ("tl", "fil")] {
+        if keep.contains(language) { keep.insert(base.to_string()); }
     }
     keep
 }
 
+/// Folders of the package with one bundle per language: sort orders, and the names of currencies, languages, regions, units and time
+/// zones. Not `brkitr` (word and line breaks: text in any script needs them), `rbnf` and `translit` (a few KB each).
+const LANGUAGE_FOLDERS: [&str; 6] = ["coll", "curr", "lang", "region", "unit", "zone"];
+
+/// The language of a locale bundle, at the top level or in one of [`LANGUAGE_FOLDERS`]: `de.res`, `de_AT.res` and `curr/de.res` are all
+/// `de`. `None` for everything else in the package.
+///
+/// The rest belongs to every language and must stay: `plurals`, `zoneinfo64` and `metaZones` (time zones), `supplementalData`,
+/// `numberingSystems`, `root` and `pool` (the strings the other bundles share, in every folder), `res_index`... Without those `Intl`
+/// throws, and V8 ends the process on the first date it formats.
+fn bundle_language(item: &str) -> Option<&str> {
+    let name = item.strip_suffix(".res")?;
+    let name = match name.split_once('/') {
+        Some((folder, name)) => LANGUAGE_FOLDERS.contains(&folder).then_some(name)?,
+        None => name,
+    };
+    let language = name.split('_').next().unwrap_or("");
+    (name != "res_index" && (2..=3).contains(&language.len()) && language.bytes().all(|b| b.is_ascii_lowercase())).then_some(language)
+}
+
 /// Trim `in_dat` to `locales`, writing the result to `out_dat`.
 ///
-/// Conservative trim: only top-level locale `.res` bundles are removed. Returns
+/// Only the bundles of languages that are not kept are removed (see [`languages`]). Returns
 /// the number of items removed (for reporting). On empty trim it just copies.
 /// `icupkg` is an optional override path (from `--icupkg` / `$GLYX_ICUPKG`).
 pub(super) fn trim_icu_data(
@@ -71,14 +81,12 @@ pub(super) fn trim_icu_data(
         );
     }
 
-    let keep = keep_set(locales);
+    let keep = languages(locales);
     let remove: Vec<String> = listing
         .lines()
         .map(|l| l.trim())
         .filter(|l| !l.is_empty())
-        // Top-level locale bundles only (no subtree like curr/de.res).
-        .filter(|l| l.ends_with(".res") && !l.contains('/'))
-        .filter(|l| !keep.contains(&l.replace(".res", "")))
+        .filter(|l| bundle_language(l).is_some_and(|language| !keep.contains(language)))
         .map(|l| l.to_string())
         .collect();
 
@@ -187,21 +195,30 @@ pub(super) fn trim_icu_for_app(project_name: &str, bin_dir: &Path, icupkg: Optio
     let full = full_icu_path()?;
     std::fs::create_dir_all(bin_dir)?;
     let out = bin_dir.join("icudtl.dat");
+    // Made in a folder next to it and moved into place: an app that is running has the old one mapped (see `replace_mapped`). A folder
+    // and not another name, because icupkg refuses to write a file whose name does not end in `.dat`.
+    let new_dir = bin_dir.join(".icu-new");
+    std::fs::create_dir_all(&new_dir)?;
+    let new = new_dir.join("icudtl.dat");
 
     let orig = std::fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
     // Trimming is only a size optimisation. If it cannot be done (no `icupkg` for this platform, the
     // download failed, the tool did not run), ship the full data rather than none: without ICU data
     // the app has no `Intl` at all.
-    let removed = match trim_icu_data(&locales, &full, &out, icupkg) {
+    let removed = match trim_icu_data(&locales, &full, &new, icupkg) {
         Ok(n) => n,
         Err(e) => {
             log::warn!("ICU trim skipped ({e:#}); shipping the full ICU data instead");
-            std::fs::copy(&full, &out)
-                .with_context(|| format!("copy {} → {}", full.display(), out.display()))?;
+            std::fs::copy(&full, &new)
+                .with_context(|| format!("copy {} → {}", full.display(), new.display()))?;
+            replace_mapped(&new, &out)?;
+            let _ = std::fs::remove_dir_all(&new_dir);
             println!("✓ ICU data: full ({:.1} MB; could not trim to [{}])", orig as f64 / 1_048_576.0, locales.join(","));
             return Ok(Some(out));
         }
     };
+    replace_mapped(&new, &out)?;
+    let _ = std::fs::remove_dir_all(&new_dir);
     let trimmed = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
     let pct = if orig > 0 {
         (100 * (orig - trimmed) / orig) as u32
@@ -220,6 +237,17 @@ pub(super) fn trim_icu_for_app(project_name: &str, bin_dir: &Path, icupkg: Optio
     Ok(Some(out))
 }
 
+/// Move `new` over `old`, which a running app may have mapped: writing into it would change or cut short the data under that app and end
+/// it. A rename leaves the app its old file; Windows refuses one while the file is mapped, so the same data is left in place there.
+fn replace_mapped(new: &Path, old: &Path) -> Result<()> {
+    let same = std::fs::read(new).ok().is_some_and(|n| std::fs::read(old).is_ok_and(|o| n == o));
+    if same {
+        let _ = std::fs::remove_file(new);
+        return Ok(());
+    }
+    std::fs::rename(new, old).with_context(|| format!("replace {} (if the app is running, close it)", old.display()))
+}
+
 /// Only the V8 engine loads ICU data; the QuickJS runtime does not use it.
 fn engine_uses_icu(engine: &str) -> bool {
     engine != "quickjs"
@@ -228,6 +256,59 @@ fn engine_uses_icu(engine: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// They were removed once, which nobody saw because V8's library had a second, full copy of the data.
+    #[test]
+    fn data_shared_by_all_languages_is_never_a_locale_bundle() {
+        for shared in ["currencyNumericCodes", "dayPeriods", "genderList", "grammaticalFeatures", "icustd", "icuver", "keyTypeData", "langInfo",
+            "metaZones", "metadata", "numberingSystems", "pluralRanges", "plurals", "pool", "res_index", "root", "supplementalData",
+            "timezoneTypes", "units", "windowsZones", "zoneinfo64"] {
+            assert_eq!(super::bundle_language(&format!("{shared}.res")), None, "{shared} must stay");
+        }
+        for shared in ["curr/pool.res", "curr/root.res", "curr/supplementalData.res", "curr/res_index.res", "zone/tzdbNames.res", "coll/ucadata.icu",
+            "coll/root.res", "brkitr/ja.res", "brkitr/thaidict.dict", "translit/el.res", "rbnf/ja.res", "nfkc.nrm", "cnvalias.icu"] {
+            assert_eq!(super::bundle_language(shared), None, "{shared} must stay");
+        }
+        for (bundle, language) in [("de", "de"), ("fil", "fil"), ("en_US_POSIX", "en"), ("sr_Latn_RS", "sr"), ("es_419", "es"), ("zh_Hant_TW", "zh"),
+            ("curr/de", "de"), ("coll/de__PHONEBOOK", "de"), ("zone/pt_PT", "pt")] {
+            assert_eq!(super::bundle_language(&format!("{bundle}.res")), Some(language));
+        }
+    }
+
+    #[test]
+    fn a_declared_locale_keeps_its_whole_language_however_it_is_written() {
+        let kept = super::languages(&["en-GB".into(), " zh_TW ".into(), "FR".into(), "".into()]);
+        assert_eq!(kept, ["en", "zh", "fr"].map(String::from).into());
+    }
+
+    #[test]
+    fn a_language_kept_in_another_ones_bundle_brings_it_along_and_english_always_stays() {
+        assert_eq!(super::languages(&["nb-NO".into()]), ["en", "nb", "no"].map(String::from).into());
+        assert_eq!(super::languages(&["tl".into()]), ["en", "tl", "fil"].map(String::from).into());
+        assert_eq!(super::languages(&[]), ["en"].map(String::from).into());
+    }
+
+    #[test]
+    fn replacing_the_data_never_writes_into_the_file_an_app_has_open() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!("glyx-icu-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (new, old) = (dir.join("new"), dir.join("old"));
+        std::fs::write(&old, b"old data").unwrap();
+        let mut open = std::fs::File::open(&old).unwrap();
+
+        std::fs::write(&new, b"new").unwrap();
+        super::replace_mapped(&new, &old).unwrap();
+        assert_eq!(std::fs::read(&old).unwrap(), b"new");
+        let mut seen = String::new();
+        open.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "old data");
+
+        std::fs::write(&new, b"new").unwrap();
+        super::replace_mapped(&new, &old).unwrap();
+        assert!(!new.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn only_the_v8_engine_uses_icu_data() {

@@ -4,7 +4,9 @@
 //! `Queue`, or `Surface` directly. Other crates receive a `&GpuContext`
 //! and call methods on it.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use winit::window::Window;
 
@@ -31,6 +33,46 @@ pub struct GpuContext {
     pub surface: wgpu::Surface<'static>,
     pub config:  wgpu::SurfaceConfiguration,
     pub adapter: wgpu::Adapter,
+    /// Kept to create the surface again when it is lost (see [`GpuContext::recreate_surface`]).
+    instance:    wgpu::Instance,
+    window:      Arc<Window>,
+    /// The GPU stopped finishing work, or the device was lost: see [`GpuContext::is_hung`].
+    hung:        Arc<AtomicBool>,
+}
+
+/// What acquiring the next frame's texture gave.
+pub enum Acquired {
+    Ready(wgpu::SurfaceTexture),
+    /// The window is not visible. Draw when it is again; nothing else needs doing.
+    Occluded,
+    /// No texture was free in time. The surface is fine: try again shortly.
+    Busy,
+    /// The surface no longer matches the window: call [`GpuContext::reconfigure`] and try again.
+    Outdated,
+    /// The surface itself is gone: call [`GpuContext::recreate_surface`] and try again.
+    Lost,
+    /// wgpu reported a validation error while acquiring (to its error handler). Skip this frame.
+    Invalid,
+}
+
+/// How long a wait for the GPU may take before it is given up on. Far above any real frame; Windows resets a stuck GPU after 2 s.
+const GPU_WAIT_LIMIT: Duration = Duration::from_secs(3);
+
+/// Wait for the work submitted so far, for at most `limit`. `false` means it did not finish.
+///
+/// It waits in short slices on purpose. wgpu's Metal wait returns only once the command buffer's status is `Completed`, and one that
+/// failed ends as `Error`, so a single wait without a timeout never returns; its completion is recorded all the same, and the next
+/// slice sees it. (The same slices are in the vendored Vello's `read_bump`.)
+pub fn wait_for_gpu(device: &wgpu::Device, limit: Duration) -> bool {
+    const SLICE: Duration = Duration::from_millis(50);
+    let start = Instant::now();
+    loop {
+        match device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(SLICE) }) {
+            Ok(_) => return true,
+            Err(_) if start.elapsed() >= limit => return false,
+            Err(_) => {}
+        }
+    }
 }
 
 impl GpuContext {
@@ -44,7 +86,7 @@ impl GpuContext {
     /// unavailable (old Windows, VMs, CI runners without DX12 support).
     async fn pick_adapter(
         window: Arc<Window>,
-    ) -> Result<(wgpu::Surface<'static>, wgpu::Adapter), GpuError> {
+    ) -> Result<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter), GpuError> {
         #[cfg(target_os = "windows")]
         let sets: &[wgpu::Backends] = &[wgpu::Backends::DX12, wgpu::Backends::all()];
         #[cfg(not(target_os = "windows"))]
@@ -83,7 +125,7 @@ impl GpuContext {
                 adapter.get_info().name,
                 adapter.get_info().backend,
             );
-            return Ok((surface, adapter));
+            return Ok((instance, surface, adapter));
         }
 
         Err(GpuError::NoAdapter)
@@ -95,7 +137,7 @@ impl GpuContext {
     pub async fn new(window: Arc<Window>) -> Result<Self, GpuError> {
         let size = window.inner_size();
 
-        let (surface, adapter) = Self::pick_adapter(Arc::clone(&window)).await?;
+        let (instance, surface, adapter) = Self::pick_adapter(Arc::clone(&window)).await?;
 
         // Enable optional features only when the adapter actually supports them.
         // PIPELINE_CACHE is Vulkan-only in wgpu 29; DX12/Metal adapters will
@@ -117,6 +159,18 @@ impl GpuContext {
                 },
             )
             .await?;
+
+        let hung = Arc::new(AtomicBool::new(false));
+        device.set_device_lost_callback({
+            let hung = Arc::clone(&hung);
+            move |reason, message| {
+                // `Destroyed` is our own doing (the context was dropped).
+                if !matches!(reason, wgpu::DeviceLostReason::Destroyed) {
+                    log::error!("GPU device lost: {message}");
+                    hung.store(true, Ordering::Relaxed);
+                }
+            }
+        });
 
         let caps   = surface.get_capabilities(&adapter);
         // Prefer sRGB surface formats; fall back to whatever is available.
@@ -172,13 +226,15 @@ impl GpuContext {
         };
         surface.configure(&device, &config);
 
-        Ok(Self { device, queue, surface, config, adapter })
+        Ok(Self { device, queue, surface, config, adapter, instance, window, hung })
     }
 
     /// Reconfigure the surface after a window resize.
     ///
     /// Safe to call with any size — zero dimensions are clamped to 1 so wgpu
-    /// never panics on a minimized window.
+    /// never panics on a minimized window. An unchanged size is a no-op: this
+    /// is the resize path, not the recovery path (use [`Self::reconfigure`] or
+    /// [`Self::recreate_surface`] when acquisition failed).
     pub fn resize(&mut self, width: u32, height: u32) {
         let w = width.max(1);
         let h = height.max(1);
@@ -187,19 +243,71 @@ impl GpuContext {
         }
         self.config.width  = w;
         self.config.height = h;
-        self.surface.configure(&self.device, &self.config);
+        self.reconfigure();
         log::debug!("Surface reconfigured: {}×{}", w, h);
+    }
+
+    /// Configure the surface again as it is (it was lost, or no longer matches the window).
+    ///
+    /// wgpu waits inside `configure` for the GPU to go idle, with no limit, so that wait is done here first, with one; if the GPU does
+    /// not finish, the surface is left alone and the context counts as hung.
+    pub fn reconfigure(&self) {
+        if self.is_hung() || !self.wait_idle() { return; }
+        self.surface.configure(&self.device, &self.config);
+    }
+
+    /// Create the surface again from the window and configure it, after acquiring a texture reported it lost (wgpu: "The surface
+    /// has been lost and needs to be recreated"; configuring the old one again does not bring it back).
+    ///
+    /// `false` when that failed: the context is then marked hung, so the caller moves the window to the CPU renderer.
+    pub fn recreate_surface(&mut self) -> bool {
+        if self.is_hung() || !self.wait_idle() { return false; }
+        match self.instance.create_surface(Arc::clone(&self.window)) {
+            Ok(surface) => {
+                self.surface = surface;
+                self.surface.configure(&self.device, &self.config);
+                log::info!("Surface recreated: {}×{}", self.config.width, self.config.height);
+                true
+            }
+            Err(e) => {
+                log::error!("The window's GPU surface was lost and could not be created again: {e}");
+                self.hung.store(true, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    /// Whether the GPU has stopped finishing work or its device was lost. Nothing more should be drawn with this context, and it should
+    /// not be dropped either while work is stuck (wgpu waits for it again there): replace it and `std::mem::forget` it.
+    pub fn is_hung(&self) -> bool { self.hung.load(Ordering::Relaxed) }
+
+    /// Record that a wait on this context's device gave up.
+    pub fn mark_hung(&self) {
+        if !self.hung.swap(true, Ordering::Relaxed) {
+            log::error!("The GPU did not finish its work within {} s.", GPU_WAIT_LIMIT.as_secs());
+        }
+    }
+
+    /// Wait until the GPU has finished what it was given. `false`: it did not in time, and the context is now marked hung.
+    pub fn wait_idle(&self) -> bool {
+        let done = wait_for_gpu(&self.device, GPU_WAIT_LIMIT);
+        if !done { self.mark_hung(); }
+        done
     }
 
     /// Acquire the next frame texture.
     ///
-    /// Returns `None` on `Outdated`/`Lost` — the caller should call
-    /// `resize()` with the current window size and retry next frame.
-    pub fn current_texture(&self) -> Option<wgpu::SurfaceTexture> {
+    /// Anything but `Ready` means this frame cannot be shown; see [`Acquired`] for what to do.
+    pub fn current_texture(&self) -> Acquired {
+        use wgpu::CurrentSurfaceTexture as Current;
         match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t)    => Some(t),
-            wgpu::CurrentSurfaceTexture::Suboptimal(t) => Some(t),
-            _ => None,
+            Current::Success(t) | Current::Suboptimal(t)            => Acquired::Ready(t),
+            Current::Occluded                                       => Acquired::Occluded,
+            Current::Timeout                                        => Acquired::Busy,
+            Current::Outdated                                       => Acquired::Outdated,
+            Current::Lost                                           => Acquired::Lost,
+            // Configuring again does not fix a validation error; wgpu has already reported it to the error handler.
+            Current::Validation                                     => Acquired::Invalid,
         }
     }
 
@@ -233,9 +341,17 @@ impl GpuContext {
     /// Copy `texture` back to CPU memory as 0RGB `u32` pixels (same layout
     /// `SoftPresent::last_frame` uses), for devtools screenshots on a
     /// wgpu-presented window. Call with the just-rendered swapchain texture,
-    /// before `present()` consumes it. Blocks on the GPU — the texture is
-    /// usually a few MB, and this only runs when a screenshot was asked for.
-    pub fn read_texture_rgba(&self, texture: &wgpu::Texture, width: u32, height: u32) -> Vec<u32> {
+    /// before `present()` consumes it.
+    ///
+    /// Submit a copy of the current surface texture and read it on a worker
+    /// thread. Only the copy submission happens on the caller's thread; waiting
+    /// for the GPU and mapping the result cannot stall the window event loop.
+    pub fn read_texture_rgba_async(
+        &self,
+        texture: &wgpu::Texture,
+        width: u32,
+        height: u32,
+    ) -> std::sync::mpsc::Receiver<Vec<u32>> {
         let bytes_per_pixel = 4u32;
         let unpadded = width * bytes_per_pixel;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -260,33 +376,62 @@ impl GpuContext {
         );
         self.queue.submit(Some(encoder.finish()));
 
-        let slice = buffer.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
-        // Only this call makes the mapping callback above actually fire.
-        while self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).is_ok() {
-            if let Ok(r) = rx.try_recv() {
-                if r.is_err() { return Vec::new(); }
-                break;
-            }
-        }
-        let data = slice.get_mapped_range();
-        // BGRA is the common native swapchain order; anything else (RGBA) is
-        // read as is. Either way the alpha byte is dropped, matching the
-        // opaque 0RGB convention `inspect::png` already expects.
+        let device = self.device.clone();
         let bgr_order = !matches!(self.surface_format_raw(), wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb);
-        let mut out = Vec::with_capacity((width * height) as usize);
-        for row in 0..height {
-            let start = (row * padded) as usize;
-            let row_bytes = &data[start..start + unpadded as usize];
-            for px in row_bytes.chunks_exact(4) {
-                let (r, g, b) = if bgr_order { (px[2], px[1], px[0]) } else { (px[0], px[1], px[2]) };
-                out.push(u32::from_be_bytes([0, r, g, b]));
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            const READBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+            const POLL_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+            let slice = buffer.slice(..);
+            let (map_tx, map_rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| { let _ = map_tx.send(r); });
+            let deadline = std::time::Instant::now() + READBACK_TIMEOUT;
+            let mut mapped = false;
+            loop {
+                match device.poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(POLL_SLICE),
+                }) {
+                    Ok(_) | Err(wgpu::PollError::Timeout) => {}
+                    Err(e) => {
+                        log::warn!("screenshot readback poll failed: {e}");
+                        break;
+                    }
+                }
+                match map_rx.try_recv() {
+                    Ok(Ok(())) => { mapped = true; break; }
+                    Ok(Err(e)) => { log::warn!("screenshot readback mapping failed: {e}"); break; }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        log::warn!("screenshot readback mapping callback was dropped");
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+                if std::time::Instant::now() >= deadline {
+                    log::warn!("screenshot readback timed out after {READBACK_TIMEOUT:?}");
+                    break;
+                }
             }
-        }
-        drop(data);
-        buffer.unmap();
-        out
+            let pixels = if mapped {
+                let data = slice.get_mapped_range();
+                let mut out = Vec::with_capacity((width * height) as usize);
+                for row in 0..height {
+                    let start = (row * padded) as usize;
+                    let row_bytes = &data[start..start + unpadded as usize];
+                    for px in row_bytes.chunks_exact(4) {
+                        let (r, g, b) = if bgr_order { (px[2], px[1], px[0]) } else { (px[0], px[1], px[2]) };
+                        out.push(u32::from_be_bytes([0, r, g, b]));
+                    }
+                }
+                drop(data);
+                buffer.unmap();
+                out
+            } else {
+                Vec::new()
+            };
+            let _ = result_tx.send(pixels);
+        });
+        result_rx
     }
 
     /// Return live wgpu memory counters: `(buffer_bytes, texture_bytes, allocator_reserved_bytes)`.

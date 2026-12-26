@@ -288,7 +288,7 @@ pub(super) fn to_taffy_style(node_type: &NodeType, props: &NodeProps) -> taffy::
 
 pub(crate) fn rebuild_layout_from_scene(
     layout:  &mut LayoutTree,
-    nodes:   &mut std::collections::HashMap<u32, JsNode>,
+    nodes:   &mut glyx_runtime::IdMap<u32, JsNode>,
     root_id: u32,
 ) {
     *layout = LayoutTree::new();
@@ -298,7 +298,7 @@ pub(crate) fn rebuild_layout_from_scene(
 
     fn build_subtree(
         layout: &mut LayoutTree,
-        nodes:  &mut std::collections::HashMap<u32, JsNode>,
+        nodes:  &mut glyx_runtime::IdMap<u32, JsNode>,
         id:     u32,
     ) -> Option<NodeId> {
         let (node_type, props, children) = {
@@ -375,7 +375,7 @@ pub(crate) fn rebuild_layout_from_scene(
 /// more than twice as many layout nodes as there are scene nodes (the detached children of removed nodes), to bound what is held.
 pub(crate) fn sync_layout_structure(
     layout:  &mut LayoutTree,
-    nodes:   &mut std::collections::HashMap<u32, JsNode>,
+    nodes:   &mut glyx_runtime::IdMap<u32, JsNode>,
     root_id: u32,
     removed: &mut Vec<taffy::NodeId>,
 ) -> bool {
@@ -595,7 +595,10 @@ pub(crate) fn recompute_layout(state: &mut PerWindowState) {
         }
         Err(e) => log::error!("Layout error: {}", e),
     }
-    state.layout_dirty = false;
+    state.layout_dirty    = false;
+    // `resolved` may have moved, and the raw rects just written above replaced the scroll-adjusted ones.
+    state.layout_moved    = true;
+    state.positions_stale = true;
 }
 
 /// Rebuild the `resolved_by_id` overlay from a freshly computed `resolved`
@@ -606,13 +609,27 @@ pub(crate) fn recompute_layout(state: &mut PerWindowState) {
 /// crashed the process trying to allocate ~86GB on the very first node).
 fn rebuild_resolved_index(
     resolved: &[(NodeId, ResolvedLayout)],
-    index:    &mut std::collections::HashMap<NodeId, ResolvedLayout>,
+    index:    &mut glyx_runtime::IdMap<NodeId, ResolvedLayout>,
 ) {
     index.clear();
     index.extend(resolved.iter().copied());
 }
 
-pub(crate) fn update_scroll_positions(state: &PerWindowState) {
+/// Whether a prop `scroll_walk` reads differs. Keep in step with that function: a prop it starts to read belongs here, or the
+/// hit-testing rects stay stale after an update that changes only it.
+pub(crate) fn position_props_changed(new: &NodeProps, old: &NodeProps) -> bool {
+    new.hidden              != old.hidden
+        || new.clip            != old.clip
+        || new.overflow        != old.overflow
+        || new.padding         != old.padding
+        || new.scroll_offset_x != old.scroll_offset_x
+        || new.scroll_offset_y != old.scroll_offset_y
+}
+
+/// Publish the scroll-adjusted, clipped rects hit-testing and `__glyx_getLayout` read. A no-op unless `positions_stale`.
+pub(crate) fn update_scroll_positions(state: &mut PerWindowState) {
+    if !state.positions_stale { return; }
+    state.positions_stale = false;
     if let Some(root_id) = state.js_root {
         let layout_cache = state.runtime.layout_cache();
         let mut cache = layout_cache.lock();
@@ -648,7 +665,7 @@ pub(crate) const UNCLIPPED_KEY: u32 = 0x4000_0000;
 /// ancestor regardless of its current offset (matches `events.ts`'s
 /// `findScrollTarget`, which this mirrors on the native side).
 fn nearest_scroll_container(
-    nodes: &std::collections::HashMap<u32, JsNode>,
+    nodes: &glyx_runtime::IdMap<u32, JsNode>,
     id: u32,
 ) -> Option<u32> {
     let mut cur = id;
@@ -700,9 +717,9 @@ const SCROLL_REVEAL_MARGIN: f32 = 8.0;
 /// exact same `onAbsoluteScroll` path `ScrollbarDrag` already uses, so no
 /// new scroll-clamping logic exists on the JS side.
 fn scroll_reveal_target_impl(
-    nodes: &std::collections::HashMap<u32, JsNode>,
-    resolved: &std::collections::HashMap<NodeId, ResolvedLayout>,
-    cache: &std::collections::HashMap<u32, [f32; 4]>,
+    nodes: &glyx_runtime::IdMap<u32, JsNode>,
+    resolved: &glyx_runtime::IdMap<NodeId, ResolvedLayout>,
+    cache: &glyx_runtime::IdMap<u32, [f32; 4]>,
     focus_id: u32,
 ) -> Option<(u32, f32)> {
     let scroll_id = nearest_scroll_container(nodes, focus_id)?;
@@ -753,7 +770,7 @@ fn scroll_reveal_target_impl(
 /// The nearest ancestor of `id` that scrolls sideways (a clipping node carrying `scroll_offset_x`). It is
 /// not necessarily the nearest scroll container: a vertical list can sit inside a horizontal pane.
 fn nearest_x_scroll_container(
-    nodes: &std::collections::HashMap<u32, JsNode>,
+    nodes: &glyx_runtime::IdMap<u32, JsNode>,
     id: u32,
 ) -> Option<u32> {
     let mut cur = id;
@@ -772,9 +789,9 @@ fn nearest_x_scroll_container(
 /// The horizontal twin of [`scroll_reveal_target_impl`]: the offset that brings `focus_id` into view in
 /// its nearest sideways-scrolling ancestor, from raw rects and the content width the walk published.
 fn scroll_reveal_target_x_impl(
-    nodes: &std::collections::HashMap<u32, JsNode>,
-    resolved: &std::collections::HashMap<NodeId, ResolvedLayout>,
-    cache: &std::collections::HashMap<u32, [f32; 4]>,
+    nodes: &glyx_runtime::IdMap<u32, JsNode>,
+    resolved: &glyx_runtime::IdMap<NodeId, ResolvedLayout>,
+    cache: &glyx_runtime::IdMap<u32, [f32; 4]>,
     focus_id: u32,
 ) -> Option<(u32, f32)> {
     let scroll_id = nearest_x_scroll_container(nodes, focus_id)?;
@@ -823,12 +840,12 @@ pub(crate) fn scroll_reveal_target(state: &PerWindowState, focus_id: u32) -> Opt
 
 fn scroll_walk(
     id:        u32,
-    nodes:     &std::collections::HashMap<u32, JsNode>,
-    resolved:  &std::collections::HashMap<NodeId, ResolvedLayout>,
+    nodes:     &glyx_runtime::IdMap<u32, JsNode>,
+    resolved:  &glyx_runtime::IdMap<NodeId, ResolvedLayout>,
     scroll_x:  f64,
     scroll_y:  f64,
     clip_rect: ClipRect,
-    cache:     &mut std::collections::HashMap<u32, [f32; 4]>,
+    cache:     &mut glyx_runtime::IdMap<u32, [f32; 4]>,
 ) {
     let Some(node)      = nodes.get(&id)          else { return };
     let Some(layout_id) = node.layout_id          else { return };
@@ -1145,13 +1162,12 @@ fn parse_single_placement(s: &str) -> GridPlacement {
 #[cfg(test)]
 mod scroll_reveal_tests {
     use super::*;
-    use std::collections::HashMap;
 
     /// A small scene: a column holding `count` fixed-height rows, each a row of two boxes.
-    fn row_scene(rows: &[u32]) -> std::collections::HashMap<u32, JsNode> {
+    fn row_scene(rows: &[u32]) -> glyx_runtime::IdMap<u32, JsNode> {
         use glyx_runtime::bindings::{LengthValue, NodeProps};
         let boxed = |w: f32, h: f32| NodeProps { width: Some(LengthValue::Px(w)), height: Some(LengthValue::Px(h)), ..NodeProps::default() };
-        let mut nodes = std::collections::HashMap::new();
+        let mut nodes = glyx_runtime::IdMap::default();
         let mut list = JsNode::new(NodeType::View, NodeProps { flex_direction: Some("column".into()), ..boxed(300.0, 1000.0) });
         for &r in rows {
             let (row_id, a, b) = (100 + r * 3, 101 + r * 3, 102 + r * 3);
@@ -1171,7 +1187,7 @@ mod scroll_reveal_tests {
     }
 
     /// Every node's place after a layout of the scene, keyed by JS id.
-    fn placed(layout: &mut LayoutTree, nodes: &std::collections::HashMap<u32, JsNode>) -> Vec<(u32, [f32; 4])> {
+    fn placed(layout: &mut LayoutTree, nodes: &glyx_runtime::IdMap<u32, JsNode>) -> Vec<(u32, [f32; 4])> {
         let mut resolved = Vec::new();
         layout.compute_with_measure(400.0, 1200.0, &mut resolved, |_, _, _, _, _| taffy::prelude::Size::ZERO).unwrap();
         let by_layout: std::collections::HashMap<_, _> = resolved.into_iter().collect();
@@ -1213,7 +1229,7 @@ mod scroll_reveal_tests {
 
             // The same scene laid out from scratch.
             let mut fresh_layout = LayoutTree::new();
-            let mut copy: std::collections::HashMap<u32, JsNode> = nodes.iter().map(|(&id, n)| {
+            let mut copy: glyx_runtime::IdMap<u32, JsNode> = nodes.iter().map(|(&id, n)| {
                 let mut c = JsNode::new(n.node_type.clone(), n.props.clone());
                 c.parent = n.parent;
                 c.children = n.children.clone();
@@ -1268,25 +1284,25 @@ mod scroll_reveal_tests {
     // Content height = 600 (last row bottom - container top), matching a
     // container that's exactly 2 rows taller than its own viewport.
     fn sample(offset: f32) -> (
-        HashMap<u32, JsNode>,
-        HashMap<NodeId, ResolvedLayout>,
-        HashMap<u32, [f32; 4]>,
+        glyx_runtime::IdMap<u32, JsNode>,
+        glyx_runtime::IdMap<NodeId, ResolvedLayout>,
+        glyx_runtime::IdMap<u32, [f32; 4]>,
     ) {
-        let mut nodes = HashMap::new();
+        let mut nodes = glyx_runtime::IdMap::default();
         nodes.insert(0, node_with_layout(None, &[1], 0));
         nodes.insert(1, scroll_container(Some(0), &[2, 3, 4, 5, 6, 7], offset, 1));
         for row_id in 2..=7u32 {
             nodes.insert(row_id, node_with_layout(Some(1), &[], row_id as u64));
         }
 
-        let mut resolved = HashMap::new();
+        let mut resolved = glyx_runtime::IdMap::default();
         resolved.insert(NodeId::from(0u64), rl(0.0, 900.0)); // root, irrelevant size
         resolved.insert(NodeId::from(1u64), rl(0.0, 300.0)); // container: RAW y=0, height=300
         for (i, row_id) in (2..=7u32).enumerate() {
             resolved.insert(NodeId::from(row_id as u64), rl(i as f32 * 100.0, 100.0));
         }
 
-        let mut cache = HashMap::new();
+        let mut cache = glyx_runtime::IdMap::default();
         cache.insert(1 | CONTENT_HEIGHT_KEY, [0.0, 0.0, 0.0, 600.0]);
         (nodes, resolved, cache)
     }
@@ -1295,18 +1311,18 @@ mod scroll_reveal_tests {
     fn scroll_walk_publishes_the_unclipped_rect_only_while_clipping_changes_it() {
         // 1 = clip container at (0,0) 100x100; 2 = child straddling its bottom
         // edge (y 50..150); 3 = child fully inside.
-        let mut nodes = HashMap::new();
+        let mut nodes = glyx_runtime::IdMap::default();
         let mut container = node_with_layout(None, &[2, 3], 1);
         container.props.clip = Some(true);
         nodes.insert(1, container);
         nodes.insert(2, node_with_layout(Some(1), &[], 2));
         nodes.insert(3, node_with_layout(Some(1), &[], 3));
-        let mut resolved = HashMap::new();
+        let mut resolved = glyx_runtime::IdMap::default();
         resolved.insert(NodeId::from(1u64), ResolvedLayout { x: 0.0, y: 0.0, width: 100.0, height: 100.0 });
         resolved.insert(NodeId::from(2u64), ResolvedLayout { x: 0.0, y: 50.0, width: 100.0, height: 100.0 });
         resolved.insert(NodeId::from(3u64), ResolvedLayout { x: 0.0, y: 0.0, width: 100.0, height: 20.0 });
 
-        let mut cache = HashMap::new();
+        let mut cache = glyx_runtime::IdMap::default();
         scroll_walk(1, &nodes, &resolved, 0.0, 0.0, None, &mut cache);
         assert_eq!(cache[&2], [0.0, 50.0, 100.0, 50.0], "plain entry is the visible part");
         assert_eq!(cache[&(2 | UNCLIPPED_KEY)], [0.0, 50.0, 100.0, 100.0], "full box published");
@@ -1322,19 +1338,19 @@ mod scroll_reveal_tests {
     fn scroll_walk_shifts_a_sideways_scroller_and_publishes_its_content_width() {
         // 1 = clip container 100x100 that scrolls sideways (offset 60); 2 = child at x 0..300;
         // 3 = child at x 120..220, outside the viewport until scrolled.
-        let mut nodes = HashMap::new();
+        let mut nodes = glyx_runtime::IdMap::default();
         let mut container = node_with_layout(None, &[2, 3], 1);
         container.props.clip = Some(true);
         container.props.scroll_offset_x = Some(60.0);
         nodes.insert(1, container);
         nodes.insert(2, node_with_layout(Some(1), &[], 2));
         nodes.insert(3, node_with_layout(Some(1), &[], 3));
-        let mut resolved = HashMap::new();
+        let mut resolved = glyx_runtime::IdMap::default();
         resolved.insert(NodeId::from(1u64), ResolvedLayout { x: 0.0, y: 0.0, width: 100.0, height: 100.0 });
         resolved.insert(NodeId::from(2u64), ResolvedLayout { x: 0.0, y: 0.0, width: 300.0, height: 20.0 });
         resolved.insert(NodeId::from(3u64), ResolvedLayout { x: 120.0, y: 30.0, width: 100.0, height: 20.0 });
 
-        let mut cache = HashMap::new();
+        let mut cache = glyx_runtime::IdMap::default();
         scroll_walk(1, &nodes, &resolved, 0.0, 0.0, None, &mut cache);
         assert_eq!(cache[&(1 | CONTENT_HEIGHT_KEY)][2], 300.0, "content width published");
         assert_eq!(cache[&2], [0.0, 0.0, 100.0, 20.0], "the wide child is clipped to the viewport");
@@ -1354,8 +1370,8 @@ mod scroll_reveal_tests {
 
     /// A sideways scroller (id 1, 100 wide, offset `offset`) holding a vertical list (id 2, clip, no x offset)
     /// whose rows (ids 3..) are 100 wide each, side by side; row 4 sits at x 150..250.
-    fn x_sample(offset: f32) -> (HashMap<u32, JsNode>, HashMap<NodeId, ResolvedLayout>, HashMap<u32, [f32; 4]>) {
-        let mut nodes = HashMap::new();
+    fn x_sample(offset: f32) -> (glyx_runtime::IdMap<u32, JsNode>, glyx_runtime::IdMap<NodeId, ResolvedLayout>, glyx_runtime::IdMap<u32, [f32; 4]>) {
+        let mut nodes = glyx_runtime::IdMap::default();
         let mut pane = node_with_layout(None, &[2], 1);
         pane.props.clip = Some(true);
         pane.props.scroll_offset_x = Some(offset);
@@ -1365,12 +1381,12 @@ mod scroll_reveal_tests {
         nodes.insert(2, list);
         nodes.insert(3, node_with_layout(Some(2), &[], 3));
         nodes.insert(4, node_with_layout(Some(2), &[], 4));
-        let mut resolved = HashMap::new();
+        let mut resolved = glyx_runtime::IdMap::default();
         resolved.insert(NodeId::from(1u64), ResolvedLayout { x: 0.0, y: 0.0, width: 100.0, height: 100.0 });
         resolved.insert(NodeId::from(2u64), ResolvedLayout { x: 0.0, y: 0.0, width: 400.0, height: 100.0 });
         resolved.insert(NodeId::from(3u64), ResolvedLayout { x: 0.0, y: 0.0, width: 100.0, height: 20.0 });
         resolved.insert(NodeId::from(4u64), ResolvedLayout { x: 150.0, y: 0.0, width: 100.0, height: 20.0 });
-        let mut cache = HashMap::new();
+        let mut cache = glyx_runtime::IdMap::default();
         cache.insert(1 | CONTENT_HEIGHT_KEY, [0.0, 0.0, 400.0, 100.0]);
         (nodes, resolved, cache)
     }
@@ -1559,5 +1575,61 @@ mod text_remeasure_tests {
         // Scrolling a single-line input isn't a size change.
         let scrolled = NodeProps { text_scroll_x: Some(40.0), ..base.clone() };
         assert!(!layout_props_changed(&scrolled, &single));
+    }
+}
+
+#[cfg(test)]
+mod frame_walk_tests {
+    use super::*;
+    use glyx_runtime::IdMap;
+
+    /// Every prop `scroll_walk` reads must republish the hit-testing rects, and a purely visual one must not.
+    #[test]
+    fn only_props_the_walk_reads_make_positions_stale() {
+        let base = NodeProps::default();
+        let with = |f: &dyn Fn(&mut NodeProps)| { let mut p = NodeProps::default(); f(&mut p); position_props_changed(&p, &base) };
+        assert!(with(&|p| p.hidden = Some(true)));
+        assert!(with(&|p| p.clip = Some(true)));
+        assert!(with(&|p| p.overflow = Some("scroll".into())));
+        assert!(with(&|p| p.padding = Some(LengthValue::Px(4.0))));
+        assert!(with(&|p| p.scroll_offset_x = Some(1.0)));
+        assert!(with(&|p| p.scroll_offset_y = Some(1.0)));
+        assert!(!with(&|p| p.opacity = Some(0.5)));
+        assert!(!with(&|p| p.text = Some("hi".into())));
+    }
+
+    /// What one publish of the hit-testing rects costs, and what a node weighs:
+    /// `cargo test --release -p glyx-core --no-default-features --features quickjs --lib frame_walk_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn frame_walk_cost() {
+        println!("JsNode: {} bytes (NodeProps {})", std::mem::size_of::<JsNode>(), std::mem::size_of::<NodeProps>());
+        for rows in [250u32, 2500] {
+            let mut tree: TaffyTree<()> = TaffyTree::new();
+            let mut nodes: IdMap<u32, JsNode> = IdMap::default();
+            let mut resolved: IdMap<NodeId, ResolvedLayout> = IdMap::default();
+            let mut add = |id: u32, y: f32, children: Vec<u32>| {
+                let mut node = JsNode::new(NodeType::View, NodeProps::default());
+                let lid = tree.new_leaf(Style::default()).unwrap();
+                node.layout_id = Some(lid);
+                node.children = children.into_iter().collect();
+                nodes.insert(id, node);
+                resolved.insert(lid, ResolvedLayout { x: 0.0, y, width: 100.0, height: 20.0 });
+            };
+            for r in 0..rows {
+                let row = 2 + r * 4;
+                for k in 1..4 { add(row + k, r as f32 * 20.0, vec![]); }
+                add(row, r as f32 * 20.0, vec![row + 1, row + 2, row + 3]);
+            }
+            add(1, 0.0, (0..rows).map(|r| 2 + r * 4).collect());
+            let mut cache = IdMap::default();
+            let mut ms: Vec<f64> = (0..60).map(|_| {
+                let t = std::time::Instant::now();
+                scroll_walk(1, &nodes, &resolved, 0.0, 0.0, None, &mut cache);
+                t.elapsed().as_secs_f64() * 1000.0
+            }).collect();
+            ms.sort_by(f64::total_cmp);
+            println!("{} nodes: {:.3} ms per walk", nodes.len(), ms[30]);
+        }
     }
 }

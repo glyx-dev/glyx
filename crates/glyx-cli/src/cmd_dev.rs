@@ -98,7 +98,7 @@ pub(super) fn cmd_dev(inspect: Option<u16>, devtools: Option<u16>, open: bool, p
         let icu_dat = match super::icu_trim::trim_icu_for_app(&project_name, &dbg_dir, icupkg.clone()) {
             Ok(Some(dat)) => Some(std::env::current_dir().map(|d| d.join(&dat)).unwrap_or(dat)),
             Ok(None) => None,
-            Err(e) => { log::warn!("ICU trim skipped: {e}"); None }
+            Err(e) => { log::warn!("no ICU data, so Intl and toLocaleString() will not work: {e:#}"); None }
         };
 
         // Native project: custom Rust extensions compiled in — use cargo run.
@@ -158,7 +158,7 @@ pub(super) fn cmd_dev(inspect: Option<u16>, devtools: Option<u16>, open: bool, p
         match super::icu_trim::trim_icu_for_app(&project_name, &icu_dir, icupkg.clone()) {
             Ok(Some(dat)) => { cmd.env("GLYX_ICU_DATA", &dat); }
             Ok(None)      => {}
-            Err(e)  => log::warn!("ICU trim skipped: {e}"),
+            Err(e)  => log::warn!("no ICU data, so Intl and toLocaleString() will not work: {e:#}"),
         }
         // Suppress noisy symphonia probe warnings (emitted when probing MKV/other
         // containers if the matching demuxer feature isn't compiled in).

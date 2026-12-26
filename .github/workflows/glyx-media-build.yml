@@ -250,11 +250,18 @@ jobs:
     name: Linux x64
     needs: version
     runs-on: ubuntu-latest
+    # The library needs at least the glibc of the system it is built on (see release.yml).
+    container: ubuntu:22.04
     environment: release
     env:
       GLYX_MEDIA_VERSION: ${{ needs.version.outputs.value }}
 
     steps:
+      - name: Set up the build container
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential binutils ca-certificates curl git patchelf python3 python3-pip xz-utils
+
       - uses: actions/checkout@v4
 
       - name: Download FFmpeg (BtbN LGPL shared build)
@@ -267,9 +274,6 @@ jobs:
 
       - name: Check FFmpeg is LGPL only
         run: LD_LIBRARY_PATH="$FFMPEG_DIR/lib" bash .github/scripts/check_ffmpeg_lgpl.sh "$FFMPEG_DIR/bin/ffmpeg"
-
-      - name: Install patchelf
-        run: sudo apt-get update && sudo apt-get install -y patchelf
 
       - name: Stamp the version
         run: echo "#define GLYX_MEDIA_VERSION_STR \"${GLYX_MEDIA_VERSION}\"" > glyx-media-c/glyx_media_version.h
@@ -318,6 +322,9 @@ jobs:
           fi
           python3 -c "import ctypes, sys; ctypes.CDLL(sys.argv[1]); print('loaded', sys.argv[1])" \
             "$PWD/load-check/glyx-media-${GLYX_MEDIA_VERSION}-linux-x64.so"
+
+      - name: Check the glibc the libraries need
+        run: bash .github/scripts/check_glibc.sh 2.35 "glyx-media-${GLYX_MEDIA_VERSION}-linux-x64.so" ffmpeg-libs/*.so.*
 
       - name: Install signing dependency
         run: python3 -m pip install cryptography || python3 -m pip install --break-system-packages cryptography

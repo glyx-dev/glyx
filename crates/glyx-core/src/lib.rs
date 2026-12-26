@@ -357,6 +357,15 @@ pub fn compile_app_js(source: &str, snapshot: Option<&[u8]>) -> Option<Result<Ve
     { let _ = (source, snapshot); None }
 }
 
+/// Use the ICU data the runner found in its own executable, `len` bytes at `offset` (QuickJS has no ICU): see `glyx_runtime::icu`. Call
+/// before [`run`].
+pub fn use_icu_data_in(exe: std::path::PathBuf, offset: u64, len: usize) {
+    #[cfg(feature = "v8")]
+    glyx_runtime::icu::use_data_in(exe, offset, len);
+    #[cfg(not(feature = "v8"))]
+    let _ = (exe, offset, len);
+}
+
 /// Top-level configuration passed to [`run`].
 pub struct AppConfig {
     /// Window / display settings.
@@ -600,6 +609,45 @@ fn composite_splash_frame(
     buf
 }
 
+/// Failed surface acquisitions in a row (outdated, lost or invalid) before a window gives up on the GPU; see `surface_failures`.
+const SURFACE_FAILURE_LIMIT: u8 = 5;
+
+/// Move a window whose GPU stopped working (`GpuContext::is_hung`), or whose surface keeps failing, to the CPU renderer, so the app
+/// goes on instead of freezing. `reason` completes the log line.
+/// `false` when that is not possible either; it is tried once.
+///
+/// The GPU objects are leaked, not dropped: dropping wgpu's queue waits for the stuck work and then aborts the process.
+fn fall_back_to_cpu(s: &mut PerWindowState, background: [u8; 4], reason: &str) -> bool {
+    if s.gpu_upgrade_failed { return false; }
+    // Also keeps a Canvas3D node from bringing the GPU back.
+    s.gpu_upgrade_failed = true;
+    let present = match soft_present::SoftPresent::new(Arc::clone(&s.window)) {
+        Ok(p) => p,
+        Err(e) => {
+            log::error!("This window cannot draw with the GPU ({reason}) and the CPU renderer is not available: {e}");
+            return false;
+        }
+    };
+    log::error!("This window now uses the CPU renderer: {reason}. To start with it: renderMode: 'skia', or GLYX_CPU_RENDER=1.");
+    let size = s.window.inner_size();
+    let mut renderer = AnyRenderer::TinySkia(glyx_renderer::TinySkiaRenderer::new_cpu_only(size.width.max(1), size.height.max(1)));
+    renderer.set_background_color(rgba_to_vello(background));
+    std::mem::forget(std::mem::replace(&mut s.renderer, renderer));
+    std::mem::forget(std::mem::replace(&mut s.gpu, Present::Soft(present)));
+    #[cfg(feature = "canvas3d")]
+    {
+        std::mem::forget(s.renderer_3d.take());
+        s.gpu_was_upgraded = false;
+    }
+    s.scene_cache.clear();
+    s.scene_cache_new.clear();
+    s.boundary_scene_cache.clear();
+    s.boundary_scene_cache_new.clear();
+    s.canvas_pixels.clear();
+    s.pipeline_cache_saved = false;
+    true
+}
+
 /// Returns `true` if any descendant of `id` with `pressable=true` covers (cx, cy).
 /// Used by the drag check to yield window-drag priority to interactive children
 /// inside a `glyxDraggable` region (e.g. buttons inside a custom title bar).
@@ -615,15 +663,15 @@ fn capture_gpu_screenshot(
     let Some(slot) = slot.as_mut() else { return };
     if slot.result.is_some() { return; }
     let (w, h) = (texture.texture.width(), texture.texture.height());
-    slot.result = Some((w, h, gpu.read_texture_rgba(&texture.texture, w, h)));
+    slot.result = Some((w, h, gpu.read_texture_rgba_async(&texture.texture, w, h)));
 }
 
 fn has_pressable_descendant_at(
     id:     u32,
     cx:     f32,
     cy:     f32,
-    nodes:  &std::collections::HashMap<u32, JsNode>,
-    cache:  &std::collections::HashMap<u32, [f32; 4]>,
+    nodes:  &glyx_runtime::IdMap<u32, JsNode>,
+    cache:  &glyx_runtime::IdMap<u32, [f32; 4]>,
 ) -> bool {
     let Some(node) = nodes.get(&id) else { return false };
     for &child_id in &node.children {
@@ -1298,6 +1346,16 @@ pub fn run(mut config: AppConfig) -> bool {
                 let (probe_tier, probe_name) = gpu_probe::probe();
                 startup_mark("core: GPU adapter probe done");
                 let backend_kind = resolve_backend(render_mode_config, probe_tier, force_cpu);
+                // Intel Macs + Vello is the configuration that can freeze on some
+                // discrete AMD GPUs. 'auto' now avoids it; an explicit 'gpu' pin is
+                // still allowed, with the workaround in the log.
+                #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+                if render_mode_config == RenderMode::Gpu {
+                    log::warn!(
+                        "[glyx] renderMode='gpu' on Intel macOS uses Vello's Metal path; \
+                         if the window freezes, use renderMode: 'skia' (or GLYX_RENDER_MODE=skia)."
+                    );
+                }
                 // renderMode:'gpu' forced on a tier the 'auto' heuristic would have
                 // routed to TinySkia (integrated/virtual GPU, or no adapter) puts
                 // Vello's persistent compute buffer pool on what is effectively
@@ -1718,6 +1776,8 @@ pub fn run(mut config: AppConfig) -> bool {
                     gpu:          present,
                     window:       Arc::clone(&window),
                     gpu_upgrade_failed: false,
+                    frame_owed:         false,
+                    surface_failures:   0,
                     #[cfg(feature = "canvas3d")]
                     gpu_was_upgraded: false,
                     #[cfg(feature = "canvas3d")]
@@ -1735,11 +1795,13 @@ pub fn run(mut config: AppConfig) -> bool {
                     layout_dirty:           true,
                     layout_structure_dirty: true,
                     layout_removed:         Vec::new(),
+                    layout_moved:           true,
+                    positions_stale:        true,
                     resolved:               Vec::new(),
-                    resolved_by_id:         std::collections::HashMap::new(),
+                    resolved_by_id:         Default::default(),
                     z_order:                std::collections::HashMap::new(),
                     z_order_dirty:          std::collections::HashSet::new(),
-                    js_nodes:     std::collections::HashMap::with_capacity(256),
+                    js_nodes:     glyx_runtime::IdMap::with_capacity_and_hasher(256, Default::default()),
                     js_root:      None,
                     transitions: std::collections::HashMap::new(),
                     scroll_springs: std::collections::HashMap::new(),
@@ -1846,13 +1908,14 @@ pub fn run(mut config: AppConfig) -> bool {
                     descendant_cascade_nodes: std::collections::HashSet::new(),
                     layout_only_dirty:        std::collections::HashSet::new(),
                     dirty_subtrees:           std::collections::HashSet::new(),
-                    prev_resolved:   std::collections::HashMap::new(),
+                    prev_resolved:   Default::default(),
                     prev_visual:     std::collections::HashMap::new(),
                     scene_cache:              std::collections::HashMap::new(),
                     scene_cache_new:          std::collections::HashMap::new(),
                     boundary_scene_cache:     std::collections::HashMap::new(),
                     boundary_scene_cache_new: std::collections::HashMap::new(),
                     pipeline_cache_saved:     false,
+                    adaptive_follow_up:       false,
                     #[cfg(feature = "dev")]
                     #[cfg(feature = "dev")]
                     devtools_highlight: None,
@@ -2570,7 +2633,28 @@ pub fn run(mut config: AppConfig) -> bool {
                 //     Full Vello render only when scene changed OR overlay text is due
                 //     for its 250ms refresh.  All other overlay-timer ticks blit the
                 //     previous frame — skipping all 35 compute passes.
-                let scene_needs_gpu = pre_changed || post_changed || transitions_active || media_changed || blink_changed;
+                // A Vello frame drawn before its scratch-buffer counters were seen may be missing content. Read them without drawing;
+                // render again only if the frame did not fit (or could not ask for them). Still in flight: look again in 4 ms.
+                let follow_up_render = s.adaptive_follow_up && {
+                    let check = match &s.gpu {
+                        Present::Gpu(gpu) => s.renderer.check_follow_up(&gpu.device),
+                        _ => glyx_renderer::FollowUp::Settled,
+                    };
+                    match check {
+                        glyx_renderer::FollowUp::Settled => { s.adaptive_follow_up = false; false }
+                        glyx_renderer::FollowUp::Redraw  => true,
+                        glyx_renderer::FollowUp::Pending => {
+                            let req = Arc::clone(&s.request_redraw);
+                            tokio_handle.spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(4)).await;
+                                req();
+                            });
+                            false
+                        }
+                    }
+                };
+                let scene_needs_gpu = pre_changed || post_changed || transitions_active || media_changed || blink_changed || s.frame_owed
+                    || follow_up_render;
 
                 // Release: skip entirely when nothing changed.
                 #[cfg(not(feature = "dev"))]
@@ -2654,22 +2738,59 @@ pub fn run(mut config: AppConfig) -> bool {
 
                 // 7. Acquire swapchain texture (wgpu present path only; soft
                 //    present writes straight into the OS surface buffer).
-                let mut surface_lost = false;
-                let texture = match &s.gpu {
-                    Present::Gpu(gpu) => match gpu.current_texture() {
-                        Some(t) => Some(t),
-                        None    => { surface_lost = true; None }
-                    },
-                    Present::Soft(_) => None,
-                    #[cfg(target_os = "windows")]
-                    Present::Direct2D(_) => None,
-                };
-                if surface_lost {
-                    log::warn!("Surface lost or outdated; reconfiguring.");
-                    let (w, h) = (s.gpu.width(), s.gpu.height());
-                    s.gpu.resize(w, h);
+                if matches!(&s.gpu, Present::Gpu(gpu) if gpu.is_hung()) {
+                    s.frame_owed = true;
+                    if fall_back_to_cpu(s, window_bg, "the GPU stopped responding") { (s.request_redraw)(); }
                     return;
                 }
+                // Try again soon rather than at once: a surface that keeps failing must not spin the event loop.
+                let retry_soon = |req: &Arc<dyn Fn() + Send + Sync>| {
+                    let req = Arc::clone(req);
+                    tokio_handle.spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(16)).await;
+                        req();
+                    });
+                };
+                let acquired = match &s.gpu {
+                    Present::Gpu(gpu) => Some(gpu.current_texture()),
+                    _ => None,
+                };
+                let texture = match acquired {
+                    None => None,
+                    Some(glyx_gpu::Acquired::Ready(t)) => { s.surface_failures = 0; Some(t) }
+                    // Drawn when the window is visible again (`ShellEvent::Occluded`).
+                    Some(glyx_gpu::Acquired::Occluded) => { s.frame_owed = true; return; }
+                    Some(glyx_gpu::Acquired::Busy) => { retry_soon(&s.request_redraw); s.frame_owed = true; return; }
+                    // Outdated, lost or invalid: repaired below, but a surface that fails again straight after every repair would retry
+                    // every 16 ms for good. After a few in a row the window moves to the CPU renderer instead.
+                    Some(failure) => {
+                        s.surface_failures = s.surface_failures.saturating_add(1);
+                        s.frame_owed = true;
+                        if s.surface_failures >= SURFACE_FAILURE_LIMIT {
+                            if fall_back_to_cpu(s, window_bg, "its GPU surface kept failing") { (s.request_redraw)(); }
+                            return;
+                        }
+                        // Said once per run of failures, not every frame of it.
+                        let first = s.surface_failures == 1;
+                        if let Present::Gpu(gpu) = &mut s.gpu {
+                            match failure {
+                                glyx_gpu::Acquired::Outdated => {
+                                    if first { log::warn!("Surface outdated; reconfiguring."); }
+                                    gpu.reconfigure();
+                                }
+                                glyx_gpu::Acquired::Lost => {
+                                    if first { log::warn!("Surface lost; creating it again."); }
+                                    // On failure the context is marked hung, and the next frame moves the window to the CPU renderer.
+                                    gpu.recreate_surface();
+                                }
+                                _ => if first { log::warn!("wgpu raised a validation error while acquiring the frame texture; skipping the frame."); },
+                            }
+                        }
+                        retry_soon(&s.request_redraw);
+                        return;
+                    }
+                };
+                s.frame_owed = false;
 
                 // ── Overlay timer reschedule ───────────────────────────────────
                 // Placed here — before any early return — so the timer keeps
@@ -3315,7 +3436,21 @@ pub fn run(mut config: AppConfig) -> bool {
                         let texture = texture.expect("wgpu path always acquires a texture");
                         if let Err(e) = s.renderer.render_frame(gpu, &texture, frame) {
                             log::error!("Render error: {}", e);
+                            // The next frame replaces the renderer (see `fall_back_to_cpu`).
+                            if gpu.is_hung() {
+                                s.frame_owed = true;
+                                (s.request_redraw)();
+                            }
                             return;
+                        }
+                        // Vello draws frames that may outgrow its scratch buffers
+                        // without waiting for the GPU; it asks for the counters to
+                        // be read next frame instead. Schedule that wake: the frame
+                        // gate above reads them and renders again only if the
+                        // frame did not fit.
+                        s.adaptive_follow_up = s.renderer.needs_follow_up_frame();
+                        if s.adaptive_follow_up {
+                            (s.request_redraw)();
                         }
 
                         // 3D overlays — blitted on top of Vello with LoadOp::Load.
@@ -3674,7 +3809,12 @@ pub fn run(mut config: AppConfig) -> bool {
                 }
             }
 
-            ShellEvent::Occluded { .. } => {} // un-occlude: nothing to do, buffers reallocate lazily
+            ShellEvent::Occluded { window_handle, .. } => {
+                // Visible again. Buffers reallocate lazily; a frame that could not be shown while it was hidden is drawn now.
+                if let Some(s) = windows.get(&window_handle) {
+                    if s.frame_owed { (s.request_redraw)(); }
+                }
+            }
 
             ShellEvent::FocusChanged { focused: false, .. } => {
                 // Window lost focus — user switched to another app.
@@ -3760,15 +3900,23 @@ mod tests {
 
     #[test]
     fn auto_selects_vello_for_intel_arc() {
-        assert_eq!(resolve_backend(RenderMode::Auto, GpuTier::DiscreteIntel, false), BackendKind::Vello { use_cpu: false });
+        assert_eq!(resolve_backend(RenderMode::Auto, GpuTier::DiscreteIntel, false), auto_for_discrete(INTEL_MAC));
     }
 
     #[test]
     fn auto_selects_vello_gpu_for_discrete() {
         assert_eq!(
             resolve_backend(RenderMode::Auto, GpuTier::Discrete, false),
-            BackendKind::Vello { use_cpu: false },
+            auto_for_discrete(INTEL_MAC),
         );
+    }
+
+    #[test]
+    fn auto_avoids_vello_on_an_intel_mac() {
+        assert_eq!(auto_for_discrete(true), BackendKind::TinySkia);
+        assert_eq!(auto_for_discrete(false), BackendKind::Vello { use_cpu: false });
+        // Asking for the GPU still gets it.
+        assert_eq!(resolve_backend(RenderMode::Gpu, GpuTier::Discrete, false), BackendKind::Vello { use_cpu: false });
     }
 
     #[test]
@@ -3924,12 +4072,13 @@ mod tests {
     fn dev_heap_cap_leaves_room_for_a_hot_reload_to_double_the_live_heap() {
         use crate::config::calc_heap_mb;
         const MB: usize = 1024 * 1024;
-        // A small bundle: the production cap stays tight, dev gets the 128 MB floor.
-        assert_eq!(calc_heap_mb(MB, false), 24);
+        // A small bundle: both get the 128 MB floor.
+        assert_eq!(calc_heap_mb(MB, false), 128);
         assert_eq!(calc_heap_mb(MB, true), 128);
         // The 3.24 MB big-table bundle that overflowed at 38 MB on reload.
-        assert_eq!(calc_heap_mb(3 * MB + MB / 4, false), 39);
+        assert_eq!(calc_heap_mb(3 * MB + MB / 4, false), 128);
         assert_eq!(calc_heap_mb(3 * MB + MB / 4, true), 128);
+        assert_eq!(calc_heap_mb(16 * MB, false), 192);
         // Large bundles scale, and nothing passes the 512 MB ceiling.
         assert_eq!(calc_heap_mb(20 * MB, true), 512);
     }

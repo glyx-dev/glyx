@@ -265,6 +265,8 @@ pub(super) fn handle_dev_build_events(state: &mut PerWindowState, window_handle:
                 state.z_order_dirty.clear();
                 state.layout = glyx_layout::LayoutTree::new();
                 state.runtime.layout_cache().lock().clear();
+                state.layout_moved = true;
+                state.positions_stale = true;
                 state.canvas_cmds.clear();
                 state.canvas_tweens.clear();
                 state.canvas_size.clear();

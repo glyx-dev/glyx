@@ -1993,7 +1993,12 @@ impl TinySkiaRenderer {
         // yet, block until it has.  The copy is a plain memcpy-sized transfer, so
         // this wait is sub-millisecond even on integrated GPUs.
         if !*up.staging.ready.lock().unwrap() {
-            let _ = gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+            let done = gpu.wait_idle();
+            // Not mapped again (the GPU is stuck, or the copy failed): writing to it would panic.
+            if !done || !*up.staging.ready.lock().unwrap() {
+                self.shared = Some(shared);
+                return Err(RendererError::Render("the GPU did not finish the last frame's upload".into()));
+            }
         }
 
         // Write CPU pixels into the currently-mapped staging buffer.

@@ -94,7 +94,7 @@ fn live_of(v: Option<&str>) -> Option<accesskit::Live> {
 /// function so it's unit-testable without a full `PerWindowState` — see
 /// the `tests` module below for the orphan-exclusion regression case.
 fn bfs_reachable(
-    nodes: &std::collections::HashMap<u32, JsNode>,
+    nodes: &glyx_runtime::IdMap<u32, JsNode>,
     root: u32,
 ) -> (Vec<u32>, std::collections::HashSet<u32>) {
     let mut order: Vec<u32> = Vec::new();
@@ -134,7 +134,7 @@ pub(super) const RUN_ID_BASE: u64 = 1 << 40;
 /// return that Text child. The field node is what receives focus, so it's
 /// where a screen reader must find the text and selection; the inner Text
 /// node is folded into it rather than emitted as a second text box.
-fn editor_text_child(nodes: &std::collections::HashMap<u32, JsNode>, id: u32) -> Option<u32> {
+fn editor_text_child(nodes: &glyx_runtime::IdMap<u32, JsNode>, id: u32) -> Option<u32> {
     let node = nodes.get(&id)?;
     if matches!(node.node_type, NodeType::Text) || infer_role(node) != Role::TextInput {
         return None;
@@ -175,8 +175,8 @@ struct FieldText {
 }
 
 fn field_text(
-    nodes:    &std::collections::HashMap<u32, JsNode>,
-    resolved: &std::collections::HashMap<NodeId, glyx_layout::ResolvedLayout>,
+    nodes:    &glyx_runtime::IdMap<u32, JsNode>,
+    resolved: &glyx_runtime::IdMap<NodeId, glyx_layout::ResolvedLayout>,
     text_id:  u32,
 ) -> Option<FieldText> {
     let t = nodes.get(&text_id)?;
@@ -499,7 +499,7 @@ mod tests {
         // root -> child(1); node 2 exists in the map but nothing points to it
         // (the exact shape of the popover-close race that caused the real
         // accesskit_consumer panic this function was written to prevent).
-        let mut nodes = HashMap::new();
+        let mut nodes = glyx_runtime::IdMap::default();
         nodes.insert(0, node(NodeType::View, &[1]));
         nodes.insert(1, node(NodeType::View, &[]));
         nodes.insert(2, node(NodeType::View, &[])); // orphan
@@ -515,7 +515,7 @@ mod tests {
         // A child id listed in `children` but absent from the map entirely
         // (e.g. removed in the same tick children was captured) must not
         // appear in the reachable set or crash the walk.
-        let mut nodes = HashMap::new();
+        let mut nodes = glyx_runtime::IdMap::default();
         nodes.insert(0, node(NodeType::View, &[1, 99])); // 99 doesn't exist
         nodes.insert(1, node(NodeType::View, &[]));
 
@@ -539,8 +539,8 @@ mod tests {
 
     /// TextInput's shape: an outer `textbox` view (id 1) whose child is the
     /// editor Text node (id 2, `showCursor` set).
-    fn text_field(text: &str) -> HashMap<u32, JsNode> {
-        let mut nodes = HashMap::new();
+    fn text_field(text: &str) -> glyx_runtime::IdMap<u32, JsNode> {
+        let mut nodes = glyx_runtime::IdMap::default();
         let mut outer = node_with_role("textbox");
         outer.children = [2u32].into_iter().collect();
         nodes.insert(1, outer);
@@ -608,7 +608,7 @@ mod tests {
         assert_eq!((s.anchor.offset, s.focus.offset), (3, 10));
     }
 
-    fn resolved_for(nodes: &mut HashMap<u32, JsNode>) -> HashMap<NodeId, glyx_layout::ResolvedLayout> {
+    fn resolved_for(nodes: &mut glyx_runtime::IdMap<u32, JsNode>) -> glyx_runtime::IdMap<NodeId, glyx_layout::ResolvedLayout> {
         nodes.get_mut(&2).unwrap().layout_id = Some(NodeId::from(2u64));
         let mut r = HashMap::new();
         r.insert(NodeId::from(2u64), glyx_layout::ResolvedLayout { x: 30.0, y: 40.0, width: 200.0, height: 24.0 });

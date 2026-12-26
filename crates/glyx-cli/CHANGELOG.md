@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **The prebuilt Linux CLI works on glibc 2.35 again** (Ubuntu 22.04). 0.2.1 and 0.2.2 were built on `ubuntu-latest` after it moved to glibc 2.43, so the CLI failed with `version 'GLIBC_2.43' not found`. It is now built in an `ubuntu:22.04` container and checked by `.github/scripts/check_glibc.sh` before upload; a CI job runs the same check on pull requests.
+
 ## [0.2.2] - 2026-12-04
 
 ### Changed

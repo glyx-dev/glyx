@@ -59,6 +59,43 @@ jobs:
       - name: cargo test (tested crates)
         run: cargo test -p glyx-security -p glyx-core -p glyx-runtime -p glyx-bundler
 
+  # The prebuilt Linux artifacts must keep working on glibc 2.35 (Ubuntu 22.04):
+  # install.sh downloads the CLI first, and the CLI then downloads a runner and
+  # capability modules. Building on ubuntu-latest silently raised that floor to
+  # 2.43 once before, so this job builds a shipped runner and the CLI in the same
+  # ubuntu:22.04 container as release.yml (not the ubuntu-22.04 runner label,
+  # which stops working in April 2027) and rejects any newer glibc symbol
+  # version. Keep it in sync with the Linux legs of release.yml; see RELEASING.md.
+  linux-glibc:
+    name: Linux glibc 2.35 baseline
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    steps:
+      - name: Set up the build container
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential binutils ca-certificates clang cmake curl git openssl pkg-config unzip zstd libasound2-dev libv4l-dev libusb-1.0-0-dev libudev-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev libdbus-1-dev
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-glibc-ubuntu22.04
+      - name: Show glibc version
+        run: ldd --version | head -n1
+      - name: Build the lean runner
+        run: cargo build --release --no-default-features --features v8 -p glyx-runner
+      - name: Check runner glibc baseline
+        run: bash .github/scripts/check_glibc.sh 2.35 target/release/glyx-runner
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Build the DevTools UI (the CLI embeds it)
+        run: bun install --frozen-lockfile && (cd tools/glyx-devtools-ui && bun run build)
+      - name: Build the CLI
+        run: cargo build --release -p glyx-cli
+      - name: Check CLI glibc baseline
+        run: bash .github/scripts/check_glibc.sh 2.35 target/release/glyx
+
   # A real app driven through the devtools protocol (GDP): the calculator
   # example (QuickJS, so no V8 download; CPU renderer, so no GPU) under a
   # virtual X display, checked by scripts/devtools/gdp-smoke.mjs and

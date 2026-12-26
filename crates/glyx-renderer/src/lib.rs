@@ -37,6 +37,7 @@ use vello::{
 pub use vello::kurbo;
 pub use vello::peniko;
 pub use vello::Scene;
+pub use vello::FollowUp;
 
 #[derive(Debug, Error)]
 pub enum RendererError {
@@ -231,6 +232,25 @@ impl GlyxRenderer {
         }
     }
 
+    /// Whether the last frame may be incomplete until its counters are read.
+    ///
+    /// Vello asks for its allocation counters on every changed scene and on
+    /// frames that could outgrow the scratch buffers (first frame, resize, bigger
+    /// scene). On macOS those are drawn without waiting; on Windows and Linux the
+    /// risky ones wait before drawing and only the other changed frames are
+    /// pipelined. A pipelined frame reports a follow-up: the shell wakes again and
+    /// calls [`GlyxRenderer::check_follow_up`], which reads the counters without
+    /// drawing and asks for a second render only if the frame did not fit.
+    pub fn needs_follow_up_frame(&self) -> bool {
+        self.renderer.needs_follow_up_frame()
+    }
+
+    /// Settle a frame [`GlyxRenderer::needs_follow_up_frame`] reported, without
+    /// drawing or waiting: see [`vello::Renderer::check_follow_up`].
+    pub fn check_follow_up(&mut self, device: &wgpu::Device) -> FollowUp {
+        self.renderer.check_follow_up(device)
+    }
+
     /// Start a new frame.
     ///
     /// Moves the renderer's cached Scene (reset) into the returned FrameBuilder.
@@ -280,7 +300,10 @@ impl GlyxRenderer {
                 height:              h,
                 antialiasing_method: AaConfig::Area,
             },
-        ).map_err(|e| RendererError::Render(e.to_string()))?;
+        ).map_err(|e| {
+            if matches!(e, vello::Error::GpuTimeout) { gpu.mark_hung(); }
+            RendererError::Render(e.to_string())
+        })?;
 
         // Raw (non-sRGB) view: Vello's compute pass already wrote final,
         // correctly gamma-encoded bytes into `self.target` — blitting through
@@ -1219,6 +1242,29 @@ impl AnyRenderer {
             AnyRenderer::TinySkia(r) => r.trim_resources(),
             #[cfg(target_os = "windows")]
             AnyRenderer::Direct2D(r) => r.trim_resources(),
+        }
+    }
+
+    /// Whether the last frame may be incomplete until its counters are read
+    /// (see [`GlyxRenderer::needs_follow_up_frame`]). Only Vello's adaptive
+    /// buffers can be caught out.
+    pub fn needs_follow_up_frame(&self) -> bool {
+        match self {
+            AnyRenderer::Vello(r)    => r.needs_follow_up_frame(),
+            AnyRenderer::TinySkia(_) => false,
+            #[cfg(target_os = "windows")]
+            AnyRenderer::Direct2D(_) => false,
+        }
+    }
+
+    /// Settle a reported follow-up without drawing (see
+    /// [`GlyxRenderer::check_follow_up`]); only Vello has one.
+    pub fn check_follow_up(&mut self, device: &wgpu::Device) -> FollowUp {
+        match self {
+            AnyRenderer::Vello(r)    => r.check_follow_up(device),
+            AnyRenderer::TinySkia(_) => FollowUp::Settled,
+            #[cfg(target_os = "windows")]
+            AnyRenderer::Direct2D(_) => FollowUp::Settled,
         }
     }
 

@@ -74,6 +74,26 @@ with each other, and assets are named for the version in the tree. It uses the `
 - `bun run release:check --fix` repairs internal dependency ranges and
   missing `[Unreleased]` headings. It never changes a version.
 
+## Linux glibc baseline
+
+Prebuilt Linux artifacts (the CLI, both runner flavours, the V8 snapshot, the
+capability modules and `glyx-media`) target **glibc 2.35 (Ubuntu 22.04) or
+older**. The Linux legs of `.github/workflows/release.yml` build inside an
+`ubuntu:22.04` container on `ubuntu-latest`, and
+`.github/scripts/check_glibc.sh 2.35 …` runs on every Linux binary before it is
+uploaded: a reference to a newer `GLIBC_x.y` symbol fails that job instead of
+shipping a binary that cannot start on the systems the release claims to
+support. CI runs the same container build and check for pull requests.
+
+Do not use the `ubuntu-22.04` runner label: GitHub retires it on 17 April 2027.
+`ubuntu-latest` on its own has already jumped from glibc 2.39 (24.04) to 2.43
+(26.04); building there silently raised the floor of v0.2.1/v0.2.2. To raise the
+minimum, change the container image and `GLIBC_MAX` together, and the documented
+minimum in the README at the same time.
+
+The CLI matters as much as the runner: `install.sh` downloads the CLI first,
+so a CLI built against a newer glibc fails before any runner is involved.
+
 ## One-time setup per new npm package
 
 npm publishing uses Trusted Publishing (OIDC), not a token. Each package's

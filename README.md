@@ -88,7 +88,7 @@ for methodology):
 | Hardware | Renderer | RSS |
 |---|---|---|
 | No GPU / integrated GPU / CI | TinySkia (default) | **~27–40 MB, flat under load** |
-| Discrete GPU | Vello | ~180–210 MB on the `dashboard` example since its scratch buffers became scene-sized (October 2026); ~350–430 MB idle, **spiking to 600–700 MB**, before |
+| Discrete GPU (except Intel Macs, see below) | Vello | ~180–210 MB on the `dashboard` example since its scratch buffers became scene-sized (October 2026); ~350–430 MB idle, **spiking to 600–700 MB**, before |
 | Windows, opt-in (`renderMode: 'direct2d'`, experimental) | Direct2D | ~77–114 MB, flat under load |
 
 Vello's GPU-parallel throughput is real and worth it for genuinely
@@ -100,12 +100,19 @@ not a fallback for weak hardware. `GLYX_VELLO_FIXED_BUFFERS=1` restores the old 
 
 Override via `glyx.config.ts`: `renderMode: 'auto' | 'skia' | 'gpu' | 'cpu' | 'direct2d'`
 
+On Intel Macs `auto` uses TinySkia even when a discrete GPU is present: Vello's
+Metal path can freeze the window on some AMD Radeon Pro configurations. Use
+`renderMode: 'gpu'` to opt in on such a machine. If a GPU-rendered window ever
+freezes, `renderMode: 'skia'` (or `GLYX_RENDER_MODE=skia`) switches that app to
+the CPU renderer; `GLYX_CPU_RENDER=1` also forces the CPU path.
+
 ## Prerequisites
 
 | Tool | Version |
 |---|---|
 | Node.js | 18+ |
 | Rust (stable) | 1.77+ — only needed if building the runner from source |
+| glibc (Linux, prebuilt binaries) | 2.35+ — Ubuntu 22.04 or newer |
 
 Bun is **not required**. Glyx bundles your app with esbuild (used from your project's
 `node_modules` if it's there, otherwise downloaded once, checked against a pinned hash and

@@ -22,7 +22,7 @@
 //!   48       4    version      u32 LE  = 1
 //!   52       4    flags        u32 LE  = 0
 //!   56       4    crc32        u32 LE  CRC32 of snap+js+cfg bytes
-//!   60       4    reserved     u32 LE  = 0
+//!   60       4    icu_len      u32 LE  the ICU data right before the snapshot; 0 = `icudtl.dat` ships next to the exe
 //!   64       8    magic        u64 LE  = b"GLYXTRL"
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -43,6 +43,9 @@ struct TrailerPayload {
     /// The app compiled for this engine, when the trailer carries it (see `FLAG_PRECOMPILED_JS`).
     js_compiled: Option<Vec<u8>>,
     config_json: String,
+    /// The app's ICU data: apps that update themselves carry it, because an update replaces only the executable.
+    /// Where it is: file, offset, length.
+    icu:         Option<(std::path::PathBuf, u64, usize)>,
 }
 
 /// Try to read an embedded payload appended to this executable.
@@ -75,7 +78,7 @@ fn read_trailer() -> Option<TrailerPayload> {
     let version   = u32::from_le_bytes(footer[48..52].try_into().ok()?);
     let flags      = u32::from_le_bytes(footer[52..56].try_into().ok()?);
     let stored_crc = u32::from_le_bytes(footer[56..60].try_into().ok()?);
-    // reserved = footer[60..64] — ignored
+    let icu_len    = u32::from_le_bytes(footer[60..64].try_into().ok()?);
 
     // Sanity: only version 1 understood.
     if version != 1 {
@@ -90,6 +93,12 @@ fn read_trailer() -> Option<TrailerPayload> {
     if expected_file_end != flen { return None; }
 
     // Read payload sections by seeking to each offset.
+    // The ICU data is not read here: the runtime maps it (see glyx_runtime::icu). It is outside the CRC, which would read all of it.
+    let icu = match icu_len {
+        0 => None,
+        n => Some((exe, snap_off.checked_sub(n as u64)?, n as usize)),
+    };
+
     let mut snapshot = vec![0u8; snap_len];
     f.seek(SeekFrom::Start(snap_off)).ok()?;
     f.read_exact(&mut snapshot).ok()?;
@@ -130,7 +139,7 @@ fn read_trailer() -> Option<TrailerPayload> {
     let js_src      = String::from_utf8(js_bytes) .ok()?;
     let config_json = String::from_utf8(cfg_bytes).ok()?;
 
-    Some(TrailerPayload { snapshot, js_src, js_compiled, config_json })
+    Some(TrailerPayload { snapshot, js_src, js_compiled, config_json, icu })
 }
 
 /// `~/.glyx/updates/<exe_stem>/pending.js`
@@ -259,7 +268,8 @@ fn main() {
     let pending_js = load_verified_pending_js();
     glyx_core::startup_mark("runner: pending update checked");
 
-    let mut config = if let Some(payload) = trailer {
+    let mut config = if let Some(mut payload) = trailer {
+        if let Some((exe, offset, len)) = payload.icu.take() { glyx_core::use_icu_data_in(exe, offset, len); }
         eprintln!("[glyx] Loading app from embedded binary trailer.");
         glyx_core::AppConfig::from_trailer(payload.snapshot, payload.js_src, payload.js_compiled, &payload.config_json)
     } else {

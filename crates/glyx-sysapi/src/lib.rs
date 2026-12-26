@@ -97,13 +97,87 @@ pub fn storage_drives() -> Vec<DriveInfo> {
 /// Reads the OS-level preference synchronously:
 /// - Windows: `HKCU\...\Themes\Personalize\AppsUseLightTheme` registry value.
 /// - macOS:   `NSUserDefaults` via `CFPreferences`.
-/// - Linux:   `gsettings org.gnome.desktop.interface color-scheme` (GNOME) or
-///            XDG portals when `dark-light` detects another DE.
+/// - Linux:   the XDG desktop portal, else the desktop's own setting (see `linux_theme`).
 pub fn dark_mode() -> &'static str {
     match dark_light::detect() {
-        dark_light::Mode::Dark    => "dark",
-        dark_light::Mode::Light   => "light",
-        dark_light::Mode::Default => "unknown",
+        Ok(dark_light::Mode::Dark)  => "dark",
+        Ok(dark_light::Mode::Light) => "light",
+        // The portal has no preference, or there is none to ask.
+        #[cfg(target_os = "linux")]
+        _ => linux_theme::detect(),
+        #[cfg(not(target_os = "linux"))]
+        _ => "unknown",
+    }
+}
+
+/// The desktop's own theme setting, for when the portal does not say. `dark-light` asks it with a call that portals before 1.17 do not
+/// have (Ubuntu 22.04 ships 1.14), and GNOME's portal answers "no preference" for its light theme.
+#[cfg(target_os = "linux")]
+mod linux_theme {
+    pub fn detect() -> &'static str {
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_lowercase();
+        if desktop.contains("kde") {
+            let user = std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".config/kdeglobals"));
+            return user.into_iter().chain([std::path::PathBuf::from("/etc/xdg/kdeglobals")])
+                .filter_map(|p| std::fs::read_to_string(p).ok())
+                .find_map(|config| kde(&config))
+                .unwrap_or("unknown");
+        }
+        let schema = if desktop.contains("cinnamon") { "org.cinnamon.desktop.interface" }
+            else if desktop.contains("mate") { "org.mate.interface" }
+            else if ["gnome", "unity"].iter().any(|d| desktop.contains(d)) { "org.gnome.desktop.interface" }
+            else { return "unknown" };
+        gtk(setting(schema, "color-scheme").as_deref(), setting(schema, "gtk-theme").as_deref())
+    }
+
+    fn setting(schema: &str, key: &str) -> Option<String> {
+        let out = std::process::Command::new("gsettings").args(["get", schema, key]).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).to_lowercase())
+    }
+
+    /// `color-scheme` says `prefer-dark` or `prefer-light`; older desktops only name the theme (`Yaru-dark`).
+    pub(super) fn gtk(color_scheme: Option<&str>, theme: Option<&str>) -> &'static str {
+        match (color_scheme, theme) {
+            (Some(s), _) if s.contains("dark")  => "dark",
+            (Some(s), _) if s.contains("light") => "light",
+            (_, Some(t)) if t.contains("dark")  => "dark",
+            (None, None) => "unknown",
+            _ => "light",
+        }
+    }
+
+    /// The window background in `[Colors:Window]`, `BackgroundNormal=r,g,b`.
+    pub(super) fn kde(config: &str) -> Option<&'static str> {
+        let value = config.lines().map(str::trim)
+            .skip_while(|l| *l != "[Colors:Window]").skip(1)
+            .take_while(|l| !l.starts_with('['))
+            .find_map(|l| l.strip_prefix("BackgroundNormal="))?;
+        let rgb: Vec<u32> = value.split(',').filter_map(|c| c.trim().parse().ok()).collect();
+        let [r, g, b] = rgb[..] else { return None };
+        Some(if r * 299 + g * 587 + b * 114 < 128_000 { "dark" } else { "light" })
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_theme_tests {
+    use super::linux_theme::{gtk, kde};
+
+    #[test]
+    fn gtk_prefers_the_color_scheme_and_falls_back_to_the_theme_name() {
+        assert_eq!(gtk(Some("'prefer-dark'\n"), Some("'yaru'\n")), "dark");
+        assert_eq!(gtk(Some("'prefer-light'\n"), Some("'yaru-dark'\n")), "light");
+        assert_eq!(gtk(Some("'default'\n"), Some("'yaru'\n")), "light");
+        assert_eq!(gtk(None, Some("'mint-y-dark'\n")), "dark");
+        assert_eq!(gtk(None, None), "unknown");
+    }
+
+    #[test]
+    fn kde_reads_the_window_background_only() {
+        let dark = "[Colors:View]\nBackgroundNormal=255,255,255\n\n[Colors:Window]\nBackgroundAlternate=1,2,3\nBackgroundNormal=42,46,50\n";
+        assert_eq!(kde(dark), Some("dark"));
+        assert_eq!(kde("[Colors:Window]\nBackgroundNormal=239,240,241\n"), Some("light"));
+        assert_eq!(kde("[Colors:Window]\nForegroundNormal=1,1,1\n[Colors:X]\nBackgroundNormal=0,0,0\n"), None);
+        assert_eq!(kde(""), None);
     }
 }
 
